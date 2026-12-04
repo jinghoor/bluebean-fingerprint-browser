@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.0.7 - 2026-12-04
+
+- Bundle DSH 0.2.2-rc.5 in the Windows installer.
 
 - Add a safe official DSH updater using the signed stable feed, SHA-512 validation, an atomic program-directory swap, and a rollback backup. DSH homes, sessions, plugins, accounts, environments, and browser data stay outside the replaceable runtime.
 - Add a right-side conversation dock for “我的环境” with floating and fixed-insert modes.
