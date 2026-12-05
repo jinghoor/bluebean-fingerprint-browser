@@ -20,7 +20,7 @@ window.__ModuleLoader__.load({
 
     const BASE = 'http://127.0.0.1:8799';
     const TOKEN = '__BLUEBEAN_BRIDGE_TOKEN_INJECTED_AT_RUNTIME__';
-    const BLUEBEAN_VERSION = '1.0.7'; // Synchronized with bluebean_version.VERSION at runtime.
+    const BLUEBEAN_VERSION = '1.0.8'; // Synchronized with bluebean_version.VERSION at runtime.
 
     function ProductInfo() {
       return h('div', { 'data-lan-product-info': '', style: { display: 'grid', gap: 5, fontSize: 12, lineHeight: '18px', userSelect: 'text' } },
@@ -754,7 +754,9 @@ window.__ModuleLoader__.load({
           // Measure the shown popover, not its maximum height: filtered/short
           // lists should stay beside the trigger and long lists must fit.
           const height = popup.getBoundingClientRect().height;
-          const top = below >= height || below >= above ? rect.bottom + 6 : rect.top - height - 6;
+          const opensBelow = below >= height || below >= above;
+          const top = opensBelow ? rect.bottom + 6 : rect.top - height - 6;
+          popup.dataset.lanPlacement = opensBelow ? 'below' : 'above';
           popup.style.top = `${Math.max(12, Math.min(top, innerHeight - height - 12))}px`;
         };
         popup?.showPopover();
@@ -797,28 +799,22 @@ window.__ModuleLoader__.load({
       };
       const selected = data?.env_ids || [];
       const envs = data?.envs || [];
-      const label = !data ? '浏览器环境' : selected.length === 0 ? '浏览器环境：未选择' :
-        selected.length === 1 ? selected[0] : `浏览器环境：${selected.length} 个`;
-      const buttonStyle = { display: 'inline-flex', alignItems: 'center', gap: 5, minHeight: 28,
-        maxWidth: 200, padding: '0 8px', border: 0, borderRadius: 6, background: 'transparent',
-        color: 'var(--dsw-alias-label-primary, #333)', font: 'inherit', fontSize: 12,
-        cursor: 'pointer', whiteSpace: 'nowrap' };
+      const selectedEnv = envs.find(env => env.env_id === selected[0]);
+      const label = selected.length === 0 ? '浏览器环境' :
+        selected.length === 1 ? selectedEnv?.display_name || selected[0] : `${selected.length} 个环境`;
       const shown = envs.filter(e => `${e.env_id} ${e.display_name || ''}`.toLowerCase().includes(query.toLowerCase()));
-      return h('span', { 'data-lan-env-scope': sessionId, style: { display: 'inline-flex', minWidth: 0 } },
-        h('button', { ref: anchor, type: 'button', 'aria-label': '浏览器环境',
+      return h('span', { 'data-lan-env-scope': sessionId, className: 'lan-env-scope' },
+        h('button', { ref: anchor, type: 'button', className: 'lan-env-scope-trigger', 'aria-label': '浏览器环境',
+          'aria-description': selected.length ? label : '未选择环境',
           'aria-haspopup': 'dialog', 'aria-expanded': open,
-          title: selected.length ? `本会话仅可操作：${selected.join('、')}` : '未选择环境时，不允许操作浏览器',
-          style: buttonStyle, onClick: () => setOpen(x => !x) },
-          h(LanGlyph, { size: 15 }), h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, label),
-          h('span', { 'aria-hidden': true }, '⌄')),
+          title: selected.length ? `${label} · ${selected.join('、')}` : '选择本会话的浏览器环境',
+          onClick: () => setOpen(x => !x) },
+          h(LanGlyph, { size: 16 }), h('span', { className: 'lan-env-scope-label' }, label),
+          h('svg', { className: 'lan-env-scope-chevron', width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': true },
+            h('path', { d: 'm3.5 5 2.5 2.5L8.5 5', fill: 'none', stroke: 'currentColor',
+              strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round' }))),
         open && h('div', { ref: menu, popover: 'manual', role: 'dialog', 'aria-label': '选择本会话的浏览器环境',
-          'data-lan-env-menu': sessionId,
-          style: { position: 'fixed', inset: 'auto', margin: 0, boxSizing: 'border-box',
-            padding: 12, border: '1px solid var(--dsw-alias-border-l2, #ddd)', borderRadius: 10,
-            // DSH's menu token is translucent (#f8f9fa94 in light mode).
-            // This picker has no frosted backdrop: use an opaque theme surface.
-            background: 'var(--dsw-alias-bg-base, white)', color: 'var(--dsw-alias-label-primary, #333)',
-            boxShadow: '0 8px 30px #0002', fontSize: 13, overflow: 'auto' } },
+          'data-lan-env-menu': sessionId, className: 'lan-env-scope-menu' },
           h('div', { style: { fontWeight: 600, marginBottom: 6 } }, '浏览器环境（可多选）'),
           h('div', { style: { fontSize: 12, opacity: .65, lineHeight: 1.6, marginBottom: 10 } },
             '仅在需要操作浏览器时使用所选环境。选择不会立即切换浏览器。'),
@@ -830,8 +826,7 @@ window.__ModuleLoader__.load({
           error && h('div', { role: 'alert', style: { color: '#c45532', padding: '6px 0' } }, error),
           !data ? h('div', null, error ? '环境不可用，请重试' : '正在读取环境…') :
             h('div', { role: 'group', 'aria-label': '允许操作的环境', style: { maxHeight: 230, overflowY: 'auto' } },
-              ...shown.map(env => h('label', { key: env.env_id,
-                style: { display: 'flex', alignItems: 'center', gap: 9, padding: '8px 4px', cursor: busy ? 'wait' : 'pointer' } },
+              ...shown.map(env => h('label', { key: env.env_id, className: 'lan-env-scope-option' },
                 h('input', { type: 'checkbox', checked: selected.includes(env.env_id), disabled: busy,
                   'data-env-id': env.env_id, onChange: event => save(event.target.checked ?
                     [...selected, env.env_id] : selected.filter(id => id !== env.env_id)) }),
@@ -841,8 +836,8 @@ window.__ModuleLoader__.load({
               shown.length === 0 && h('div', { style: { padding: 8, opacity: .65 } }, '没有匹配的环境')),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, borderTop: '1px solid var(--dsw-alias-border-l2, #ddd)', paddingTop: 8, marginTop: 8 } },
             h('span', { role: 'status', style: { flex: 1, fontSize: 12, opacity: .65 } }, busy ? '保存中…' : `已选 ${selected.length} 个`),
-            h('button', { type: 'button', style: buttonStyle, disabled: busy || !selected.length, onClick: () => save([]) }, '清空'),
-            h('button', { type: 'button', style: buttonStyle, onClick: () => { setOpen(false); anchor.current?.focus(); } }, '完成'))));
+            h('button', { type: 'button', className: 'lan-env-scope-menu-button', disabled: busy || !selected.length, onClick: () => save([]) }, '清空'),
+            h('button', { type: 'button', className: 'lan-env-scope-menu-button', onClick: () => { setOpen(false); anchor.current?.focus(); } }, '完成'))));
     }
 
     function installEnvScopePicker(ctx) {
@@ -859,90 +854,243 @@ window.__ModuleLoader__.load({
         scopeEvents.addEventListener('changed', local);
         return () => { scopeEvents.removeEventListener('changed', local); channel.close(); };
       }, 'lan-seats: sync browser selections across workbench windows');
-      for (const [name, order] of [['conversation.hero.options', -100], ['conversation.session.header.actions', -9]]) {
-        ctx.slots.inject(name, () => ctx.slots.register({ name, id: 'lan-browser-environments', order },
-          props => h(EnvScopePicker, { ...props, key: props.sessionId })));
-      }
+      const name = 'conversation.hero.options';
+      ctx.slots.inject(name, () => ctx.slots.register({ name, id: 'lan-browser-environments', order: -100 },
+        props => h(EnvScopePicker, { ...props, key: props.sessionId })));
     }
 
+    let conversationLayoutWrite = Promise.resolve();
+
     function ConversationDockToggle({ sessionId }) {
-      const [docked, setDocked] = React.useState(() => {
-        try { return localStorage.getItem('lan-conversation-dock-v1') === 'right'; } catch { return false; }
-      });
+      const modeKey = 'lan-conversation-dock-mode-v1';
+      const widthKey = 'lan-conversation-width-v1';
+      const defaultWidth = () => Math.min(420, Math.max(260, Math.round(innerWidth * .34)));
       const [mode, setMode] = React.useState(() => {
-        try { return localStorage.getItem('lan-conversation-dock-mode-v1') === 'fixed' ? 'fixed' : 'floating'; } catch { return 'floating'; }
+        try {
+          const saved = localStorage.getItem(modeKey);
+          if (saved === 'left' || saved === 'right') return saved;
+          return saved === 'fixed' && localStorage.getItem('lan-conversation-dock-v1') === 'right' ? 'right' : 'left';
+        } catch { return 'left'; }
       });
-      const emit = (next, nextMode = mode) => {
-        const sidebar = Math.round(document.querySelector('.mP3x-q_sidebarCol')?.getBoundingClientRect().width || 280);
-        // Keep a usable chat column on smaller windows without letting it
-        // consume the whole page. The native host accepts the same range.
-        const conversation = Math.min(420, Math.max(260, Math.round(innerWidth * .34)));
-        const value = String(next);
-        const modeValue = nextMode === 'fixed' ? 'fixed' : 'floating';
-        const alreadySynchronized =
-          document.documentElement.dataset.lanConversationDocked === value &&
-          document.documentElement.dataset.lanConversationDockMode === modeValue &&
-          document.documentElement.dataset.lanConversationDockedReady === 'true';
-        document.documentElement.style.setProperty('--lan-sidebar-width', sidebar + 'px');
-        document.documentElement.style.setProperty('--lan-conversation-width', conversation + 'px');
-        // The native host uses the same flag to expose only the left sidebar
-        // and right conversation as input surfaces. Set it before notifying
-        // Chromium so the middle can become transparent in the same frame.
-        document.documentElement.dataset.lanConversationDocked = value;
-        document.documentElement.dataset.lanConversationDockMode = modeValue;
-        document.documentElement.dataset.lanConversationDockedReady = 'true';
-        try { localStorage.setItem('lan-conversation-dock-v1', next ? 'right' : 'overlay'); } catch {}
-        try { localStorage.setItem('lan-conversation-dock-mode-v1', modeValue); } catch {}
-        // Switching sessions remounts this header action. Avoid sending a
-        // second native relayout when the host is already in the requested
-        // mode, while still notifying it after a page reload.
-        if (alreadySynchronized) return;
-        console.info('LAN_OVERLAY_UI:' + JSON.stringify({
-          action: next ? 'dock' : 'undock', sidebar_width: sidebar,
-          conversation_width: conversation, fixed_right: next && modeValue === 'fixed',
-          dock_mode: modeValue, session_id: sessionId || ''
-        }));
+      const width = React.useRef(null);
+      const toolbar = React.useRef(null);
+      const updateWidth = React.useRef(null);
+      const edited = React.useRef(false);
+      if (width.current === null) {
+        try {
+          const saved = Number(localStorage.getItem(widthKey));
+          if (saved >= 240 && saved <= 720) width.current = Math.round(saved);
+        } catch {}
+        width.current ??= defaultWidth();
+      }
+      const persist = (nextMode, nextWidth) => {
+        edited.current = true;
+        try {
+          localStorage.setItem(modeKey, nextMode);
+          localStorage.setItem(widthKey, String(nextWidth));
+        } catch {}
+        conversationLayoutWrite = conversationLayoutWrite
+          .then(() => call('/v1/lan/conversation-layout', { mode: nextMode, width: nextWidth }))
+          .catch(() => {});
       };
       React.useEffect(() => {
-        const next = docked;
-        const id = requestAnimationFrame(() => emit(next));
-        return () => cancelAnimationFrame(id);
+        let active = true;
+        conversationLayoutWrite.then(() => call('/v1/lan/conversation-layout', {})).then(reply => {
+          const layout = reply?.layout;
+          if (!active || edited.current || !layout ||
+              !['left', 'right'].includes(layout.mode) ||
+              !Number.isInteger(layout.width) || layout.width < 240 || layout.width > 720) return;
+          width.current = layout.width;
+          if (mode === layout.mode) updateWidth.current?.(layout.width);
+          setMode(layout.mode);
+        }).catch(() => {});
+        return () => { active = false; };
       }, []);
-      const toggle = () => {
-        const next = !docked;
-        setDocked(next);
-        emit(next, mode);
+      React.useLayoutEffect(() => {
+        const root = document.documentElement;
+        const column = toolbar.current?.closest('.mP3x-q_centerCol');
+        const sidebar = document.querySelector('.mP3x-q_sidebarCol');
+        if (!column || !sidebar) return;
+        let sidebarWidth = Math.round(sidebar.getBoundingClientRect().width);
+        const notify = (action, value = width.current) => console.info('LAN_OVERLAY_UI:' + JSON.stringify({
+          action, sidebar_width: sidebarWidth, conversation_width: value,
+          fixed_right: mode === 'right', docked_left: mode === 'left', session_id: sessionId || '',
+        }));
+        const handle = document.createElement('div');
+        handle.className = 'lan-conversation-resize';
+        handle.tabIndex = 0;
+        handle.setAttribute('role', 'separator');
+        handle.setAttribute('aria-orientation', 'vertical');
+        handle.setAttribute('aria-label', '调整会话栏宽度');
+        handle.title = '拖动调整会话栏宽度，双击恢复默认';
+        column.append(handle);
+
+        const maxWidth = () => Math.max(0, Math.min(720, innerWidth - sidebarWidth - 200));
+        const clamp = value => Math.min(Math.max(240, maxWidth()), Math.max(240, Math.round(value)));
+        let requested = width.current;
+        const reflect = value => {
+          requested = value;
+          column.style.setProperty('--lan-conversation-preferred', value + 'px');
+          const max = maxWidth();
+          handle.setAttribute('aria-valuemin', Math.min(240, max));
+          handle.setAttribute('aria-valuemax', max);
+          handle.setAttribute('aria-valuenow', Math.min(value, max));
+        };
+        const save = value => {
+          width.current = value;
+          persist(mode, value);
+        };
+        const update = value => {
+          if (value === requested) return;
+          reflect(value);
+          notify('dock-resize', value);
+        };
+        const previousMode = root.dataset.lanConversationDockMode;
+        const previousWidth = column.style.getPropertyValue('--lan-conversation-preferred');
+        root.dataset.lanConversationDocked = 'true';
+        root.dataset.lanConversationDockMode = mode;
+        reflect(requested);
+        if (previousMode !== mode) notify('dock');
+        else if (previousWidth !== requested + 'px') notify('dock-resize');
+        updateWidth.current = update;
+
+        let gesture = null;
+        let frame = 0;
+        const dragWidth = x => clamp(gesture.width + (x - gesture.start) * (mode === 'left' ? 1 : -1));
+        const finish = (event, commit = false) => {
+          if (!gesture || (event?.pointerId != null && event.pointerId !== gesture.id)) return;
+          if (frame) cancelAnimationFrame(frame);
+          frame = 0;
+          if (commit && gesture.moved) save(dragWidth(event.clientX));
+          const pointer = gesture.id;
+          gesture = null;
+          if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
+          delete handle.dataset.dragging;
+          reflect(width.current);
+          notify('dock-resize-end');
+        };
+        handle.onpointerdown = event => {
+          if (event.button !== 0 || gesture || maxWidth() <= 240) return;
+          handle.setPointerCapture(event.pointerId);
+          handle.focus({ preventScroll: true });
+          edited.current = true;
+          gesture = { id: event.pointerId, start: event.clientX, width: Math.min(requested, maxWidth()), moved: false };
+          handle.dataset.dragging = 'true';
+          notify('dock-resize-start');
+        };
+        handle.onpointermove = event => {
+          if (gesture?.id !== event.pointerId) return;
+          if (event.clientX !== gesture.start) gesture.moved = true;
+          gesture.next = dragWidth(event.clientX);
+          if (!frame) frame = requestAnimationFrame(() => { frame = 0; update(gesture.next); });
+        };
+        handle.onpointerup = event => finish(event, true);
+        handle.onpointercancel = handle.onlostpointercapture = event => finish(event);
+        const commitWidth = value => { update(value); save(value); };
+        handle.ondblclick = () => commitWidth(defaultWidth());
+        handle.onkeydown = event => {
+          if (event.key === 'Escape' && gesture) {
+            finish();
+          } else if (event.key === 'Home') {
+            commitWidth(defaultWidth());
+          } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            const delta = (event.key === 'ArrowRight' ? 16 : -16) * (mode === 'left' ? 1 : -1);
+            if (maxWidth() <= 240) return;
+            commitWidth(clamp(Math.min(requested, maxWidth()) + delta));
+          } else {
+            return;
+          }
+          event.preventDefault();
+        };
+        const resizeHandle = () => {
+          sidebarWidth = Math.round(sidebar.getBoundingClientRect().width);
+          root.style.setProperty('--lan-sidebar-width', sidebarWidth + 'px');
+          reflect(requested);
+        };
+        resizeHandle();
+        const resize = new ResizeObserver(resizeHandle);
+        resize.observe(sidebar);
+        addEventListener('resize', resizeHandle);
+        addEventListener('blur', finish);
+        return () => {
+          finish();
+          resize.disconnect();
+          removeEventListener('resize', resizeHandle);
+          removeEventListener('blur', finish);
+          updateWidth.current = null;
+          handle.remove();
+        };
+      }, [mode, sessionId]);
+      return h('span', { ref: toolbar, className: 'lan-conversation-layout', role: 'group', 'aria-label': '会话栏位置' },
+        ...[['left', '左侧贴靠', 'M9 4v16'], ['right', '右侧固定插入', 'M15 4v16']].map(([value, label, divider]) =>
+          h('button', {
+            key: value, type: 'button', 'aria-label': label, title: label, 'aria-pressed': mode === value,
+            onClick: () => {
+              if (value === mode) return;
+              persist(value, width.current);
+              setMode(value);
+            },
+          }, h('svg', { viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
+            h('rect', { x: 3, y: 4, width: 18, height: 16, rx: 2 }), h('path', { d: divider })))),
+      );
+    }
+
+    function AgentPageActivity({ sessionId }) {
+      const [pages, setPages] = React.useState([]);
+      const [open, setOpen] = React.useState(false);
+      const trigger = React.useRef(null);
+      const popup = React.useRef(null);
+      React.useEffect(() => {
+        if (!open || !pages.length || !trigger.current || !popup.current) return;
+        const menu = popup.current;
+        const anchor = trigger.current.getBoundingClientRect();
+        menu.style.left = Math.max(8, Math.min(anchor.right - 210, innerWidth - 218)) + 'px';
+        menu.style.top = anchor.bottom + 4 + 'px';
+        menu.showPopover();
+        const close = () => setOpen(false);
+        const toggle = event => { if (event.newState === 'closed') close(); };
+        menu.addEventListener('toggle', toggle);
+        addEventListener('resize', close);
+        return () => {
+          menu.removeEventListener('toggle', toggle);
+          removeEventListener('resize', close);
+          menu.hidePopover();
+        };
+      }, [open, pages.length > 0]);
+      React.useEffect(() => {
+        if (!sessionId) return;
+        let active = true;
+        let timer;
+        const refresh = async () => {
+          try {
+            const result = await call('/v1/session/page-activity', { session_id: sessionId });
+            if (active && result?.ok && Array.isArray(result.pages)) setPages(result.pages);
+          } catch {}
+          if (active) timer = setTimeout(refresh, 950);
+        };
+        refresh();
+        return () => { active = false; clearTimeout(timer); };
+      }, [sessionId]);
+      if (!pages.length) return null;
+      const stop = async tabId => {
+        try {
+          const result = await call('/v1/session/page-activity', { session_id: sessionId, stop_tab_id: tabId });
+          if (result?.ok && Array.isArray(result.pages)) setPages(result.pages);
+        } catch {}
       };
-      const toggleMode = () => {
-        if (!docked) return;
-        const next = mode === 'fixed' ? 'floating' : 'fixed';
-        setMode(next);
-        emit(true, next);
-      };
-      const modeLabel = mode === 'fixed' ? '固定插入' : '悬浮';
-      const modeAction = mode === 'fixed' ? '切换为悬浮' : '切换为固定插入';
-      return h('span', { style: { display: 'inline-flex', alignItems: 'center' } },
-        h('button', {
-          type: 'button', className: 'lan-conversation-dock-toggle',
-          'aria-label': docked ? '恢复会话框原状' : '将会话框停靠到网页右侧',
-          'aria-pressed': docked, title: docked ? '恢复会话框原状' : '网页三列布局',
-          onClick: toggle,
-        }, h('svg', { viewBox: '0 0 20 20', fill: 'none', 'aria-hidden': true },
-          h('rect', { x: 2.5, y: 3, width: 15, height: 14, rx: 1.8, stroke: 'currentColor', strokeWidth: 1.4 }),
-          docked
-            ? h('path', { d: 'M7 3v14M13 7l-2 3 2 3', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' })
-            : h('path', { d: 'M13 3v14M11 7l2 3-2 3', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' })
-        )),
-        docked && h('button', {
-          type: 'button', className: 'lan-conversation-dock-mode-toggle',
-          'aria-label': `当前为${modeLabel}，${modeAction}`,
-          title: `当前：${modeLabel}，点击${modeAction}`,
-          onClick: toggleMode,
-        }, h('svg', { viewBox: '0 0 20 20', fill: 'none', 'aria-hidden': true },
-          mode === 'fixed'
-            ? h('path', { d: 'M4 4h12v12H4zM7 7h6v6H7z', stroke: 'currentColor', strokeWidth: 1.4, strokeLinejoin: 'round' })
-            : h('path', { d: 'M3 5h14v10H3zM6 3h8M6 17h8', stroke: 'currentColor', strokeWidth: 1.4, strokeLinejoin: 'round' })
-        )));
+      return h('span', { className: 'lan-agent-pages' },
+        h('button', { ref: trigger, type: 'button', className: 'lan-env-scope-menu-button',
+          title: 'Agent 标签页', 'aria-label': 'Agent 标签页', 'aria-expanded': open,
+          'aria-haspopup': 'dialog',
+          onClick: () => setOpen(value => !value) }, pages.length + ' 个运行中'),
+        open && h('span', { ref: popup, popover: 'auto', className: 'lan-agent-pages-list',
+          role: 'dialog', 'aria-label': '运行中的标签页' },
+          ...pages.map(page => h('span', { className: 'lan-agent-page', key: page.tab_id },
+            h('span', { title: page.title || page.env },
+              (page.title || page.env) + (page.state === 'waiting' ? ' · 等待中' : '')),
+            h('button', { type: 'button', className: 'lan-env-scope-menu-button',
+              disabled: page.state === 'stopping', onClick: () => stop(page.tab_id) },
+              page.state === 'stopping' ? '正在停止' : '停止')))));
     }
 
     function installConversationDockToggle(ctx) {
@@ -950,30 +1098,79 @@ window.__ModuleLoader__.load({
         const style = document.createElement('style');
         style.id = 'lan-conversation-dock-style';
         style.textContent = `
-          .lan-conversation-dock-toggle{display:inline-grid;place-items:center;width:28px;height:28px;margin:0 4px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-text-secondary,#687386);cursor:pointer}
-          .lan-conversation-dock-mode-toggle{display:inline-grid;place-items:center;width:28px;height:28px;margin:0 2px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-text-secondary,#687386);cursor:pointer}
-          .lan-conversation-dock-toggle:hover{background:var(--dsw-alias-fill-secondary,#eef2f7);color:var(--dsw-alias-text-primary,#1f2937)}
-          .lan-conversation-dock-mode-toggle:hover{background:var(--dsw-alias-fill-secondary,#eef2f7);color:var(--dsw-alias-text-primary,#1f2937)}
-          .lan-conversation-dock-toggle:focus-visible{outline:2px solid var(--dsw-alias-text-accent,#2367df);outline-offset:1px}
-          .lan-conversation-dock-mode-toggle:focus-visible{outline:2px solid var(--dsw-alias-text-accent,#2367df);outline-offset:1px}
+          .lan-env-scope{display:inline-flex;min-width:0;max-width:100%}
+          .lan-conversation-toolbar{display:inline-flex;align-items:center;min-width:0;max-width:100%;gap:2px;padding-inline:2px;border-radius:var(--dsw-radius-sm,8px);box-shadow:inset 0 0 0 1px var(--dsw-alias-border-l1,#0000000a)}
+          .lan-conversation-toolbar>.lan-env-scope{flex:1 1 auto}
+          .lan-conversation-layout{position:relative;display:inline-flex;align-items:center;flex:none;gap:2px;padding-inline-start:3px}
+          .lan-conversation-layout::before{content:'';position:absolute;inset-block:6px;inset-inline-start:0;border-inline-start:1px solid var(--dsw-alias-border-l2,#dce1e8)}
+          :is(.lan-env-scope-trigger,.lan-conversation-layout button,.lan-env-scope-menu-button){
+            box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;height:28px;margin:0;border:0;
+            border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-secondary,#61666b);cursor:pointer;
+            transition:background-color 120ms ease-out,color 120ms ease-out;
+          }
+          .lan-env-scope-trigger{gap:5px;min-width:0;max-width:min(144px,100%);padding:0 6px;font:inherit;font-size:12px;white-space:nowrap}
+          .lan-env-scope-trigger svg{flex:none}
+          .lan-env-scope-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
+          .lan-conversation-layout button{flex:none;width:28px;padding:0}
+          .lan-conversation-layout button svg{display:block;width:16px;height:16px;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+          :is(.lan-env-scope-trigger,.lan-conversation-layout button,.lan-env-scope-menu-button):hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,#2631480f);color:var(--dsw-alias-label-primary,#0f1115)}
+          :is(.lan-env-scope-trigger[aria-expanded=true],.lan-conversation-layout button[aria-pressed=true]){background:var(--dsw-alias-button-ghost-active-fill,#ebeef2);color:var(--dsw-alias-label-primary,#0f1115)}
+          :is(.lan-env-scope-trigger,.lan-conversation-layout button,.lan-env-scope-menu-button):active:not(:disabled){background:var(--dsw-alias-interactive-bg-active,#2631481a)}
+          :is(.lan-env-scope-trigger,.lan-conversation-layout button,.lan-env-scope-menu-button):focus-visible{outline:2px solid var(--dsw-alias-button-info-fill,#4176e6);outline-offset:-2px}
+          .lan-env-scope-chevron{transition:rotate 150ms ease-out}
+          .lan-env-scope-trigger[aria-expanded=true] .lan-env-scope-chevron{rotate:180deg}
+          .lan-env-scope-menu{
+            position:fixed;inset:auto;margin:0;box-sizing:border-box;padding:12px;overflow:auto;font-size:13px;
+            border:1px solid var(--dsw-alias-border-l2,#ddd);border-radius:var(--dsw-radius-md,12px);
+            background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#0f1115);
+            box-shadow:0 8px 24px color-mix(in srgb,var(--dsw-alias-bg-mask-1,#0000003d) 65%,transparent);
+          }
+          .lan-env-scope-menu:popover-open{animation:lan-env-scope-enter 150ms cubic-bezier(.2,.7,.3,1) both}
+          .lan-env-scope-menu[data-lan-placement=above]{--lan-menu-enter-y:4px}
+          @keyframes lan-env-scope-enter{from{opacity:0;translate:0 var(--lan-menu-enter-y,-4px)}to{opacity:1;translate:0 0}}
+          .lan-env-scope-option{display:flex;align-items:center;gap:9px;padding:8px 4px;border-radius:var(--dsw-radius-sm,8px);cursor:pointer}
+          .lan-env-scope-option:hover,.lan-env-scope-option:focus-within{background:var(--dsw-alias-interactive-bg-hover,#2631480f)}
+          .lan-env-scope-option:has(input:disabled){cursor:wait}
+          .lan-env-scope-menu-button{padding-inline:8px;font:inherit;font-size:12px;white-space:nowrap}
+          .lan-env-scope-menu-button:disabled{opacity:.5;cursor:default}
+          .lan-agent-pages{position:relative;display:inline-flex;white-space:nowrap}
+          .lan-agent-pages-list{position:fixed;inset:auto;margin:0;box-sizing:border-box;width:min(210px,calc(100vw - 16px));padding:6px;background:var(--dsw-alias-bg-layer-2,#fff);color:var(--dsw-alias-label-primary,#0f1115);border:1px solid var(--dsw-alias-border-l2,#ddd);border-radius:8px}
+          .lan-agent-page{display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:12px}
+          .lan-agent-page>span{overflow:hidden;text-overflow:ellipsis}
+          @media(prefers-reduced-motion:reduce){
+            :is(.lan-env-scope-trigger,.lan-conversation-layout button,.lan-env-scope-menu-button,.lan-env-scope-chevron){transition:none}
+            .lan-env-scope-menu:popover-open{animation:none}
+          }
+          html[data-lan-conversation-docked=true] .lan-env-scope-trigger{gap:3px;padding-inline:4px;max-width:clamp(44px,calc(var(--lan-conversation-width) - 220px),144px)}
           html[data-lan-conversation-docked=true],html[data-lan-conversation-docked=true] body{background:transparent!important;overflow:hidden!important}
           html[data-lan-conversation-docked=true] .mP3x-q_frame{background:transparent!important}
           html[data-lan-conversation-docked=true] .GAkraW_root{position:relative!important;display:block!important;width:100%!important;height:100%!important;min-width:100%!important;overflow:hidden!important;background:transparent!important}
-          html[data-lan-conversation-docked=true] .mP3x-q_sidebarCol{position:absolute!important;inset:0 auto 0 0!important;width:var(--lan-sidebar-width,280px)!important;min-width:var(--lan-sidebar-width,280px)!important;max-width:var(--lan-sidebar-width,280px)!important;border-radius:0!important;background:var(--dsw-alias-background-primary,#fff)!important;z-index:3!important}
-          html[data-lan-conversation-docked=true] .mP3x-q_centerCol{position:absolute!important;inset:0 0 0 auto!important;width:var(--lan-conversation-width,360px)!important;min-width:0!important;max-width:var(--lan-conversation-width,360px)!important;box-sizing:border-box!important;overflow:hidden!important;background:var(--dsw-alias-background-primary,#fff)!important;box-shadow:-8px 0 24px -10px rgba(15,23,42,.26)!important;border-left:1px solid rgba(15,23,42,.10)!important;border-radius:0!important;z-index:3!important}
-          @media(prefers-reduced-motion:reduce){.lan-conversation-dock-toggle{transition:none}}
+          html[data-lan-conversation-docked=true] .mP3x-q_sidebarCol{background:var(--dsw-alias-bg-base,#fff)!important;z-index:3!important}
+          html[data-lan-conversation-docked=true] .mP3x-q_centerCol{
+            --lan-conversation-width:min(var(--lan-conversation-preferred,360px),max(0px,calc(100vw - var(--lan-sidebar-width,280px) - 200px)));
+            position:absolute!important;grid-area:auto!important;inset:0 0 0 auto!important;width:var(--lan-conversation-width)!important;
+            min-width:0!important;max-width:var(--lan-conversation-width)!important;box-sizing:border-box!important;
+            overflow:hidden!important;background:var(--dsw-alias-bg-base,#fff)!important;border-radius:0!important;z-index:3!important
+          }
+          html[data-lan-conversation-dock-mode=left] .mP3x-q_centerCol{inset:0 auto 0 var(--lan-sidebar-width,280px)!important;box-shadow:8px 0 24px -10px #0f172a42!important}
+          .lan-conversation-resize{position:absolute;z-index:10;inset-block:0;left:0;width:8px;cursor:col-resize;touch-action:none;user-select:none}
+          html[data-lan-conversation-dock-mode=left] .lan-conversation-resize{left:auto;right:0}
+          .lan-conversation-resize::after{content:'';position:absolute;inset-block:0;left:0;width:1px;background:var(--dsw-alias-border-l2,#0000001a)}
+          html[data-lan-conversation-dock-mode=left] .lan-conversation-resize::after{left:auto;right:0}
+          .lan-conversation-resize:is(:hover,:focus-visible,[data-dragging=true])::after{width:2px;background:var(--dsw-alias-button-info-fill,#4176e6)}
         `;
         (document.head || document.documentElement).append(style);
         return () => {
           style.remove();
           delete document.documentElement.dataset.lanConversationDocked;
           delete document.documentElement.dataset.lanConversationDockMode;
-          delete document.documentElement.dataset.lanConversationDockedReady;
         };
       }, 'lan-seats: right conversation dock');
       ctx.slots.inject('conversation.session.header.actions', () => ctx.slots.register(
         { name: 'conversation.session.header.actions', id: 'lan-conversation-dock-toggle', order: 90 },
-        props => h(ConversationDockToggle, { ...props, key: props.sessionId || 'lan-dock' })
+        props => h('span', { className: 'lan-conversation-toolbar', role: 'group',
+          'aria-label': '浏览器环境与会话布局', key: props.sessionId || 'lan-dock' },
+          h(EnvScopePicker, props), h(ConversationDockToggle, props), h(AgentPageActivity, props))
       ));
     }
 
@@ -1216,7 +1413,12 @@ window.__ModuleLoader__.load({
             send('ready');
           }
         };
-        const mountObserver = new MutationObserver(() => {
+        const mountObserver = new MutationObserver(records => {
+          // Divider previews change only the column's inline width. They do
+          // not need the shell and permission-dialog scan on every drag frame.
+          if (records.every(record => record.attributeName === 'style' &&
+              record.target.matches('.mP3x-q_centerCol') &&
+              record.target.querySelector('.lan-conversation-resize[data-dragging=true]'))) return;
           if (!queued) queued = requestAnimationFrame(() => { queued = 0; bind(); send('ready'); });
         });
         mountObserver.observe(document.body, {childList: true, subtree: true, attributes: true,

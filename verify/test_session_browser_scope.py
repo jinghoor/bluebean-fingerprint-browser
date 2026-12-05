@@ -3,13 +3,16 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from session_browser_scope import SessionBrowserScopes
-from lan_bridge import Bridge
+from lan_bridge import Bridge, BrowserExecutionLock
 from browser_backend import BrowserBackend
 
 
@@ -30,7 +33,12 @@ class ScopeTests(unittest.TestCase):
         self.known = {f"fb-{i:03}" for i in range(12, 23)}
         self.bridge = Bridge.__new__(Bridge)
         self.bridge.browser_scopes = self.scopes
-        self.bridge.execution_lock = threading.RLock()
+        self.bridge.execution_lock = BrowserExecutionLock()
+        self.bridge._background_open_lock = threading.Lock()
+        self.bridge.udd = Path(self.tmp.name)
+        self.bridge._page_activity_lock = threading.Lock()
+        self.bridge._page_activity = {}
+        self.bridge._page_waiting = set()
         self.bridge.backend = Backend()
         self.bridge.permissions = {}
         self.calls = []
@@ -244,6 +252,213 @@ class ScopeTests(unittest.TestCase):
         backend.live_state = lambda: {'envs': [{'env_id': 'fb-020', 'tabs': [{'target_id': 'right'}]}]}
         backend.targets = lambda: [{'id': 'wrong'}, {'id': 'right'}]
         self.assertEqual(backend.target_for_env('fb-020')['id'], 'right')
+
+    def test_native_selected_tab_wins_over_first_tab_and_visibility(self):
+        backend = BrowserBackend()
+        backend.live_state = lambda: {'active': 'fb-020', 'envs': [{
+            'env_id': 'fb-020', 'tabs': [
+                {'target_id': 'first', 'selected': False},
+                {'target_id': 'second', 'selected': True},
+            ],
+        }]}
+        backend.targets = lambda: [{'id': 'first'}, {'id': 'second'}]
+        with patch.object(backend, '_visibility', side_effect=AssertionError):
+            self.assertEqual(backend.target_for_env('fb-020')['id'], 'second')
+
+    def test_duplicate_existing_urls_return_choices_without_opening_tab(self):
+        self.grant(['fb-020'])
+        tabs = [{'target_id': name, 'url': 'https://example.org/'}
+                for name in ('one', 'two')]
+        with patch.object(self.bridge, '_session_pages', return_value={'fb-020': ('fb-020', tabs)}):
+            result = self.task(pages=[{'env': 'fb-020', 'url': 'https://example.org:443'}])
+        self.assertEqual(result['error_code'], 'TAB_SELECTION_REQUIRED')
+        self.assertEqual([tab['tab_id'] for tab in result['candidates']], ['one', 'two'])
+        self.assertEqual(self.calls, [])
+
+    def test_no_background_creation_on_old_kernel(self):
+        backend = BrowserBackend()
+        with patch.object(backend, 'live_state', return_value={}), patch('env_cli.send') as send:
+            with self.assertRaises(RuntimeError):
+                backend.open_background_tab('fb-020', 'https://example.org/')
+        send.assert_not_called()
+
+    def test_page_request_prefers_selected_reuses_url_and_opens_missing_url(self):
+        self.grant(['fb-020'])
+        backend = self.bridge.backend
+        tabs = [
+            {'target_id': 'first', 'url': 'https://example.org/', 'selected': False},
+            {'target_id': 'second', 'url': 'https://example.org/orders', 'selected': True},
+        ]
+        backend.background_page = Mock(return_value=nullcontext())
+        backend.step_context = nullcontext
+        backend._cdp = Mock()
+        backend.open_background_tab = Mock(return_value='new')
+        self.bridge._run_step = Mock(return_value={'ok': True})
+        with patch.object(self.bridge, '_session_pages', return_value={'fb-020': ('fb-020', tabs)}):
+            selected = self.task(pages=[{'env': 'fb-020'}])
+            matched = self.task(pages=[{'env': 'fb-020', 'url': 'https://example.org:443'}])
+            opened = self.task(pages=[{'env': 'fb-020', 'url': 'https://example.org/cart'}])
+        self.assertEqual(list(selected['per_page']), ['second'])
+        self.assertEqual(list(matched['per_page']), ['first'])
+        self.assertEqual(list(opened['per_page']), ['new'])
+        backend.open_background_tab.assert_called_once_with('fb-020', 'https://example.org/cart')
+
+    def test_pinned_tasks_only_resolve_tabs_from_the_bound_account(self):
+        self.grant(['fb-020'])
+        self.grant(['fb-020'], 'B')
+        self.scopes.bind_account('A', 'fb-020', 'account-a')
+        self.scopes.bind_account('B', 'fb-020', 'account-b')
+        self.bridge.env_management = Mock()
+        self.bridge.env_management.agent_session.side_effect = (
+            lambda scopes, session, parent: scopes.selected_account(session, parent)
+        )
+        backend = self.bridge.backend
+        backend.live_state = Mock(return_value={'envs': [
+            {'env_id': f'account-{account}', 'tabs': [{
+                'target_id': f'tab-{account}', 'url': 'https://example.org/orders', 'selected': True,
+            }]} for account in ('a', 'b')
+        ]})
+        backend.background_page = Mock(return_value=nullcontext())
+        backend.step_context = nullcontext
+        backend._cdp = Mock()
+        self.bridge._run_step = Mock(return_value={'ok': True})
+        candidate = {'env': 'fb-020', 'url': 'https://example.org/orders'}
+        args = {'pages': [candidate], 'steps': [{'observe': {}}]}
+        self.assertEqual(list(self.bridge.run_task(args, session_id='A')['per_page']), ['tab-a'])
+        self.assertEqual(list(self.bridge.run_task(args, session_id='B')['per_page']), ['tab-b'])
+        mismatched = self.task(pages=[{'env': 'fb-020', 'tab_id': 'tab-b'}])
+        self.assertFalse(mismatched['ok'])
+        self.assertEqual(self.bridge._run_step.call_count, 2)
+
+    def test_page_activity_stop_is_bound_to_the_requested_session_and_tab(self):
+        stop_a = threading.Event()
+        stop_b = threading.Event()
+        self.bridge._page_activity.update({
+            ('A', 'tab-a'): ('fb-020', 'Orders', stop_a),
+            ('B', 'tab-b'): ('fb-021', 'Inventory', stop_b),
+        })
+        self.assertEqual(self.bridge.page_activity('A', 'tab-b')[0]['state'], 'running')
+        self.assertFalse(stop_b.is_set())
+        self.assertEqual(self.bridge.page_activity('A', 'tab-a')[0]['state'], 'stopping')
+        self.assertTrue(stop_a.is_set())
+
+    def test_independent_requests_overlap_with_same_tab_serialized_across_sessions(self):
+        self.grant(['fb-020'])
+        self.grant(['fb-020'], 'B')
+        self.bridge.permissions['max_parallel'] = 2
+        backend = self.bridge.backend
+        backend.background_page = Mock(return_value=nullcontext())
+        backend.step_context = nullcontext
+        backend._cdp = Mock()
+        tabs = [{'target_id': target, 'url': f'https://example.org/{target}'}
+                for target in ('one', 'two', 'three')]
+        started = {label: threading.Event() for label in ('first', 'same', 'other', 'limit')}
+        release = threading.Event()
+
+        def step(env, step, session):
+            label = step['type']['text']
+            started[label].set()
+            if label in ('first', 'other') and not release.wait(4):
+                raise TimeoutError('test did not release the running actions')
+            return {'ok': True}
+
+        def submit(tab_id, label, session):
+            return self.bridge.run_task({'pages': [{'env': 'fb-020', 'tab_id': tab_id,
+                'steps': [{'type': {'id': 'e0', 'text': label}}]}]}, session_id=session)
+
+        self.bridge._run_step = step
+        with patch.object(self.bridge, '_session_pages', return_value={'fb-020': ('fb-020', tabs)}):
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                first = workers.submit(submit, 'one', 'first', 'A')
+                try:
+                    self.assertTrue(started['first'].wait(2))
+                    same = workers.submit(submit, 'one', 'same', 'B')
+                    other = workers.submit(submit, 'two', 'other', 'B')
+                    self.assertTrue(started['other'].wait(2))
+                    limited = workers.submit(submit, 'three', 'limit', 'B')
+                    self.assertFalse(started['limit'].wait(.1))
+                    self.assertFalse(started['same'].is_set())
+                    self.assertTrue(self.bridge.execution_busy())
+                    self.assertEqual([item['tab_id'] for item in self.bridge.page_activity('A')], ['one'])
+                    self.assertEqual([item['tab_id'] for item in self.bridge.page_activity('B')], ['two'])
+                finally:
+                    release.set()
+                self.assertTrue(all(job.result(timeout=3)['ok'] for job in (first, same, other, limited)))
+        self.assertTrue(started['same'].is_set())
+        self.assertEqual(self.bridge.page_activity('B'), [])
+        self.assertFalse(self.bridge.execution_busy())
+
+    def test_independent_requests_reuse_a_tab_opened_during_planning(self):
+        self.grant(['fb-020'])
+        backend = self.bridge.backend
+        backend.background_page = Mock(return_value=nullcontext())
+        backend.step_context = nullcontext
+        backend._cdp = Mock()
+        self.bridge._run_step = Mock(return_value={'ok': True})
+        both_planned = threading.Barrier(2, timeout=3)
+        url = 'https://example.org/shared'
+        tabs = []
+
+        def catalog(session, environments):
+            snapshot = list(tabs)
+            if not self.bridge._background_open_lock.locked():
+                both_planned.wait()
+            return {'fb-020': ('fb-020', snapshot)}
+
+        def open_tab(owner, url):
+            tabs.append({'target_id': 'new', 'url': url})
+            return 'new'
+
+        backend.open_background_tab = Mock(side_effect=open_tab)
+        with patch.object(self.bridge, '_session_pages', side_effect=catalog):
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                results = list(workers.map(lambda _: self.task(
+                    pages=[{'env': 'fb-020', 'url': url}]), range(2)))
+        self.assertTrue(all(result['ok'] and list(result['per_page']) == ['new'] for result in results))
+        backend.open_background_tab.assert_called_once_with('fb-020', url)
+
+    def test_closing_a_tab_during_a_wait_clears_activity_and_skips_later_steps(self):
+        self.grant(['fb-020'])
+        backend = self.bridge.backend
+        backend.background_page = Mock(return_value=nullcontext())
+        backend._owned_background_tab = Mock(return_value=None)
+        self.bridge._run_step = Mock()
+        tab = {'target_id': 'closed-tab', 'url': 'https://example.org/', 'selected': True}
+        with patch.object(self.bridge, '_session_pages', return_value={'fb-020': ('fb-020', [tab])}):
+            reply = self.task(pages=[{'env': 'fb-020', 'steps': [
+                {'wait': {'ms': 0}}, {'observe': {}},
+            ]}])
+        self.assertFalse(reply['ok'])
+        self.assertIn('已关闭', reply['per_page']['closed-tab']['error'])
+        self.assertEqual(self.bridge.page_activity('A'), [])
+        self.bridge._run_step.assert_not_called()
+
+    def test_stopping_a_tab_dismisses_its_pending_approval(self):
+        self.grant(['fb-020'])
+        backend = self.bridge.backend = BrowserBackend()
+        backend._cdp = Mock()
+        backend._owned_background_tab = Mock(return_value={'selected': True})
+        self.bridge._approval_lock = threading.Lock()
+        self.bridge.approval_seq = 0
+        self.bridge.permissions.update(preset='workspace', approval_timeout_s=4)
+        tab = {'target_id': 'tab', 'url': 'https://example.org/', 'selected': True}
+        request = self.bridge.udd / 'approval-request.json'
+        with patch.object(self.bridge, '_session_pages', return_value={'fb-020': ('fb-020', [tab])}):
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                pending = workers.submit(self.task, pages=[{'env': 'fb-020', 'steps': [
+                    {'type': {'id': 'e0', 'text': 'should not be written'}},
+                ]}])
+                deadline = time.monotonic() + 2
+                while not request.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(request.exists())
+                self.assertEqual(self.bridge.page_activity('A')[0]['state'], 'waiting')
+                self.bridge.page_activity('A', 'tab')
+                result = pending.result(timeout=2)['per_page']['tab']
+        self.assertEqual(result['error_code'], 'TAB_TASK_CANCELLED')
+        self.assertFalse(request.exists())
+        self.assertEqual(self.bridge.page_activity('A'), [])
+        backend._cdp.return_value.send.assert_not_called()
 
 
 if __name__ == '__main__':

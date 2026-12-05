@@ -22,6 +22,8 @@ import secrets
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,7 +31,7 @@ from _runtime_state import atomic_json
 
 sys.path.insert(0, str(Path(__file__).parent))
 from bluebean_paths import APP_ROOT, DATA_ROOT, PROFILE_DIR
-from browser_backend import BrowserBackend                           # noqa: E402
+from browser_backend import BackgroundTabInUse, BrowserBackend, BrowserControlUnavailable  # noqa: E402
 from dsh_sessions import SessionManager                              # noqa: E402
 from session_browser_scope import SessionBrowserScopes               # noqa: E402
 from bridge_runtime import source_revision
@@ -42,6 +44,7 @@ LOG = logging.getLogger("lan_bridge")
 PROTOCOL_VERSION = "1"
 TOKEN_FILE = DATA_ROOT / ".lan-bridge.json"
 AUDIT_FILE = DATA_ROOT / "logs" / "agent-audit.jsonl"
+_AUDIT_LOCK = threading.Lock()
 
 # Permission preset per §18 of the design doc; `full` is the operator's choice, so the
 # bridge allows writes and only keeps the audit trail and the kill switch.
@@ -85,16 +88,37 @@ MUTATING_STEPS = {"act", "type", "clear", "key", "select", "check", "range",
                   "goto", "new_tab", "switch_tab", "close_tab", "dialog",
                   "clicks", "batch", "scroll"}
 
+BACKGROUND_READS = {"observe", "read", "shot", "wait", "accessibility"}
+BACKGROUND_STEPS = BACKGROUND_READS | {
+    "act", "type", "clear", "key", "select", "check", "range", "drag",
+    "canvas", "date_time", "menu_select", "scroll_into_view", "goto", "scroll", "wait_for",
+}
+
 
 def needs_approval(preset: str, step: str) -> bool:
     """`full` never asks; `workspace` asks before anything that changes the page."""
     return preset != "full" and step in MUTATING_STEPS
 
 
+def page_url(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        port = parsed.port or {"http": 80, "https": 443}[parsed.scheme]
+    except ValueError:
+        return None
+    return parsed.scheme, parsed.hostname, port, parsed.path or "/", parsed.query, parsed.fragment
+
+
 def audit(record: dict) -> None:
     AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
     record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **record}
-    with AUDIT_FILE.open("a", encoding="utf-8") as fh:
+    with _AUDIT_LOCK, AUDIT_FILE.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
@@ -124,12 +148,90 @@ def validate_proxy_config(value: str) -> str:
     return f"{parsed.scheme.lower()}://{host}:{port}"
 
 
+class BrowserExecutionLock:
+    """Exclusive access for environment switching and shared access for pinned tabs."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._background_requests = 0
+        self._exclusive_waiters = 0
+        self._active_tabs = set()
+        self._queued_tabs = {}
+
+    def acquire(self, blocking=True):
+        condition = self._condition
+        if not condition.acquire(blocking):
+            return False
+        if not blocking and self._background_requests:
+            condition.release()
+            return False
+        self._exclusive_waiters += 1
+        try:
+            try:
+                condition.wait_for(lambda: not self._background_requests)
+            finally:
+                self._exclusive_waiters -= 1
+        except BaseException:
+            condition.notify_all()
+            condition.release()
+            raise
+        return True
+
+    def release(self):
+        self._condition.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+    @contextmanager
+    def background(self):
+        condition = self._condition
+        with condition:
+            condition.wait_for(lambda: not self._exclusive_waiters)
+            self._background_requests += 1
+        try:
+            yield
+        finally:
+            with condition:
+                self._background_requests -= 1
+                condition.notify_all()
+
+    @contextmanager
+    def tab(self, tab_id, limit):
+        condition = self._condition
+        ticket = object()
+        with condition:
+            queue = self._queued_tabs.setdefault(tab_id, [])
+            queue.append(ticket)
+            try:
+                condition.wait_for(lambda: queue[0] is ticket
+                                   and tab_id not in self._active_tabs
+                                   and len(self._active_tabs) < limit)
+                self._active_tabs.add(tab_id)
+            finally:
+                queue.remove(ticket)
+                if not queue:
+                    del self._queued_tabs[tab_id]
+                condition.notify_all()
+        try:
+            yield
+        finally:
+            with condition:
+                self._active_tabs.remove(tab_id)
+                condition.notify_all()
+
+
 class Bridge:
     def __init__(self) -> None:
         self.backend = BrowserBackend()
         self.snapshots: dict[str, dict] = {}
         self.udd = PROFILE_DIR
         self.approval_seq = 0
+        self._approval_lock = threading.Lock()
         self.sessions = SessionManager(DATA_ROOT / ".dsh-sdk")
         self.permissions = dict(DEFAULT_PERMISSIONS)
         from environment_status import AgentActivity
@@ -144,7 +246,11 @@ class Bridge:
         from env_management import EnvironmentManagement
         self.env_management = EnvironmentManagement(self)
         # Switching a parked environment changes the shared native window.
-        self.execution_lock = threading.RLock()
+        self.execution_lock = BrowserExecutionLock()
+        self._background_open_lock = threading.Lock()
+        self._page_activity_lock = threading.Lock()
+        self._page_activity = {}
+        self._page_waiting = set()
         perm_file = DATA_ROOT / "lan-permissions.json"
         if perm_file.exists():
             try:
@@ -155,7 +261,8 @@ class Bridge:
     # ------------------------------------------------------------------ steps
 
     # ------------------------------------------------------------------ approvals
-    def ask_approval(self, env: str | None, step: str, args: dict) -> tuple[bool, str]:
+    def ask_approval(self, env: str | None, step: str, args: dict,
+                     *, check_pending=None, stop: threading.Event | None = None) -> tuple[bool, str]:
         """Ask the UI and wait for an answer; returns (allowed, decision_string)."""
         self.approval_seq += 1
         request_id = f"ap-{int(time.time())}-{self.approval_seq}"
@@ -163,22 +270,38 @@ class Bridge:
         response_path = self.udd / "approval-response.json"
         if response_path.exists():
             response_path.unlink()
-        request_path.write_text(json.dumps({
+        atomic_json(request_path, {
             "id": request_id, "env": env or "", "step": step, "args": args,
             "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }, ensure_ascii=False), encoding="utf-8")
-        deadline = time.time() + float(self.permissions.get("approval_timeout_s", 120))
-        while time.time() < deadline:
+        })
+        deadline = time.monotonic() + float(self.permissions.get("approval_timeout_s", 120))
+        next_check = time.monotonic()
+        while time.monotonic() < deadline:
+            try:
+                if stop is not None and stop.is_set():
+                    raise InterruptedError("已停止该标签页的任务")
+                if check_pending is not None and time.monotonic() >= next_check:
+                    check_pending()
+                    next_check = time.monotonic() + 1
+            except (InterruptedError, BrowserControlUnavailable, PermissionError):
+                try:
+                    request_path.unlink(missing_ok=True)
+                except OSError:
+                    LOG.warning("Could not remove cancelled browser approval", exc_info=True)
+                raise
             try:
                 answer = json.loads(response_path.read_text(encoding="utf-8"))
             except (FileNotFoundError, json.JSONDecodeError):
-                time.sleep(0.05)
-                continue
-            if answer.get("id") == request_id:
+                answer = {}
+            if isinstance(answer, dict) and answer.get("id") == request_id:
                 allowed = bool(answer.get("allow"))
                 print(f"[approval] {request_id} {step} -> "
                       f"{'allow' if allowed else 'deny'}", flush=True)
                 return allowed, ("allow" if allowed else "deny")
+            if stop is not None:
+                stop.wait(0.05)
+            else:
+                time.sleep(0.05)
         print(f"[approval] {request_id} {step} -> timeout", flush=True)
         return False, "timeout"
 
@@ -230,22 +353,60 @@ class Bridge:
         args = args or {}
         decision = "allow"
         preset = str(self.permissions.get("preset", "full"))
+        background_key = self.backend.background_key() if isinstance(self.backend, BrowserBackend) else None
         if needs_approval(preset, name):
-            allowed, decision = self.ask_approval(env, name, args)
+            approval_lock = getattr(self, "_approval_lock", None)
+            if background_key:
+                activity_key = (background_key[0], background_key[2])
+                with self._page_activity_lock:
+                    _, _, stop = self._page_activity[activity_key]
+                    self._page_waiting.add(activity_key)
+
+                def check_pending():
+                    if self.backend._owned_background_tab(background_key[1], background_key[2]) is None:
+                        raise BrowserControlUnavailable("指定标签页已关闭或不属于所选环境")
+
+                try:
+                    self._publish_page_activity()
+                    next_check = time.monotonic()
+                    while not approval_lock.acquire(timeout=0.05):
+                        if stop.is_set():
+                            raise InterruptedError("已停止该标签页的任务")
+                        if time.monotonic() >= next_check:
+                            check_pending()
+                            next_check = time.monotonic() + 1
+                    try:
+                        if stop.is_set():
+                            raise InterruptedError("已停止该标签页的任务")
+                        allowed, decision = self.ask_approval(env, name, args, check_pending=check_pending, stop=stop)
+                    finally:
+                        approval_lock.release()
+                finally:
+                    with self._page_activity_lock:
+                        self._page_waiting.discard(activity_key)
+                    self._publish_page_activity()
+            elif approval_lock is None:
+                allowed, decision = self.ask_approval(env, name, args)
+            else:
+                with approval_lock:
+                    allowed, decision = self.ask_approval(env, name, args)
             if not allowed:
                 audit({"step": name, "env": env, "args": args, "ms": 0,
                        "preset": preset, "decision": decision})
                 return {"step": name, "denied": True, "decision": decision,
                         "error": f"approval {decision}"}
         started = time.perf_counter()
+        if background_key and name not in BACKGROUND_READS and (
+                name != "wait_for" or args.get("auto_scroll")):
+            self.backend.require_background_input(background_key[1], background_key[2])
         if name == "observe":
             result = self.backend.observe(env, int(args.get("limit", 160)))
-            observation = self.backend.observations.get(result.get('env',env or ''))
+            observation = self.backend.observations.get(background_key or result.get('env', env or ''))
             summary = getattr(observation,'summary',None)
             if isinstance(summary,dict):
-                self.snapshots[env or ''] = summary
+                self.snapshots[background_key or env or ''] = summary
             else:
-                self.snapshots.pop(env or '',None)
+                self.snapshots.pop(background_key or env or '', None)
         elif name == "act":
             result = self.backend.act(env, args["id"], args.get("action", "click"))
         elif name == "type":
@@ -335,7 +496,7 @@ class Bridge:
         snapshot_warning = None
         # Mutating steps answer "what happened" without a second round trip from the agent.
         if name in ("act", "type", "clear", "key", "select", "check", "range", "drag", "canvas", "date_time", "menu_select", "scroll_into_view", "upload_file", "download_wait", "clipboard", "goto", "new_tab", "switch_tab", "close_tab", "dialog", "scroll") and result.get('ok') is not False:
-            key = env or ""
+            key = background_key or env or ""
             before = self.snapshots.get(key, {})
             try:
                 after = self.backend.snapshot(env)
@@ -374,12 +535,254 @@ class Bridge:
         return False
 
     def run_task(self, payload: dict, *, session_id: str | None = None) -> dict:
+        if session_id is not None and ("pages" in payload or payload.get("mode") == "parallel"):
+            with self.execution_lock.background():
+                return self._run_background_task(payload, session_id)
         with self.execution_lock:
             self.backend.strict_resolution = session_id is not None
             try:
                 return self._run_task(payload, session_id=session_id)
             finally:
                 self.backend.strict_resolution = False
+
+    def _session_environment(self, session_id: str, env: str) -> str:
+        self.browser_scopes.require(session_id, [env])
+        manager = getattr(self, "env_management", None)
+        if manager and hasattr(manager, "agent_session"):
+            return manager.agent_session(self.browser_scopes, session_id, env)
+        return manager.selected_session(env) if manager else env
+
+    def _session_pages(self, session_id: str, environments: list[str]) -> dict:
+        owners = {env: self._session_environment(session_id, env) for env in environments}
+        live = self.backend.live_state(max_age=0).get("envs", []) if owners else []
+        tabs = {row["env_id"]: row.get("tabs", []) for row in live}
+        return {env: (owner, tabs.get(owner, [])) for env, owner in owners.items()}
+
+    def _publish_page_activity(self) -> None:
+        import env_cli
+        path = env_cli.resolve_profile_dir(self.udd) / "agent-page-activity.json"
+        with self._page_activity_lock:
+            pages = {key[1]: self._page_state(key, stop)
+                     for key, (_, _, stop) in self._page_activity.items()}
+            try:
+                atomic_json(path, {"pages": pages, "recent": list(pages)})
+            except OSError:
+                LOG.warning("Could not update browser tab activity", exc_info=True)
+
+    def _page_state(self, key, stop):
+        if stop.is_set():
+            return "stopping"
+        return "waiting" if key in self._page_waiting else "running"
+
+    def page_activity(self, session_id: str, stop_tab_id: str | None = None) -> list[dict]:
+        session_id = self.browser_scopes.session_key(session_id)
+        with self._page_activity_lock:
+            rows = []
+            for (session, tab_id), (env, title, stop) in self._page_activity.items():
+                if session != session_id:
+                    continue
+                if stop_tab_id == tab_id:
+                    stop.set()
+                rows.append({"env": env, "tab_id": tab_id, "title": title,
+                             "state": self._page_state((session, tab_id), stop)})
+        if stop_tab_id and any(row["tab_id"] == stop_tab_id for row in rows):
+            self._publish_page_activity()
+        return rows
+
+    def _run_background_task(self, payload: dict, session_id: str) -> dict:
+        if self.permissions.get("kill_switch"):
+            return {"ok": False, "error": "bridge disabled by kill_switch"}
+        if payload.get("mode", "parallel") != "parallel":
+            return {"ok": False, "error": "pages requires parallel mode"}
+        pages = payload.get("pages")
+        shared_steps = payload.get("steps")
+        if "pages" in payload:
+            if ("env" in payload or "targets" in payload or not isinstance(pages, list) or
+                    not 1 <= len(pages) <= 32 or any(
+                        not isinstance(page, dict) or
+                        not isinstance(page.get("env"), str) or not page["env"] or
+                        ("tab_id" in page and (
+                            not isinstance(page["tab_id"], str) or not page["tab_id"] or "url" in page)) or
+                        ("url" in page and page_url(page["url"]) is None)
+                        for page in pages)):
+                return {"ok": False, "error": "pages requires 1–32 environments with optional tab_id or HTTP(S) URL"}
+            environments = list(dict.fromkeys(page["env"] for page in pages))
+        else:
+            allowed = self.browser_scopes.get(session_id)["env_ids"]
+            environments = payload.get("targets")
+            env = payload.get("env")
+            if "targets" in payload and ("env" in payload or not isinstance(environments, list)):
+                return {"ok": False, "error": "use env or targets"}
+            environments = environments or ([env] if "env" in payload else allowed)
+            if environments == ["*"]:
+                environments = allowed
+            if not environments or any(not isinstance(item, str) or not item for item in environments):
+                return {"ok": False, "error": "请选择本会话可操作的浏览器环境"}
+            environments = list(dict.fromkeys(environments))
+        try:
+            self.browser_scopes.require(session_id, environments)
+            catalog = self._session_pages(session_id, environments)
+        except (RuntimeError, ValueError, PermissionError) as exc:
+            return {"ok": False, "error": str(exc), "scope_denied": isinstance(exc, PermissionError)}
+
+        def selection_required(env, candidates):
+            return {"ok": False, "error_code": "TAB_SELECTION_REQUIRED",
+                    "error": "请选择要操作的标签页", "env": env,
+                    "candidates": [{"tab_id": tab["target_id"], "title": tab.get("title", ""),
+                                    "url": tab.get("url", "")} for tab in candidates]}
+
+        jobs = {}
+        titles = {}
+        planned = {}
+        for page in pages if pages is not None else [{"env": env} for env in environments]:
+            env = page["env"]
+            owner, tabs = catalog[env]
+            tabs = [tab for tab in tabs if tab.get("target_id")]
+            tab_id = page.get("tab_id")
+            url = page.get("url")
+            if tab_id:
+                if not any(tab["target_id"] == tab_id for tab in tabs):
+                    return {"ok": False, "error": "标签页已关闭或不属于所选环境", "tab_id": tab_id}
+            else:
+                candidates = ([tab for tab in tabs if page_url(tab.get("url")) == page_url(url)]
+                              if url else [tab for tab in tabs if tab.get("selected") is True] or tabs)
+                if len(candidates) != 1 and (candidates or not url):
+                    return selection_required(env, candidates)
+                if candidates:
+                    tab_id = candidates[0]["target_id"]
+            steps = page.get("steps", shared_steps)
+            if not isinstance(steps, list) or not steps:
+                return {"ok": False, "error": "每个标签页需要至少一个步骤", "tab_id": tab_id}
+            for step in steps:
+                if not isinstance(step, dict) or len(step) != 1:
+                    return {"ok": False, "error": "每个步骤必须包含一个动作"}
+                name, args = next(iter(step.items()))
+                if name not in BACKGROUND_STEPS or (args is not None and not isinstance(args, dict)):
+                    return {"ok": False, "error": f"后台任务不支持此动作：{name}"}
+                if name == "goto":
+                    if page_url((args or {}).get("url")) is None:
+                        return {"ok": False, "error": "后台导航需要有效的 HTTP 或 HTTPS 地址"}
+                if name == "key":
+                    keys = (args or {}).get("keys")
+                    if not isinstance(keys, list) or not keys or any(
+                            not isinstance(key, str) or "+" in key or key.upper() in
+                            {"CONTROL", "CTRL", "ALT", "META", "SHIFT", "INSERT"} for key in keys):
+                        return {"ok": False, "error": "后台键盘步骤仅支持独立按键"}
+            key = tab_id or (owner, page_url(url))
+            if key in planned:
+                return {"ok": False, "error": "标签页重复", "tab_id": tab_id}
+            planned[key] = (tab_id, env, owner, url, steps)
+
+        for tab_id, env, owner, url, steps in planned.values():
+            if tab_id is None:
+                if needs_approval(str(self.permissions.get("preset", "full")), "new_tab"):
+                    with self._approval_lock:
+                        approved, reason = self.ask_approval(owner, "new_tab", {"url": url})
+                    if not approved:
+                        return {"ok": False, "error": f"approval {reason}", "env": env}
+                try:
+                    with self._background_open_lock:
+                        current_owner, tabs = self._session_pages(session_id, [env])[env]
+                        if current_owner != owner:
+                            raise PermissionError("本会话的账号目标已变化")
+                        matches = [tab for tab in tabs if tab.get("target_id")
+                                   and page_url(tab.get("url")) == page_url(url)]
+                        if len(matches) > 1:
+                            return selection_required(env, matches)
+                        tab_id = (matches[0]["target_id"] if matches
+                                  else self.backend.open_background_tab(owner, url))
+                except (RuntimeError, ValueError, PermissionError) as exc:
+                    return {"ok": False, "error": str(exc), "env": env}
+            if tab_id in jobs:
+                return {"ok": False, "error": "标签页重复", "tab_id": tab_id}
+            jobs[tab_id] = (env, owner, steps)
+            titles[tab_id] = next((tab.get("title") or tab.get("url", "")
+                                   for tab in catalog[env][1] if tab.get("target_id") == tab_id),
+                                  url or "")
+
+        def run_page(job):
+            with self.execution_lock.tab(job[0], limit):
+                return run_active_page(job)
+
+        def run_active_page(job):
+            tab_id, (env, _, _) = job
+            stop = threading.Event()
+            activity_key = (session_id, tab_id)
+            with self._page_activity_lock:
+                self._page_activity[activity_key] = (env, titles[tab_id], stop)
+            try:
+                self._publish_page_activity()
+                return execute_page(job, stop)
+            finally:
+                with self._page_activity_lock:
+                    self._page_activity.pop(activity_key, None)
+                    self._page_waiting.discard(activity_key)
+                self._publish_page_activity()
+
+        def execute_page(job, stop):
+            tab_id, (env, owner, steps) = job
+            results = []
+            activity_key = (session_id, tab_id)
+            def set_waiting(waiting):
+                with self._page_activity_lock:
+                    if waiting:
+                        self._page_waiting.add(activity_key)
+                    else:
+                        self._page_waiting.discard(activity_key)
+                self._publish_page_activity()
+
+            def authorize():
+                if stop.is_set():
+                    raise InterruptedError("已停止该标签页的任务")
+                if self._session_environment(session_id, env) != owner:
+                    raise PermissionError("本会话的账号目标已变化")
+
+            with self.backend.background_page(session_id, owner, tab_id, authorize, set_waiting, stop=stop):
+                for step in steps:
+                    name, args = next(iter(step.items()))
+                    dispatched = False
+                    try:
+                        authorize()
+                        with self._page_activity_lock:
+                            entry = self._page_activity.pop(activity_key)
+                            self._page_activity[activity_key] = entry
+                        if name == "wait":
+                            duration = float((args or {}).get("ms", 200)) / 1000
+                            if not 0 <= duration <= 30:
+                                raise ValueError("wait.ms must be between 0 and 30000")
+                            deadline = time.monotonic() + duration
+                            while True:
+                                stop.wait(min(1.0, max(0.0, deadline - time.monotonic())))
+                                authorize()
+                                if self.backend._owned_background_tab(owner, tab_id) is None:
+                                    raise BrowserControlUnavailable("指定标签页已关闭或不属于所选环境")
+                                if time.monotonic() >= deadline:
+                                    break
+                            results.append({"step": "wait", "waited_ms": duration * 1000})
+                            continue
+                        with self.backend.step_context():
+                            self.backend._cdp(owner)
+                            dispatched = True
+                            result = self._run_step(owner, step, session_id)
+                        results.append(result)
+                        if result.get("ok") is False or result.get("denied") or result.get("error"):
+                            return {"ok": False, "env": env, "results": results}
+                    except Exception as exc:
+                        failure = {"ok": False, "env": env, "results": results,
+                                "error": str(exc)[:300],
+                                "outcome_unknown": dispatched and name in MUTATING_STEPS}
+                        if isinstance(exc, BackgroundTabInUse):
+                            failure["error_code"] = "TAB_IN_USE"
+                        elif isinstance(exc, InterruptedError):
+                            failure["error_code"] = "TAB_TASK_CANCELLED"
+                        return failure
+            return {"ok": True, "env": env, "results": results}
+
+        limit = max(1, min(32, int(self.permissions.get("max_parallel", 4))))
+        with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="background-tab") as workers:
+            results = dict(zip(jobs, workers.map(run_page, jobs.items())))
+        return {"ok": all(result["ok"] for result in results.values()),
+                "mode": "parallel", "per_page": results}
 
     def _run_task(self, payload: dict, *, session_id: str | None = None) -> dict:
         if self.permissions.get("kill_switch"):
@@ -1103,7 +1506,24 @@ def make_handler(bridge: Bridge, token: str):
                 self._send({"ok": False, "error": f"bad json: {exc}"}, 400)
                 return
             try:
-                if self.path == "/v1/lan/session-scope":
+                if self.path == "/v1/lan/conversation-layout":
+                    path = DATA_ROOT / "conversation-layout.json"
+                    if payload == {}:
+                        try:
+                            layout = json.loads(path.read_text(encoding="utf-8"))
+                        except (FileNotFoundError, ValueError):
+                            layout = None
+                    else:
+                        if (not isinstance(payload, dict) or
+                                payload.get("mode") not in ("left", "right") or
+                                type(payload.get("width")) is not int or
+                                not 240 <= payload["width"] <= 720):
+                            self._send({"ok": False, "error": "invalid conversation layout"}, 400)
+                            return
+                        layout = {"mode": payload["mode"], "width": payload["width"]}
+                        atomic_json(path, layout)
+                    self._send({"ok": True, "layout": layout})
+                elif self.path == "/v1/lan/session-scope":
                     session_id = bridge.browser_scopes.session_key(payload.get("session_id"))
                     # Selecting a grant needs metadata, not a native command
                     # round trip (which can contend with live browser tasks).
@@ -1118,11 +1538,25 @@ def make_handler(bridge: Bridge, token: str):
                     envs = [{"env_id": e["env_id"], "display_name": e.get("display_name", e["env_id"])}
                             for e in live.get("envs", []) if e["env_id"] in allowed_envs]
                     self._send({"ok": True, **scope, "envs": envs})
+                elif self.path == "/v1/session/page-activity":
+                    tab_id = payload.get("stop_tab_id")
+                    if tab_id is not None and (not isinstance(tab_id, str) or not tab_id):
+                        self._send({"ok": False, "error": "invalid stop_tab_id"}, 400)
+                        return
+                    rows = bridge.page_activity(payload.get("session_id"), tab_id)
+                    self._send({"ok": True, "pages": rows})
                 elif self.path == "/v1/session/envs":
-                    scope = bridge.browser_scopes.get(payload.get("session_id"))
+                    session_id = payload.get("session_id")
+                    scope = bridge.browser_scopes.get(session_id)
                     envs = [{"env_id": e["env_id"], "display_name": e.get("display_name", e["env_id"])}
                             for e in bridge.backend.env_state().get("envs", [])
                             if e["env_id"] in scope["env_ids"]]
+                    if payload.get("include_tabs"):
+                        catalog = bridge._session_pages(session_id, [e["env_id"] for e in envs])
+                        for env in envs:
+                            env["tabs"] = [{"tab_id": tab["target_id"], "title": tab.get("title", ""),
+                                            "url": tab.get("url", ""), "selected": tab.get("selected")}
+                                           for tab in catalog[env["env_id"]][1] if tab.get("target_id")]
                     self._send({"ok": True, **scope, "envs": envs})
                 elif self.path == "/v1/session/task":
                     session_id = bridge.browser_scopes.session_key(payload.get("session_id"))
@@ -1153,6 +1587,15 @@ def main() -> int:
     args = parser.parse_args()
     port, token = load_token(args.port)
     bridge = Bridge()
+    bridge._publish_page_activity()
+    def refresh_page_activity():
+        while True:
+            time.sleep(2)
+            with bridge._page_activity_lock:
+                active = bool(bridge._page_activity)
+            if active:
+                bridge._publish_page_activity()
+    threading.Thread(target=refresh_page_activity, daemon=True).start()
     profile_dir = PROFILE_DIR
     threading.Thread(target=watch_chat_channel, args=(bridge, profile_dir),
                      daemon=True).start()

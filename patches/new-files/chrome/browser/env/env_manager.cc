@@ -39,6 +39,7 @@
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
+#include "chrome/browser/ui/tab_ui_helper.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
 #include "ui/base/base_window.h"
@@ -512,17 +513,32 @@ void EnvManager::HandleStartupCheck(const base::DictValue& command, std::string*
   base::JSONWriter::Write(out, result);
 }
 
+bool EnvManager::NewTab(const std::string& env_id, const std::string& url,
+                        std::string* error) {
+  return NewTab(env_id, url, error, false, nullptr);
+}
+
 bool EnvManager::NewTab(const std::string& env_id,
                         const std::string& url,
-                        std::string* error) {
+                        std::string* error,
+                        bool background,
+                        std::string* target_id) {
   const EnvProfile* existing = FindEnv(env_id);
   if (!existing) {
     *error = "unknown environment: " + env_id;
     return false;
   }
   if (StartupCheckBlocked(env_id) || (StartupCheckPort() && !startup_gates_.contains(env_id))) {
-    ShowStartupCheck(env_id);
+    if (!background) {
+      ShowStartupCheck(env_id);
+    }
     *error = "environment_startup_check_required";
+    return false;
+  }
+  BrowserWindowInterface* window = background ? EnsureMainWindow(false) : nullptr;
+  if (background && (!window || !window->GetTabStripModel() ||
+                     !window->GetTabStripModel()->GetActiveWebContents())) {
+    *error = "no window for " + env_id;
     return false;
   }
   // A copy: CreateTabForEnv does not touch `envs_`, and the caller's pointer must not be
@@ -542,19 +558,24 @@ bool EnvManager::NewTab(const std::string& env_id,
 
   // Every environment's tabs live in the one window: an inactive environment is a background
   // tab, which keeps loading and running.
-  BrowserWindowInterface* window = EnsureMainWindow();
+  if (!window) {
+    window = EnsureMainWindow();
+  }
   TabStripModel* strip = window ? window->GetTabStripModel() : nullptr;
-  if (!strip) {
+  if (!strip || (background && !strip->GetActiveWebContents())) {
     *error = "no window for " + env_id;
     return false;
   }
-  const bool is_active_env = (env_id == active_env_id_);
+  const bool activate = !background && env_id == active_env_id_;
   content::WebContents* added = contents.get();
+  if (target_id) {
+    *target_id = content::DevToolsAgentHost::GetOrCreateFor(added)->GetId();
+  }
   strip->AddWebContents(std::move(contents), strip->count(),
                         ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
-                        is_active_env ? AddTabTypes::ADD_ACTIVE
-                                      : AddTabTypes::ADD_NONE);
-  if (is_active_env) {
+                        activate ? AddTabTypes::ADD_ACTIVE
+                                 : AddTabTypes::ADD_NONE);
+  if (activate) {
     const int index = strip->GetIndexOfWebContents(added);
     if (index != TabStripModel::kNoTab) {
       strip->ActivateTabAt(index);
@@ -563,7 +584,7 @@ bool EnvManager::NewTab(const std::string& env_id,
                                 weak_factory_.GetWeakPtr()));
     }
   }
-  LOG(ERROR) << "ENVMGR: newtab env=" << env_id << " active=" << is_active_env
+  LOG(ERROR) << "ENVMGR: newtab env=" << env_id << " active=" << activate
              << " strip_now=" << strip->count();
   return true;
 }
@@ -655,6 +676,10 @@ BrowserWindowInterface* EnvManager::MainWindowIfReady() const {
 }
 
 BrowserWindowInterface* EnvManager::EnsureMainWindow() {
+  return EnsureMainWindow(true);
+}
+
+BrowserWindowInterface* EnvManager::EnsureMainWindow(bool allow_create) {
   ProfileBrowserCollection* collection =
       ProfileBrowserCollection::GetForProfile(profile_);
   if (!collection) {
@@ -687,6 +712,9 @@ BrowserWindowInterface* EnvManager::EnsureMainWindow() {
       BrowserCollection::Order::kCreation);
   if (!main_window) {
     main_window = initial_window;
+  }
+  if (!allow_create) {
+    return main_window;
   }
   if (main_window) {
     // A window that was hidden in an earlier session is restored parked off screen; if it does not
@@ -1355,6 +1383,7 @@ base::ListValue EnvManager::LiveTabsJson(const std::string& env_id) const {
           tab.Set("title", base::UTF16ToUTF8(contents->GetTitle()));
           tab.Set("target_id",
                   content::DevToolsAgentHost::GetOrCreateFor(contents)->GetId());
+          tab.Set("selected", contents == strip->GetActiveWebContents());
           // The partition is the tab's identity: reporting it lets verification assert on data instead of guessing
           // which DevTools target is "the one the product adopted".
           if (content::SiteInstance* site_instance = contents->GetSiteInstance()) {
@@ -1400,6 +1429,8 @@ std::string EnvManager::DescribeStateJson() const {
   root.Set("active", active_env_id_);
   root.Set("panel_tab", panel_tab_);
   root.Set("window_per_env", window_per_env_);
+  root.Set("background_tab_creation", true);
+  root.Set("shared_agent_input", true);
   root.Set("envs", std::move(list));
   std::string json;
   base::JSONWriter::Write(root, &json);
@@ -1555,6 +1586,11 @@ void EnvManager::SaveToDisk() const {
 }
 
 void EnvManager::PollCommandFile() {
+  const auto now = base::TimeTicks::Now();
+  if (now >= next_agent_page_refresh_) {
+    next_agent_page_refresh_ = now + base::Milliseconds(500);
+    RefreshAgentPageActivity();
+  }
   const base::FilePath dir = profile_->GetPath();
   const base::FilePath cmd = dir.AppendASCII(kCommandFileName);
   if (!base::PathExists(cmd)) {
@@ -1587,6 +1623,93 @@ void EnvManager::PollCommandFile() {
   const base::FilePath out = dir.AppendASCII(kResultFileName);
   base::WriteFile(out, result);
   LOG(ERROR) << "ENVMGR: command handled, result=" << result.substr(0, 120);
+}
+
+void EnvManager::RefreshAgentPageActivity() {
+  const auto path = profile_->GetPath().AppendASCII("agent-page-activity.json");
+  base::File::Info info;
+  std::string raw;
+  auto value = base::GetFileInfo(path, &info) &&
+                       base::Time::Now() - info.last_modified < base::Seconds(7) &&
+                       base::ReadFileToStringWithMaxSize(path, &raw, 65536)
+                   ? base::JSONReader::Read(raw, base::JSON_PARSE_RFC)
+                   : std::nullopt;
+  const auto* pages =
+      value && value->is_dict() ? value->GetDict().FindDict("pages") : nullptr;
+  const bool active = pages && !pages->empty();
+  if (!active && !has_agent_page_activity_) {
+    return;
+  }
+  has_agent_page_activity_ = active;
+  agent_preview_targets_.clear();
+  if (const auto* recent = pages ? value->GetDict().FindList("recent") : nullptr) {
+    for (const auto& id : *recent) {
+      const auto* state = id.is_string() ? pages->FindString(id.GetString()) : nullptr;
+      if (state && (*state == "running" || *state == "waiting")) {
+        agent_preview_targets_.push_back(id.GetString());
+      }
+    }
+  }
+  auto* collection = ProfileBrowserCollection::GetForProfile(profile_);
+  if (!collection) {
+    return;
+  }
+  collection->ForEach(
+      [pages](BrowserWindowInterface* window) {
+        auto* strip = window->GetTabStripModel();
+        if (!strip) {
+          return true;
+        }
+        for (int i = 0; i < strip->count(); ++i) {
+          auto* contents = strip->GetWebContentsAt(i);
+          if (!contents || EnvIdOf(contents).empty()) {
+            continue;
+          }
+          auto* helper = TabUIHelper::From(strip->GetTabAtIndex(i));
+          if (!helper) {
+            continue;
+          }
+          const auto* state = pages ? pages->FindString(
+              content::DevToolsAgentHost::GetOrCreateFor(contents)->GetId()) : nullptr;
+          helper->SetAgentPageActivity(
+              state && *state == "running" ? u"[Agent]" :
+              state && *state == "waiting" ? u"[Agent: waiting]" :
+              state && *state == "stopping" ? u"[Agent ...]" : u"");
+        }
+        return true;
+      },
+      BrowserCollection::Order::kCreation);
+}
+
+bool EnvManager::VisitAgentPreviewTab(
+    const std::string& target_id,
+    base::FunctionRef<void(TabStripModel*, int)> visit) const {
+  if (std::ranges::find(agent_preview_targets_, target_id) ==
+      agent_preview_targets_.end()) {
+    return false;
+  }
+  auto* collection = ProfileBrowserCollection::GetForProfile(profile_);
+  if (!collection) {
+    return false;
+  }
+  bool found = false;
+  collection->ForEach(
+      [&](BrowserWindowInterface* window) {
+        auto* strip = window->GetTabStripModel();
+        for (int i = 0; strip && i < strip->count(); ++i) {
+          auto* contents = strip->GetWebContentsAt(i);
+          if (!EnvIdOf(contents).empty() &&
+              content::DevToolsAgentHost::GetOrCreateFor(contents)->GetId() ==
+                  target_id) {
+            found = true;
+            visit(strip, i);
+            return false;
+          }
+        }
+        return true;
+      },
+      BrowserCollection::Order::kCreation);
+  return found;
 }
 
 content::WebContents* EnvManager::FindTabForEnv(const std::string& env_id) const {
@@ -2248,11 +2371,18 @@ void EnvManager::HandleCommand(const std::string& json, std::string* result) {
     }
     const std::string* url = d.FindString("url");
     std::string error;
-    if (NewTab(*env_id, url ? *url : std::string(), &error)) {
-      *result = "{\"ok\":true}";
+    std::string target_id;
+    const bool background = d.FindBool("background").value_or(false);
+    const bool ok = NewTab(*env_id, url ? *url : std::string(), &error,
+                           background, &target_id);
+    base::DictValue out;
+    out.Set("ok", ok);
+    if (ok) {
+      out.Set("target_id", target_id);
     } else {
-      *result = "{\"ok\":false,\"error\":\"" + error + "\"}";
+      out.Set("error", error);
     }
+    base::JSONWriter::Write(out, result);
     return;
   }
 

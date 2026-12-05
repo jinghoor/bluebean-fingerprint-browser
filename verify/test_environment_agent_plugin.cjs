@@ -37,6 +37,18 @@ const { tmpdir } = require('node:os')
     assert(registry.get('browser_task').description.includes('opaque'))
     assert(prompt.text({agent}).includes('不猜测e0'))
     assert(prompt.text({agent}).includes('不要轮询整页'));count++
+    const pageTasks = []
+    global.fetch = async (url, options) => {
+      assert(String(url).endsWith('/v1/session/task'))
+      pageTasks.push(JSON.parse(options.body))
+      return { ok: true, json: async () => ({ ok: true }) }
+    }
+    await run('browser_task', { env: 'fb-008', steps: [{ observe: {} }] }, 'current-page')
+    await run('browser_task', { mode: 'sequential', steps: [{ switch_tab: { index: 1 } }] }, 'explicit-switch')
+    assert.deepEqual(pageTasks.map(({ session_id, task }) => [session_id, task.mode]), [
+      ['plugin-session', 'parallel'], ['plugin-session', 'sequential'],
+    ])
+    global.fetch = realFetch;count++
     const catalog = await run('environment_catalog',{},'catalog')
     assert.equal(catalog.ok,true,JSON.stringify(catalog));assert.equal(catalog.tools.length,22);count++
     const created = await run('environment_save',{display_name:'Plugin create'},'create')

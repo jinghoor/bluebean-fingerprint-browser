@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "base/functional/function_ref.h"
+
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
@@ -128,6 +130,8 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   // detached set, so a caller can fill an environment before switching to it.
   bool NewTab(const std::string& env_id, const std::string& url,
               std::string* error);
+  bool NewTab(const std::string& env_id, const std::string& url,
+              std::string* error, bool background, std::string* target_id);
 
   // Navigates an environment's existing tab (in the strip or parked) to `url`.
   // When the environment has no tab yet the URL becomes its start URL, so
@@ -181,6 +185,12 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   // Snapshot for the command channel / CLI, as JSON.
   base::ListValue LiveTabsJson(const std::string& env_id) const;
   content::WebContents* FindTabForEnv(const std::string& env_id) const;
+  const std::vector<std::string>& agent_preview_targets() const {
+    return agent_preview_targets_;
+  }
+  bool VisitAgentPreviewTab(
+      const std::string& target_id,
+      base::FunctionRef<void(TabStripModel*, int)> visit) const;
   // Loopback socket for the automation bridge; only started when the browser
   // is launched with --lan-automation-port/--lan-automation-token.
   void MaybeStartAutomationServer();
@@ -219,6 +229,7 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   // and the tab strip is hidden so only the active environment is visible. Switching is a tab
   // activation, never a window operation.
   BrowserWindowInterface* EnsureMainWindow();
+  BrowserWindowInterface* EnsureMainWindow(bool allow_create);
   // Read-only lookup: never creates a window, safe during window construction.
   BrowserWindowInterface* MainWindowIfReady() const;
   void HideTabStrip();
@@ -259,6 +270,7 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   // answers in `<profile>/env-result.json`. Polling rather than a socket: a
   // switch is a human-scale action, and this avoids opening a port.
   void PollCommandFile();
+  void RefreshAgentPageActivity();
   void HandleCommand(const std::string& json, std::string* result);
 
   // Moves tabs that landed in the default partition into the active
@@ -312,6 +324,9 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   std::map<content::WebContents*, std::string> pending_adopt_env_;
   // Whether the pending tab was the selected one (its replacement must stay selected).
   std::set<content::WebContents*> pending_adopt_active_;
+  base::TimeTicks next_agent_page_refresh_;
+  bool has_agent_page_activity_ = false;
+  std::vector<std::string> agent_preview_targets_;
   base::WeakPtrFactory<EnvManager> weak_factory_{this};
 };
 

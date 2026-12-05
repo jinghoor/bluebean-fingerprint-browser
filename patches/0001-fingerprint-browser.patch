@@ -14360,3 +14360,106 @@ index 7788473df7..cbd0204822 100644
    String ToDataURL(const ImageEncodingMimeType mime_type,
                     const double& quality) const;
    bool EncodeImage(const ImageEncodingMimeType mime_type,
+diff --git a/chrome/browser/ui/tab_ui_helper.cc b/chrome/browser/ui/tab_ui_helper.cc
+index f469749b3f..ec31d6ed6c 100644
+--- a/chrome/browser/ui/tab_ui_helper.cc
++++ b/chrome/browser/ui/tab_ui_helper.cc
+@@ -13,6 +13,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/process/kill.h"
++#include "base/supports_user_data.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/favicon/favicon_utils.h"
+ #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
+@@ -45,6 +46,12 @@
+ 
+ namespace {
+ 
++const char kAgentPageActivityKey = 0;
++struct AgentPageActivity : base::SupportsUserData::Data {
++  explicit AgentPageActivity(std::u16string value) : label(std::move(value)) {}
++  std::u16string label;
++};
++
+ // Returns the tab-background color id for the default globe favicon, resolved
+ // from the tab's active state and the window's active state. Bound into the
+ // favicon model and queried at raster time, so the globe's light/dark variant
+@@ -125,26 +132,35 @@ base::CallbackListSubscription TabUIHelper::AddTabUIChangeCallback(
+ }
+ 
+ std::u16string TabUIHelper::GetTitle() const {
++  const auto display_title = [this](const std::u16string& title) {
++    const auto* activity = static_cast<const AgentPageActivity*>(
++        web_contents()->GetUserData(&kAgentPageActivityKey));
++    if (!activity) {
++      return title;
++    }
++    return title.empty() ? activity->label : activity->label + u" " + title;
++  };
+   if (auto* tab_features = tab().GetTabFeatures()) {
+     const tab_groups::SavedTabGroupWebContentsListener* wc_listener =
+         tab_features->saved_tab_group_web_contents_listener();
+     if (wc_listener) {
+       if (const std::optional<tab_groups::DeferredTabState>&
+               deferred_tab_state = wc_listener->deferred_tab_state()) {
+-        return deferred_tab_state.value().title();
++        return display_title(deferred_tab_state.value().title());
+       }
+     }
+   }
+ 
+   const std::u16string& contents_title = web_contents()->GetTitle();
+   if (!contents_title.empty()) {
+-    return contents_title;
++    return display_title(contents_title);
+   }
+ 
+ #if BUILDFLAG(IS_MAC)
+-  return l10n_util::GetStringUTF16(IDS_BROWSER_WINDOW_MAC_TAB_UNTITLED);
++  return display_title(
++      l10n_util::GetStringUTF16(IDS_BROWSER_WINDOW_MAC_TAB_UNTITLED));
+ #else
+-  return std::u16string();
++  return display_title(std::u16string());
+ #endif
+ }
+ 
+@@ -377,6 +393,25 @@ void TabUIHelper::SetNeedsAttention(bool needs_attention) {
+   tab_ui_change_callbacks_.Notify();
+ }
+ 
++void TabUIHelper::SetAgentPageActivity(std::u16string label) {
++  auto* contents = web_contents();
++  const auto* previous = static_cast<const AgentPageActivity*>(
++      contents->GetUserData(&kAgentPageActivityKey));
++  if (label.empty()) {
++    if (!previous) {
++      return;
++    }
++    contents->RemoveUserData(&kAgentPageActivityKey);
++  } else {
++    if (previous && previous->label == label) {
++      return;
++    }
++    contents->SetUserData(&kAgentPageActivityKey,
++                          std::make_unique<AgentPageActivity>(std::move(label)));
++  }
++  tab_ui_change_callbacks_.Notify();
++}
++
+ bool TabUIHelper::IsDiscarded() {
+   return tab().GetContents()->WasDiscarded();
+ }
+diff --git a/chrome/browser/ui/tab_ui_helper.h b/chrome/browser/ui/tab_ui_helper.h
+index ef9a2737f2..51b2620b19 100644
+--- a/chrome/browser/ui/tab_ui_helper.h
++++ b/chrome/browser/ui/tab_ui_helper.h
+@@ -93,6 +93,7 @@ class TabUIHelper : public tabs::ContentsObservingTabFeature {
+   }
+ 
+   void SetNeedsAttention(bool needs_attention);
++  void SetAgentPageActivity(std::u16string label);
+   bool needs_attention() const { return needs_attention_; }
+ 
+   bool IsDiscarded();

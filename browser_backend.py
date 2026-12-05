@@ -32,7 +32,21 @@ from bluebean_paths import DATA_ROOT, PROFILE_DIR                    # noqa: E40
 class BrowserCdp(Cdp):
     """Surface transport/protocol failures; never report an empty success."""
 
+    background = False
+
+    def __init__(self, ws_url, open_timeout=8.0, *, before_input=None, stop=None):
+        super().__init__(ws_url, open_timeout)
+        self.url = ws_url
+        self.background = before_input is not None
+        self.before_input = before_input
+        self.stop = stop
+
     def send(self, method, params=None, timeout=10.0):
+        stop = getattr(self, "stop", None)
+        if stop is not None and stop.is_set():
+            raise InterruptedError("已停止该标签页的任务")
+        if self.background and (method.startswith("Input.") or method == "Page.navigate"):
+            self.before_input()
         reply = super().send(method, params, timeout)
         if not reply or 'result' not in reply:
             error = (reply.get('error') or {}).get('message', 'connection closed or response timed out')
@@ -41,7 +55,7 @@ class BrowserCdp(Cdp):
 
     def evaluate(self, expr, timeout=10.0, await_promise=False):
         reply = self.send('Runtime.evaluate', {'expression': expr, 'returnByValue': True,
-                          'awaitPromise': await_promise, 'userGesture': True}, timeout)
+                          'awaitPromise': await_promise, 'userGesture': not self.background}, timeout)
         result = reply['result']
         if result.get('exceptionDetails'):
             raise RuntimeError('page evaluation failed: ' + result['exceptionDetails'].get('text', 'JavaScript exception'))
@@ -59,6 +73,10 @@ LOOPBACK_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 class BrowserControlUnavailable(RuntimeError):
     error_code = 'BROWSER_CONTROL_UNAVAILABLE'
     action_sent = False
+
+
+class BackgroundTabInUse(RuntimeError):
+    pass
 
 # Observation ids are only meaningful inside the observation that produced them, and
 # only for one environment: that is what stops "looked at A, clicked on B".
@@ -260,12 +278,17 @@ class BrowserBackend:
         # single visible page, then fall back to the authoritative target id
         # for parked or headless environments.
         if env and env == state.get("active"):
-            owned_ids = {
-                tab.get("target_id") for entry in state.get("envs", [])
-                if entry.get("env_id") == env
-                for tab in entry.get("tabs", [])
-                if tab.get("target_id")
-            }
+            native_tabs = [tab for entry in state.get("envs", [])
+                           if entry.get("env_id") == env for tab in entry.get("tabs", [])]
+            selected = {tab.get("target_id") for tab in native_tabs if tab.get("selected") is True}
+            if len(selected) == 1:
+                page = next((page for page in pages if page.get("id") in selected), None)
+                if page is not None:
+                    self._target_cache[env] = (time.time(), page["id"])
+                    return page
+                raise BrowserControlUnavailable("当前标签页暂不可用")
+            owned_ids = {tab.get("target_id") for tab in native_tabs} if not any(
+                "selected" in tab for tab in native_tabs) else set()
             visible_pages = [page for page in pages
                              if page.get("id") in owned_ids and self._visibility(page) == "visible"]
             if len(visible_pages) == 1:
@@ -311,16 +334,85 @@ class BrowserBackend:
             f"(known pages: {[page.get('url', '')[:40] for page in pages]})")
 
     # ----------------------------------------------------------------------- cdp
+    def observation_key(self, env: str | None):
+        return self.background_key() or (env or self.env_state().get("active", ""))
+
+    def background_key(self):
+        return getattr(getattr(self, "_step_local", None), "background_key", None)
+
+    @contextmanager
+    def background_page(self, session_id: str, env: str, tab_id: str, authorize, on_wait=None, *, stop=None):
+        key = (session_id, env, tab_id)
+        self._step_local.background_key = key
+        self._step_local.background_authorize = authorize
+        self._step_local.background_on_wait = on_wait
+        self._step_local.background_stop = stop
+        try:
+            yield
+        finally:
+            self._drop_session(key)
+            self._step_local.background_key = None
+            self._step_local.background_authorize = None
+            self._step_local.background_on_wait = None
+            self._step_local.background_stop = None
+
+    def _owned_background_tab(self, env: str, tab_id: str):
+        state = self.live_state(max_age=0)
+        tab = next((tab
+                    for row in state.get("envs", [])
+                    if row.get("env_id") == env for tab in row.get("tabs", [])
+                    if tab.get("target_id") == tab_id), None)
+        if tab is None:
+            return None
+        return {**tab, "shared_agent_input": state.get("shared_agent_input") is True}
+
+    def require_background_input(self, env: str, tab_id: str):
+        authorize = self._step_local.background_authorize
+        authorize()
+        tab = self._owned_background_tab(env, tab_id)
+        if tab is None:
+            raise BrowserControlUnavailable("指定标签页已关闭或不属于所选环境")
+        if tab.get("selected") is not False and not tab["shared_agent_input"]:
+            raise BackgroundTabInUse("标签页已选中，或当前内核无法确认其后台状态")
+        return tab
+
+    def _background_target(self, env: str, tab_id: str):
+        owned = self._owned_background_tab(env, tab_id)
+        if owned:
+            for target in self.targets():
+                if target.get("id") == tab_id:
+                    return target
+        raise BrowserControlUnavailable("指定标签页已关闭或不属于所选环境")
+
     def _cdp(self, env: str | None) -> Cdp:
         """A CDP connection for this environment, cached across steps.
 
         Opening a WebSocket per step costs ~10-20 ms (measured); a task with 20 steps paid it
         20 times for no reason.
         """
-        key = env or self.env_state().get("active", "")
+        background = getattr(getattr(self, "_step_local", None), "background_key", None)
+        key = self.observation_key(env)
         validated = getattr(getattr(self, '_step_local', None), 'connections', None)
         if validated is not None and key in validated:
             return validated[key]
+        if background:
+            _, owner, tab_id = background
+            if env != owner:
+                raise BrowserControlUnavailable("后台标签页环境不匹配")
+            target = self._background_target(owner, tab_id)
+            cached = self._sessions.get(key)
+            if cached and cached[1].url == target["webSocketDebuggerUrl"]:
+                cdp = cached[1]
+            else:
+                self._drop_session(key)
+                cdp = BrowserCdp(target["webSocketDebuggerUrl"], open_timeout=8,
+                                 before_input=lambda: self.require_background_input(owner, tab_id),
+                                 stop=self._step_local.background_stop)
+                self._sessions[key] = (tab_id, cdp)
+                cdp.send('Page.enable', timeout=5)
+            if validated is not None:
+                validated[key] = cdp
+            return cdp
         cached = self._sessions.get(key)
         target = None
         if cached is not None:
@@ -650,7 +742,7 @@ class BrowserBackend:
 
     def observe(self, env: str | None, limit: int = OBSERVE_DEFAULT_LIMIT) -> dict:
         resolved_env = env or self.env_state().get("active", "")
-        self.observations.pop(resolved_env,None)
+        self.observations.pop(self.observation_key(env),None)
         cdp = self._cdp(env)
         # One renderer round-trip produces both the observation and its baseline.
         # The snapshot stays internal, rather than duplicating text in tool output.
@@ -669,7 +761,7 @@ class BrowserBackend:
         observation = Observation(env=resolved_env, epoch=epoch,
                                   items=items, document_token=data.get('document_token',''),
                                   summary=summary)
-        self.observations[resolved_env] = observation
+        self.observations[self.observation_key(env)] = observation
         data["elements"] = observation.items
         data["env"] = resolved_env
         data["epoch"] = epoch
@@ -837,6 +929,8 @@ new Promise(resolve => {
         File existence is not enough: a leftover port file from an earlier run pointed at a closed
         socket and every kernel click failed with ConnectionRefused.
         """
+        if getattr(getattr(self, "_step_local", None), "background_key", None):
+            return False
         if not (self.KERNEL_PORT_FILE.exists() and self.KERNEL_TOKEN_FILE.exists()):
             return False
         now = time.monotonic()
@@ -963,8 +1057,7 @@ new Promise(resolve => {
     def goto(self, env: str | None, url: str, wait_ms: int | None = None) -> dict:
         cdp = self._cdp(env)
         started = time.monotonic()
-        resolved_env = env or self.env_state().get('active', '')
-        self.observations.pop(resolved_env, None)
+        self.observations.pop(self.observation_key(env), None)
         # Navigation is a browser-control action even when the Agent chooses a
         # direct URL instead of clicking a page link. Move the native pointer
         # to a stable viewport anchor before dispatching the real navigation.
@@ -1014,6 +1107,17 @@ new Promise(resolve => {
         result = env_cli.send(env_cli.resolve_profile_dir(PROFILE), command, 20)
         return {**result, 'env': target_env, 'url': url or ''}
 
+    def open_background_tab(self, env: str, url: str) -> str:
+        import env_cli
+        if self.live_state(max_age=0).get("background_tab_creation") is not True:
+            raise BrowserControlUnavailable("当前内核不支持后台创建标签页")
+        reply = env_cli.send(env_cli.resolve_profile_dir(PROFILE),
+                             {"command": "newtab", "env_id": env, "url": url,
+                              "background": True}, 20)
+        if not reply.get("ok") or not reply.get("target_id"):
+            raise RuntimeError(reply.get("error") or "后台标签页创建结果未确认")
+        return reply["target_id"]
+
     def switch_tab(self, env: str | None, index: int) -> dict:
         import env_cli
         target_env = env or self.env_state().get('active', '')
@@ -1059,8 +1163,7 @@ new Promise(resolve => {
     def act(self, env: str | None, element_id: str, action: str = "click") -> dict:
         if action not in ('click', 'hover', 'focus'):
             raise ValueError(f"unsupported action {action!r}")
-        resolved_env = env or self.env_state().get("active", "")
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
                 raise KeyError(element_id)
@@ -1151,8 +1254,7 @@ new Promise(resolve => {
 
     def _prepare_editable(self, env: str | None, element_id: str,
                           editable: bool = True) -> tuple[dict, Cdp] | dict:
-        resolved_env = env or self.env_state().get("active", "")
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
                 raise KeyError(element_id)
@@ -1162,6 +1264,10 @@ new Promise(resolve => {
                     'error':'Element id is not from the latest observe; observe again before editing.',
                     'next_action':'observe'}
         if item.get('selector') and observation.document_token:
+            if editable and self.background_key():
+                conflict = self._check_shared_edit(env, item, observation.document_token)
+                if conflict:
+                    return conflict
             check = self.wait_for(env, selector=item['selector'], document_token=observation.document_token,
                 identity={key:item.get(key,'') for key in ('tag','name','href')},
                 state='actionable', editable=editable, timeout_ms=2000, auto_scroll=True,
@@ -1170,6 +1276,35 @@ new Promise(resolve => {
                 return check
             item = {**item, 'bbox':check['state']['box'], 'point':check['state'].get('point')}
         return item, self._cdp(env)
+
+    def _check_shared_edit(self, env, item, document_token):
+        _, owner, tab_id = self.background_key()
+        if not self.require_background_input(owner, tab_id).get("selected"):
+            return None
+        cdp = self._cdp(env)
+        probe = self._resolve_element_expression(
+            item["selector"], item,
+            "return JSON.stringify([String(performance.timeOrigin), "
+            "el === root.activeElement, 'value' in el ? String(el.value) : el.textContent]);",
+        )
+        first = json.loads(cdp.evaluate(probe) or 'null')
+        if first and first[1]:
+            on_wait = self._step_local.background_on_wait
+            if on_wait:
+                on_wait(True)
+            try:
+                time.sleep(.3)
+                self.require_background_input(owner, tab_id)
+            finally:
+                if on_wait:
+                    on_wait(False)
+        state = json.loads(cdp.evaluate(probe) or 'null') if first and first[1] else first
+        if (not state or state[0] != document_token or state[2] != first[2] or
+                ("value" in item and item["value"] != state[2] and
+                 item.get("tag") in {"input", "textarea"})):
+            return {"ok": False, "action_sent": False, "error_code": "EDIT_TARGET_CHANGED",
+                    "error": "编辑目标或内容已变化，请重新观察后再决定是否编辑"}
+        return None
 
     @staticmethod
     def _resolve_element_expression(selector: str, item: dict, body: str) -> str:
@@ -1188,6 +1323,9 @@ new Promise(resolve => {
         if isinstance(prepared, dict):
             return prepared
         item, cdp = prepared
+        shared = self._type_without_moving_user_caret(item, cdp, text, replace)
+        if shared is not None:
+            return {**shared, "element": element_id}
         x, y, w, h = item["bbox"]
         cx, cy = x + max(1, w) // 2, y + max(1, h) // 2
         if item.get('point'):
@@ -1201,9 +1339,13 @@ new Promise(resolve => {
             "button": "left", "clickCount": 1})
         if replace:
             self._dispatch_keys(cdp, ['CTRL+A', 'BACKSPACE'])
-        for char in text:
-            cdp.send("Input.dispatchKeyEvent", {"type": "char", "text": char})
-            time.sleep(0.04)
+        if getattr(cdp, "background", False):
+            if text:
+                cdp.send("Input.insertText", {"text": text})
+        else:
+            for char in text:
+                cdp.send("Input.dispatchKeyEvent", {"type": "char", "text": char})
+                time.sleep(0.04)
         return {"element": element_id, "typed": text, "replaced": replace,
                 "trusted": True}
 
@@ -1212,6 +1354,9 @@ new Promise(resolve => {
         if isinstance(prepared, dict):
             return prepared
         item, cdp = prepared
+        shared = self._type_without_moving_user_caret(item, cdp, "", True)
+        if shared is not None:
+            return {**shared, "element": element_id, "cleared": shared["ok"]}
         x, y, w, h = item['bbox']
         cx, cy = x + max(1, w) // 2, y + max(1, h) // 2
         if item.get('point'):
@@ -1222,12 +1367,89 @@ new Promise(resolve => {
         self._dispatch_keys(cdp, ['CTRL+A', 'BACKSPACE'])
         return {'element': element_id, 'cleared': True, 'trusted': True}
 
+    def _type_without_moving_user_caret(self, item: dict, cdp: Cdp,
+                                        text: str, replace: bool) -> dict | None:
+        key = self.background_key()
+        if not key or not item.get("selector"):
+            return None
+        if not self.require_background_input(key[1], key[2]).get("selected"):
+            return None
+        observation = self.observations[key]
+        expression = self._resolve_element_expression(item["selector"], item, """
+            let focused = document.activeElement;
+            while (focused) {
+              let next = focused.shadowRoot?.activeElement;
+              if (!next && focused.localName === 'iframe') {
+                try { next = focused.contentDocument?.activeElement; } catch {}
+                if (!next) return 'busy';
+              }
+              if (!next) break;
+              focused = next;
+            }
+            if (!focused || focused === el ||
+                !(focused.isContentEditable ||
+                  focused.matches('textarea,input:not([type=checkbox]):not([type=radio]):not([type=button])'))) {
+              return 'ordinary';
+            }
+            const [documentToken, expected, text, replace] = OPTIONS;
+            if (String(performance.timeOrigin) !== documentToken) return 'changed';
+            if (!(el.localName === 'textarea' || el.matches(
+                'input:is(:not([type]),[type=text],[type=search],[type=email],[type=url],[type=tel])'))) {
+              return 'busy';
+            }
+            if (el.disabled || el.readOnly || el.value !== expected) return 'changed';
+            const win = el.ownerDocument.defaultView;
+            const prototype = el.localName === 'textarea'
+                ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+            const value = replace ? text : el.value + text;
+            Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, value);
+            el.dispatchEvent(new win.InputEvent('input',
+                {bubbles:true, composed:true, inputType:replace?'insertReplacementText':'insertText', data:text}));
+            return el.value === value ? 'written' : 'not_retained';
+        """.replace("OPTIONS", json.dumps([observation.document_token, item.get("value"),
+                                          text, replace])))
+        status = cdp.evaluate(expression)
+        if status == "ordinary":
+            return None
+        if status == "written":
+            return {"ok": True, "typed": text, "replaced": replace, "trusted": False}
+        if status == "not_retained":
+            return {"ok": False, "outcome_unknown": True, "error_code": "EDIT_NOT_RETAINED",
+                    "error": "页面未保留输入，请重新读取字段"}
+        return {"ok": False, "action_sent": False,
+                "error_code": "EDIT_TARGET_CHANGED" if status != "busy" else "EDIT_FOCUS_IN_USE",
+                "error": "编辑目标已变化或正在使用页面输入焦点，请重新观察后继续"}
+
     def send_keys(self, env: str | None, element_id: str | None,
                   keys: list[str]) -> dict:
         if not isinstance(keys, list) or not keys:
             return {'ok': False, 'action_sent': False, 'error_code': 'INVALID_KEYS',
                     'error': 'key.keys must be a non-empty array.'}
         cdp = self._cdp(env)
+        background = self.background_key()
+        if not element_id and background and self.require_background_input(
+                background[1], background[2]).get("selected"):
+            editing = cdp.evaluate("""(() => {
+                let focused = document.activeElement;
+                while (focused) {
+                  if (focused.isContentEditable || focused.matches(
+                      'textarea,input:not([type=button],[type=submit],[type=reset],[type=checkbox],[type=radio],[type=range],[type=color],[type=file])')) {
+                    return true;
+                  }
+                  const child = focused.shadowRoot?.activeElement;
+                  if (!child && focused.localName === 'iframe') {
+                    if (!focused.contentDocument) return true;
+                    focused = focused.contentDocument.activeElement;
+                  } else {
+                    focused = child;
+                  }
+                }
+                return false;
+            })()""")
+            if editing:
+                return {"ok": False, "action_sent": False, "error_code": "EDIT_FOCUS_IN_USE",
+                        "error": "当前焦点位于编辑控件，请重新观察并明确指定按键目标",
+                        "next_action": "observe"}
         if element_id:
             prepared = self._prepare_editable(env, element_id, editable=False)
             if isinstance(prepared, dict):
@@ -1245,7 +1467,7 @@ new Promise(resolve => {
 
     def set_checked(self, env: str | None, element_id: str, checked: bool) -> dict:
         resolved_env = env or self.env_state().get("active", "")
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
                 raise KeyError(element_id)
@@ -1276,7 +1498,7 @@ new Promise(resolve => {
 
     def set_range(self, env: str | None, element_id: str, value: float) -> dict:
         resolved_env = env or self.env_state().get("active", "")
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
                 raise KeyError(element_id)
@@ -1308,7 +1530,7 @@ new Promise(resolve => {
     def drag(self, env: str | None, from_id: str, to_id: str,
              duration_ms: int = 240) -> dict:
         resolved_env = env or self.env_state().get("active", "")
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
                 raise KeyError(from_id)
@@ -1479,7 +1701,7 @@ new Promise(resolve => {
     def scroll_into_view(self, env: str | None, element_id: str | None = None,
                          selector: str | None = None) -> dict:
         resolved_env = env or self.env_state().get("active", "")
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         item = None
         if element_id:
             try:
@@ -1507,7 +1729,7 @@ new Promise(resolve => {
 
     def upload_file(self, env: str | None, element_id: str, path: str) -> dict:
         resolved_env = env or self.env_state().get("active", "")
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
                 raise KeyError(element_id)
@@ -1603,7 +1825,7 @@ new Promise(resolve => {
         platform popup that the Agent cannot observe.
         """
         resolved_env = env or self.env_state().get("active", "")
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
                 raise KeyError(element_id)
@@ -1891,7 +2113,7 @@ new Promise(resolve => {
                       value: str) -> dict:
         """Set a native date/time input using its HTML value format."""
         resolved_env = env or self.env_state().get("active", "")
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
                 raise KeyError(element_id)
@@ -1961,7 +2183,7 @@ new Promise(resolve => {
                     path: list[str], timeout_ms: int = 10000) -> dict:
         """Click a trigger and then each visible item in a cascading menu path."""
         resolved_env = env or self.env_state().get('active', '')
-        observation = self.observations.get(resolved_env)
+        observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
                 raise KeyError(element_id)
@@ -2108,7 +2330,7 @@ new Promise(resolve => {
         clip = None
         if element_id:
             resolved_env = env or self.env_state().get("active", "")
-            observation = self.observations.get(resolved_env)
+            observation = self.observations.get(self.observation_key(env))
             if observation is None:
                 raise RuntimeError("screenshot by element id needs a prior observe")
             x, y, w, h = observation.by_id(element_id)["bbox"]

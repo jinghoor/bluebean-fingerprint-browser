@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -20,7 +21,9 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/task/bind_post_task.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "base/strings/utf_string_conversions.h"
@@ -30,6 +33,10 @@
 #include "base/strings/string_number_conversions.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/tabs/tab_strip_model.h"
+#include "components/viz/common/frame_sinks/copy_output_result.h"
+#include "components/tabs/public/tab_interface.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
@@ -44,11 +51,14 @@
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/base/page_transition_types.h"
+#include "ui/base/base_window.h"
 #include "ui/compositor/layer.h"
 #include "cc/paint/paint_flags.h"
 #include "ui/events/event.h"
 #include "ui/events/event_handler.h"
 #include "ui/gfx/canvas.h"
+#include "ui/gfx/font_list.h"
+#include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/geometry/point_f.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
@@ -79,6 +89,239 @@ constexpr SkScalar kCornerRadius = 16;
 
 class EnvOverlayHost;
 class EnvOverlayClickAway;
+
+class AgentPreviewView : public views::View {
+  METADATA_HEADER(AgentPreviewView, views::View)
+
+ public:
+  AgentPreviewView(BrowserView* browser, EnvManager* manager)
+      : browser_(browser), manager_(manager) {
+    SetPaintToLayer(ui::LAYER_TEXTURED);
+    layer()->SetFillsBoundsOpaquely(false);
+    SetVisible(false);
+    SetTooltipText(u"Agent preview: drag header, resize at corner, click image to open");
+    timer_.Start(FROM_HERE, base::Milliseconds(350), this,
+                 &AgentPreviewView::Refresh);
+  }
+
+  void SetPageBounds(const gfx::Rect& bounds) {
+    if (page_bounds_ != bounds) {
+      page_bounds_ = bounds;
+      Place();
+    }
+  }
+  base::WeakPtr<AgentPreviewView> GetWeakPtr() {
+    return weak_factory_.GetWeakPtr();
+  }
+
+  std::string Describe() const {
+    return " preview=" + bounds().ToString() +
+           " preview_visible=" + (GetVisible() ? "1" : "0") +
+           " preview_frame=" + (frame_.isNull() ? "0" : "1");
+  }
+
+  bool ContainsRootPoint(const gfx::Point& root_point) const {
+    if (!GetVisible() || !GetWidget()) {
+      return false;
+    }
+    gfx::Point point(root_point);
+    views::View::ConvertPointToTarget(GetWidget()->GetRootView(), this, &point);
+    return HitTestPoint(point);
+  }
+
+  bool OnMousePressed(const ui::MouseEvent& event) override {
+    if (!event.IsOnlyLeftMouseButton()) {
+      return false;
+    }
+    press_ = event.root_location();
+    initial_bounds_ = bounds();
+    moved_ = false;
+    resize_ = event.x() >= width() - 16 && event.y() >= height() - 16;
+    move_ = !resize_ && event.y() < kHeader && event.x() < width() - 28;
+    return true;
+  }
+
+  bool OnMouseDragged(const ui::MouseEvent& event) override {
+    const auto delta = event.root_location() - press_;
+    moved_ |= std::abs(delta.x()) + std::abs(delta.y()) > 3;
+    if (moved_ && resize_) {
+      preferred_width_ = std::clamp(initial_bounds_.width() + delta.x(), 160, 520);
+      Place();
+    } else if (moved_ && move_) {
+      pinned_position_ = initial_bounds_.origin() + delta;
+      Place();
+    }
+    return true;
+  }
+
+  void OnMouseReleased(const ui::MouseEvent& event) override {
+    if (moved_ || resize_ || !GetLocalBounds().Contains(event.location())) {
+      return;
+    }
+    if (event.y() < kHeader) {
+      if (event.x() >= width() - 28 && manager_) {
+        const auto& ids = manager_->agent_preview_targets();
+        if (ids.size() > 1) {
+          const auto it = std::ranges::find(ids, target_);
+          manual_target_ = it != ids.end() && std::next(it) != ids.end()
+                               ? *std::next(it) : ids.front();
+          Refresh();
+        }
+      }
+      return;
+    }
+    if (manager_ && !target_.empty()) {
+      manager_->VisitAgentPreviewTab(target_, [](TabStripModel* strip, int index) {
+        auto* tab = strip->GetTabAtIndex(index);
+        auto* window = tab ? tab->GetBrowserWindowInterface() : nullptr;
+        strip->ActivateTabAt(index);
+        if (window && window->GetWindow()) {
+          window->GetWindow()->Activate();
+        }
+      });
+      Refresh();
+    }
+  }
+
+  void OnPaint(gfx::Canvas* canvas) override {
+    canvas->FillRect(GetLocalBounds(), SkColorSetRGB(24, 27, 32));
+    if (!frame_.isNull()) {
+      const int available_width = width() - 2;
+      const int available_height = height() - kHeader - 1;
+      const double scale = std::min(
+          static_cast<double>(available_width) / frame_.width(),
+          static_cast<double>(available_height) / frame_.height());
+      const int w = std::max(1, static_cast<int>(frame_.width() * scale));
+      const int h = std::max(1, static_cast<int>(frame_.height() * scale));
+      canvas->DrawImageInt(frame_, 0, 0, frame_.width(), frame_.height(),
+                           (width() - w) / 2,
+                           kHeader + (available_height - h) / 2, w, h, true);
+    }
+    canvas->DrawStringRect(u"Agent", gfx::FontList(), SK_ColorWHITE,
+                           gfx::Rect(8, 0, width() - 40, kHeader));
+    if (manager_ && manager_->agent_preview_targets().size() > 1) {
+      canvas->DrawStringRect(u">", gfx::FontList(), SK_ColorWHITE,
+                             gfx::Rect(width() - 22, 0, 18, kHeader));
+    }
+  }
+
+ private:
+  static constexpr int kHeader = 26;
+
+  void Place() {
+    const int max_width = std::min(page_bounds_.width() - 16,
+                                  (page_bounds_.height() - kHeader - 16) * 16 / 9);
+    if (max_width < 100) {
+      SetVisible(false);
+      return;
+    }
+    const int w = std::min(preferred_width_, max_width);
+    const int h = kHeader + w * 9 / 16;
+    const auto pos = pinned_position_.value_or(
+        gfx::Point(page_bounds_.right() - w - 12, page_bounds_.bottom() - h - 12));
+    SetBounds(std::clamp(pos.x(), page_bounds_.x(), page_bounds_.right() - w),
+              std::clamp(pos.y(), page_bounds_.y(), page_bounds_.bottom() - h),
+              w, h);
+  }
+
+  void SetTarget(const std::string& target) {
+    if (target_ != target) {
+      target_ = target;
+      frame_ = gfx::ImageSkia();
+      capture_callbacks_.InvalidateWeakPtrs();
+      capture_.RunAndReset();
+      in_flight_ = false;
+      SchedulePaint();
+    }
+  }
+
+  void Refresh() {
+    if (!manager_) {
+      return;
+    }
+    const auto& ids = manager_->agent_preview_targets();
+    if (std::ranges::find(ids, manual_target_) == ids.end()) {
+      manual_target_.clear();
+    }
+    const std::string id = !manual_target_.empty()
+                               ? manual_target_
+                               : ids.empty() ? std::string() : ids.back();
+    SetTarget(id);
+    bool shown = false;
+    if (!id.empty() && browser_->GetWidget() && browser_->GetWidget()->IsActive() &&
+        width() >= 100 && page_bounds_.Contains(bounds())) {
+      manager_->VisitAgentPreviewTab(id, [&](TabStripModel* strip, int index) {
+        auto* contents = strip->GetWebContentsAt(index);
+        if (contents == browser_->GetActiveWebContents()) {
+          return;
+        }
+        auto* view = contents->GetRenderWidgetHostView();
+        if (!view) {
+          return;
+        }
+        shown = true;
+        if (!capture_) {
+          capture_ = contents->IncrementCapturerCount(gfx::Size(), true, false, false);
+        }
+        if (in_flight_) {
+          return;
+        }
+        in_flight_ = true;
+        const auto source = view->GetViewBounds().size();
+        if (source.IsEmpty()) {
+          in_flight_ = false;
+          return;
+        }
+        const double scale = std::min(1.0, std::min(
+            static_cast<double>(width() - 2) / source.width(),
+            static_cast<double>(height() - kHeader - 1) / source.height()));
+        view->CopyFromSurface(
+            gfx::Rect(), gfx::Size(std::max(1, static_cast<int>(source.width() * scale)),
+                                  std::max(1, static_cast<int>(source.height() * scale))),
+            base::Milliseconds(250),
+            base::BindPostTaskToCurrentDefault(base::BindOnce(
+                &AgentPreviewView::OnFrame, capture_callbacks_.GetWeakPtr())));
+      });
+    }
+    SetVisible(shown);
+    if (!shown) {
+      capture_callbacks_.InvalidateWeakPtrs();
+      capture_.RunAndReset();
+      in_flight_ = false;
+      frame_ = gfx::ImageSkia();
+    }
+  }
+
+  void OnFrame(const content::CopyFromSurfaceResult& result) {
+    in_flight_ = false;
+    if (result.has_value() && !result->bitmap.drawsNothing()) {
+      frame_ = gfx::ImageSkia::CreateFrom1xBitmap(result->bitmap);
+      SchedulePaint();
+    }
+  }
+
+  raw_ptr<BrowserView> browser_;
+  raw_ptr<EnvManager> manager_;
+  base::RepeatingTimer timer_;
+  gfx::Rect page_bounds_;
+  gfx::Rect initial_bounds_;
+  gfx::Point press_;
+  std::optional<gfx::Point> pinned_position_;
+  int preferred_width_ = 256;
+  bool moved_ = false;
+  bool move_ = false;
+  bool resize_ = false;
+  bool in_flight_ = false;
+  std::string target_;
+  std::string manual_target_;
+  gfx::ImageSkia frame_;
+  base::ScopedClosureRunner capture_;
+  base::WeakPtrFactory<AgentPreviewView> capture_callbacks_{this};
+  base::WeakPtrFactory<AgentPreviewView> weak_factory_{this};
+};
+
+BEGIN_METADATA(AgentPreviewView)
+END_METADATA
 
 class EnvAutomationCursorView : public views::View {
   METADATA_HEADER(EnvAutomationCursorView, views::View)
@@ -470,9 +713,12 @@ class EnvOverlayHost : public views::View,
     LayoutContents();
   }
 
-  void SetDocked(bool docked, int conversation_width, bool fixed_right) {
+  void SetDocked(bool docked, int conversation_width, bool fixed_right,
+                 bool docked_left = false) {
     docked_right_ = docked;
     fixed_right_ = docked && fixed_right;
+    docked_left_ = docked && docked_left;
+    resizing_conversation_ = false;
     // Docking is an expanded presentation. If the user had previously folded
     // the conversation into the rail, restore the full workbench before
     // placing its two visible columns at the edges.
@@ -490,6 +736,20 @@ class EnvOverlayHost : public views::View,
       if (views::Widget* widget = browser_view_->GetWidget()) {
         widget->LayoutRootViewIfNecessary();
       }
+    }
+    SchedulePaint();
+  }
+
+  void SetConversationWidth(int conversation_width) {
+    if (conversation_width < 240 || conversation_width > 720 ||
+        conversation_width_ == conversation_width) {
+      return;
+    }
+    conversation_width_ = conversation_width;
+    // The overlay WebContents keeps its full bounds during a drag. Only
+    // fixed insertion needs to resize the underlying page.
+    if (fixed_right_ && browser_view_) {
+      browser_view_->InvalidateLayout();
     }
     SchedulePaint();
   }
@@ -534,11 +794,13 @@ class EnvOverlayHost : public views::View,
   gfx::Rect VisibleCardBounds() const;
   gfx::Rect DockedSidebarBounds() const;
   gfx::Rect DockedConversationBounds() const;
+  int EffectiveConversationWidth(int viewport_width) const;
   bool IsInteractivePoint(const gfx::Point& point) const;
   bool IntersectsInteractiveRegion(const gfx::Rect& rect) const;
   void SetPageBackground(bool transparent);
   void ApplyPageAction(std::string action, int sidebar_width,
                        int conversation_width, bool fixed_right,
+                       bool docked_left,
                        bool shell_ready,
                        bool modal_visible);
   bool FullViewportVisible() const {
@@ -568,6 +830,7 @@ class EnvOverlayHost : public views::View,
   raw_ptr<views::View> content_area_ = nullptr;
   raw_ptr<views::WebView> web_view_ = nullptr;
   raw_ptr<EnvAutomationCursorView> cursor_view_ = nullptr;
+  base::WeakPtr<AgentPreviewView> preview_view_;
   // The layer owns its environment switcher: a plain view hierarchy above the WebView, so the DSH sidebar is not
   // involved and the old native panel stays retired.
   raw_ptr<EnvManager> manager_ = nullptr;
@@ -587,6 +850,8 @@ class EnvOverlayHost : public views::View,
   int width_override_ = 0;
   bool docked_right_ = false;
   bool fixed_right_ = false;
+  bool docked_left_ = false;
+  bool resizing_conversation_ = false;
   int conversation_width_ = 360;
   GURL url_;
   base::WeakPtrFactory<EnvOverlayHost> weak_factory_{this};
@@ -641,6 +906,10 @@ EnvOverlayHost::EnvOverlayHost(content::BrowserContext* context,
     // above earlier children, so the DSH shell remains above the marker.
     cursor_view_ = browser_view_->AddChildView(
         std::make_unique<EnvAutomationCursorView>());
+    if (manager_) {
+      preview_view_ = browser_view_->AddChildView(
+          std::make_unique<AgentPreviewView>(browser_view_, manager_))->GetWeakPtr();
+    }
   }
 
   // No C++ title bar: it left an unpainted strip where the page showed through. The page draws its own collapse button
@@ -675,6 +944,9 @@ EnvOverlayHost::EnvOverlayHost(content::BrowserContext* context,
 }
 
 EnvOverlayHost::~EnvOverlayHost() {
+  if (preview_view_ && browser_view_) {
+    browser_view_->RemoveChildViewT(preview_view_.get());
+  }
   HideAutomationCursor();
   Observe(nullptr);
   if (event_window_ && click_away_) {
@@ -723,6 +995,7 @@ void EnvOverlayHost::DidFinishNavigation(
     return;
   }
   SetPageBackground(docked_right_);
+  resizing_conversation_ = false;
   LayoutContents();
 }
 
@@ -751,14 +1024,21 @@ gfx::Rect EnvOverlayHost::ReserveContentBounds(const gfx::Rect& bounds) {
       : 0;
   const int right_reserved =
       IsLayerShown() && docked_right_ && fixed_right_ && FullViewportVisible()
-          ? std::min(conversation_width_,
-                     std::max(0, bounds.width() - reserved_width_ - 200))
+          ? EffectiveConversationWidth(std::max(0, bounds.width() - kMargin * 2))
           : 0;
   if (area_changed) {
     LayoutContents();
   }
   gfx::Rect page = bounds;
   page.Inset(gfx::Insets::TLBR(0, reserved_width_, 0, right_reserved));
+  if (preview_view_) {
+    auto preview_bounds = page;
+    if (docked_left_ && IsLayerShown() && FullViewportVisible()) {
+      preview_bounds.Inset(gfx::Insets::TLBR(
+          0, EffectiveConversationWidth(bounds.width()), 0, 0));
+    }
+    preview_view_->SetPageBounds(preview_bounds);
+  }
   return page;
 }
 
@@ -781,13 +1061,19 @@ gfx::Rect EnvOverlayHost::DockedSidebarBounds() const {
   return gfx::Rect(0, 0, std::max(0, width), web_view_->height());
 }
 
+int EnvOverlayHost::EffectiveConversationWidth(int viewport_width) const {
+  return std::min(conversation_width_,
+                  std::max(0, viewport_width - sidebar_width_ - 200));
+}
+
 gfx::Rect EnvOverlayHost::DockedConversationBounds() const {
   if (!web_view_) {
     return gfx::Rect();
   }
-  const int width = std::min(conversation_width_, web_view_->width());
-  return gfx::Rect(std::max(0, web_view_->width() - width), 0,
-                   std::max(0, width), web_view_->height());
+  const int width = EffectiveConversationWidth(web_view_->width());
+  const int left = docked_left_ ? std::min(sidebar_width_, web_view_->width())
+                                : web_view_->width() - width;
+  return gfx::Rect(left, 0, width, web_view_->height());
 }
 
 bool EnvOverlayHost::IsInteractivePoint(const gfx::Point& point) const {
@@ -795,7 +1081,8 @@ bool EnvOverlayHost::IsInteractivePoint(const gfx::Point& point) const {
   // WebContents, including in the middle column. Keep the whole surface
   // interactive while either modal state is visible so the native event
   // filter cannot send checkbox or approval clicks to the page underneath.
-  if ((bootstrap_visible_ || modal_visible_) && web_view_) {
+  if ((bootstrap_visible_ || modal_visible_ || resizing_conversation_) &&
+      web_view_) {
     return web_view_->bounds().Contains(point);
   }
   if (docked_right_ && FullViewportVisible()) {
@@ -806,7 +1093,8 @@ bool EnvOverlayHost::IsInteractivePoint(const gfx::Point& point) const {
 }
 
 bool EnvOverlayHost::IntersectsInteractiveRegion(const gfx::Rect& rect) const {
-  if ((bootstrap_visible_ || modal_visible_) && web_view_) {
+  if ((bootstrap_visible_ || modal_visible_ || resizing_conversation_) &&
+      web_view_) {
     return web_view_->bounds().Intersects(rect);
   }
   if (docked_right_ && FullViewportVisible()) {
@@ -923,6 +1211,11 @@ void EnvOverlayHost::OnPaint(gfx::Canvas* canvas) {
 
 bool EnvOverlayHost::AllowsNativeEvent(gfx::NativeView child,
                                       const gfx::Point& root_point) const {
+  // Native child surfaces otherwise consume input before the overlaid Views
+  // sibling is considered. Only reserve the visible preview's hit rectangle.
+  if (preview_view_ && preview_view_->ContainsRootPoint(root_point)) {
+    return false;
+  }
   if (!IsLayerShown() || !web_view_->holder() || !GetWidget()) {
     return true;
   }
@@ -962,26 +1255,43 @@ void EnvOverlayHost::OnDidAddMessageToConsole(
   const std::string* action = value.FindString("action");
   if (!action || (*action != "ready" && *action != "collapse" &&
                   *action != "expand" && *action != "dock" &&
-                  *action != "undock" && *action != "dock-mode")) {
+                  *action != "undock" && *action != "dock-mode" &&
+                  *action != "dock-resize" && *action != "dock-resize-start" &&
+                  *action != "dock-resize-end")) {
     return;
   }
   const int sidebar_width = value.FindInt("sidebar_width").value_or(0);
   const int conversation_width =
       value.FindInt("conversation_width").value_or(0);
   const bool fixed_right = value.FindBool("fixed_right").value_or(false);
+  const bool docked_left = value.FindBool("docked_left").value_or(false);
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(&EnvOverlayHost::ApplyPageAction,
                                weak_factory_.GetWeakPtr(), *action,
                                sidebar_width, conversation_width,
-                               fixed_right,
+                               fixed_right, docked_left,
                                value.FindBool("shell_ready").value_or(false),
                                value.FindBool("modal_visible").value_or(false)));
 }
 
 void EnvOverlayHost::ApplyPageAction(std::string action, int sidebar_width,
                                      int conversation_width, bool fixed_right,
+                                     bool docked_left,
                                      bool shell_ready,
                                      bool modal_visible) {
+  if (action == "dock-resize" || action == "dock-resize-start" ||
+      action == "dock-resize-end") {
+    if (action == "dock-resize-end") {
+      resizing_conversation_ = false;
+    }
+    if (docked_right_ && FullViewportVisible()) {
+      if (action == "dock-resize-start") {
+        resizing_conversation_ = true;
+      }
+      SetConversationWidth(conversation_width);
+    }
+    return;
+  }
   if (shell_ready) {
     bootstrap_visible_ = false;
   }
@@ -996,11 +1306,8 @@ void EnvOverlayHost::ApplyPageAction(std::string action, int sidebar_width,
     CollapseToRail();
   } else if (action == "expand") {
     ExpandFromRail();
-  } else if (action == "dock") {
-    SetDocked(true, conversation_width, fixed_right);
-    SetOverlayVisible(true);
-  } else if (action == "dock-mode") {
-    SetDocked(true, conversation_width, fixed_right);
+  } else if (action == "dock" || action == "dock-mode") {
+    SetDocked(true, conversation_width, fixed_right, docked_left);
     SetOverlayVisible(true);
   } else if (action == "undock") {
     SetDocked(false, conversation_width, false);
@@ -1059,6 +1366,7 @@ void EnvOverlayHost::WriteLayerStateFile() {
 }
 
 void EnvOverlayHost::CollapseToRail() {
+  resizing_conversation_ = false;
   if (bootstrap_visible_ || modal_visible_) {
     // A modal must remain fully visible when shown, but may not trap the
     // browser. Hide the whole host without cancelling/reloading its dialog.
@@ -1083,6 +1391,9 @@ void EnvOverlayHost::ExpandFromRail() {
 }
 
 bool EnvOverlayHost::PressLandedOnLayer(const ui::MouseEvent& event) const {
+  if (preview_view_ && preview_view_->ContainsRootPoint(event.root_location())) {
+    return true;
+  }
   if (GetWidget()) {
     // A WebContents modal can report the browser frame as the event target
     // instead of its child native window. Geometry is the reliable source for
@@ -1156,6 +1467,9 @@ std::string EnvOverlayHost::Describe() const {
     text += " page=" + content_area_->bounds().ToString();
   }
   text += " area=" + full_content_bounds_.ToString();
+  if (preview_view_) {
+    text += preview_view_->Describe();
+  }
   return text;
 }
 

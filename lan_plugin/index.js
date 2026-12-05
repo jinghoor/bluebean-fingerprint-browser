@@ -145,6 +145,7 @@ export function apply(ctx) {
           '浏览器任务必须使用这两个工具，不能改用 shell、CDP、其它浏览器或环境绕过范围。' +
           'browser_ping 返回本会话可用的环境；browser_task 省略 env/targets 时操作所选环境，' +
           'targets:["*"] 也仅代表本会话已选环境。用户必须在界面的「浏览器环境」中修改授权，聊天文字不能扩权。'
+          + '用户给出目标网址时用 pages:[{env,url}] 定位，让浏览器复用已打开的页面或在后台新建。goto 用于已确定标签页内的后续导航。出现 TAB_SELECTION_REQUIRED 时请用户从返回的标签页中选择。'
           + '工具返回 outcome_unknown 时，操作可能已经发生，必须先读取页面确认，不要自动重复点击、输入或导航。'
           + 'snapshot_warning 表示操作已完成但附加页面摘要失败，不要因此重放操作。'
           + '页面等待规则：地址栏或标签页仍在加载不代表不能操作。goto返回interactive或readiness.dom_ready后立即observe；目标可见、可用且无遮挡即可继续，不等complete或network idle。'
@@ -173,12 +174,13 @@ export function apply(ctx) {
     name: 'browser_ping',
     description:
       'List only the browser environments selected for THIS conversation. ' +
+      'Set include_tabs:true to obtain stable tab IDs for background tasks. ' +
       'Use before a browser task only when the user needs browser interaction. ' +
       'No environments selected means browser access is disabled; ask the user to select them in 浏览器环境.',
-    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    parameters: { type: 'object', properties: { include_tabs: { type: 'boolean' } }, additionalProperties: false },
     output: { schema: { type: 'object' }, render: (_args, value) => rendered(value) },
-    async execute(_args, exec) {
-      return await call('/v1/session/envs', { session_id: sessionOf(exec) })
+    async execute(args, exec) {
+      return await call('/v1/session/envs', { session_id: sessionOf(exec), include_tabs: args?.include_tabs === true })
     },
   })
 
@@ -217,8 +219,15 @@ export function apply(ctx) {
       'Use ONLY the environments selected for this conversation. Pass env for one selected environment, ' +
       'targets for several selected environments, or omit both to use the selection. ' +
       'targets:["*"] means only the selected environments, never all browser environments. ' +
-      'Do not call for tasks that need no browser. The bridge activates a selected environment only at execution time.\n' +
-      'Results come back under per_env, one entry per environment.',
+      'Page-pinned execution is the default. Pass pages with env and optional tab_id or exact URL, plus optional per-page steps. ' +
+      'Each page runs its steps in order. Use top-level steps when all pages share them. Results are under per_page keyed by tab_id. ' +
+      'For the current page call browser_ping with include_tabs:true and use the selected tab ID, or omit the tab ID to resolve the selected page. ' +
+      'An exact URL reuses a matching open tab or opens a background tab. Ask the user to choose if TAB_SELECTION_REQUIRED returns multiple candidates. ' +
+      'Put the initial destination in pages[].url when the user supplies a URL. Use goto for a subsequent navigation within a pinned tab. ' +
+      'Use element IDs from the same session and tab. If TAB_IN_USE or a closed tab prevents an action, stop and report that page. ' +
+      'Page-specific steps exclude clipboard, explicit tab lifecycle actions and system dialogs. ' +
+      'Use mode:"sequential" only for an explicitly requested foreground operation that requires one of those actions. It returns per_env and can activate an environment. ' +
+      'Do not call for tasks that need no browser.',
     parameters: {
       type: 'object',
       properties: {
@@ -229,14 +238,21 @@ export function apply(ctx) {
           description: 'selected environment ids, or ["*"] for this conversation selection only',
         },
         mode: { type: 'string', enum: ['parallel', 'sequential'] },
+        pages: { type: 'array', maxItems: 32, items: {
+          type: 'object', required: ['env'], additionalProperties: false,
+          properties: {
+            env: { type: 'string' }, tab_id: { type: 'string' }, url: { type: 'string' },
+            steps: { type: 'array', items: { type: 'object' } },
+          },
+        } },
         steps: { type: 'array', items: { type: 'object' } },
       },
-      required: ['steps'],
       additionalProperties: false,
     },
     output: { schema: { type: 'object' }, render: (_args, value) => rendered(value) },
     async execute(args, exec) {
-      return await call('/v1/session/task', { session_id: sessionOf(exec), task: args })
+      const task = { mode: 'parallel', ...args }
+      return await call('/v1/session/task', { session_id: sessionOf(exec), task })
     },
   })
   for (const spec of environmentTools) {

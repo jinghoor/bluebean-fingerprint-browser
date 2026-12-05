@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.8 - 2026-12-04
+
+- Schedule DSH tasks by tab, with parallel execution across tabs and a queue for each tab.
+- Show Agent task status in the tab strip and stop individual tasks from the DSH session.
+- Preview active Agent work in a movable, resizable native browser overlay.
+
 ## 1.0.7 - 2026-12-04
 
 - Bundle DSH 0.2.2-rc.5 in the Windows installer.

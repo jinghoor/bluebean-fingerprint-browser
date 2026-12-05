@@ -1,17 +1,44 @@
 """Failures must be explicit, must stop dependent steps and never replay writes."""
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from contextlib import nullcontext
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from browser_backend import BrowserBackend, BrowserCdp
+from browser_backend import BackgroundTabInUse, BrowserBackend, BrowserCdp
 from _env_driver import Cdp
 from lan_bridge import Bridge
 
 
 class TransportTests(unittest.TestCase):
+    def test_stopped_page_does_not_dispatch_another_readiness_probe(self):
+        cdp = BrowserCdp.__new__(BrowserCdp)
+        cdp.stop = threading.Event()
+        cdp.stop.set()
+        with patch.object(Cdp, "send") as dispatch:
+            with self.assertRaises(InterruptedError):
+                cdp.evaluate("document.readyState")
+        dispatch.assert_not_called()
+
+    def test_background_input_rechecks_native_selection_before_dispatch(self):
+        backend = BrowserBackend()
+        tab = {"target_id": "tab", "selected": False}
+        backend.live_state = Mock(return_value={"envs": [{"env_id": "A", "tabs": [tab]}]})
+        authorize = Mock()
+        cdp = BrowserCdp.__new__(BrowserCdp)
+        cdp.background = True
+        cdp.before_input = lambda: backend.require_background_input("A", "tab")
+        with backend.background_page("session", "A", "tab", authorize):
+            with patch.object(Cdp, "send", return_value={"result": {}}) as dispatch:
+                cdp.send("Input.insertText", {"text": "first"})
+                tab["selected"] = True
+                with self.assertRaises(BackgroundTabInUse):
+                    cdp.send("Input.insertText", {"text": "blocked"})
+                dispatch.assert_called_once()
+                self.assertEqual(authorize.call_count, 2)
+
     def test_missing_response_is_not_empty_success(self):
         with patch.object(Cdp, 'send', return_value={}):
             with self.assertRaisesRegex(RuntimeError, 'timed out'):
@@ -33,6 +60,34 @@ class BackendTests(unittest.TestCase):
         self.backend = BrowserBackend(port=9999)
         self.cdp = Mock()
         self.backend._cdp = Mock(return_value=self.cdp)
+
+    def test_shared_edit_rechecks_focused_field_before_writing(self):
+        self.backend.live_state = Mock(return_value={
+            "shared_agent_input": True,
+            "envs": [{"env_id": "A", "tabs": [{"target_id": "tab", "selected": True}]}],
+        })
+        self.cdp.evaluate.side_effect = ['["document",true,"old"]',
+                                         '["document",true,"user edit"]']
+        with self.backend.background_page("session", "A", "tab", lambda: None):
+            with patch("browser_backend.time.sleep") as wait:
+                result = self.backend._check_shared_edit(
+                    "A", {"selector": "#entry", "tag": "input", "value": "old"}, "document")
+        wait.assert_called_once_with(.3)
+        self.assertEqual(result["error_code"], "EDIT_TARGET_CHANGED")
+        self.assertFalse(result["action_sent"])
+        self.cdp.send.assert_not_called()
+
+    def test_untargeted_keys_do_not_edit_the_users_focused_field(self):
+        self.backend.live_state = Mock(return_value={
+            "shared_agent_input": True,
+            "envs": [{"env_id": "A", "tabs": [{"target_id": "tab", "selected": True}]}],
+        })
+        self.cdp.evaluate.return_value = True
+        with self.backend.background_page("session", "A", "tab", lambda: None):
+            result = self.backend.send_keys("A", None, ["ENTER"])
+        self.assertEqual(result["error_code"], "EDIT_FOCUS_IN_USE")
+        self.assertFalse(result["action_sent"])
+        self.cdp.send.assert_not_called()
 
     def test_ready_navigation_returns_without_fixed_delay(self):
         self.cdp.send.side_effect = [
