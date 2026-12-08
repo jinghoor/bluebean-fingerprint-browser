@@ -148,7 +148,7 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   // has no proxy of its own -- callers should then leave the browser default
   // alone.
   std::string ProxyRulesForPartition(
-      const content::StoragePartitionConfig& partition_config) const;
+      const content::StoragePartitionConfig& partition_config);
 
   // Which side-panel tab was last used ("envs" or "agents"), persisted with the
   // environment list so a restart lands where the user left off.
@@ -288,8 +288,6 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
     std::string key;
     std::string url;
     std::string destination;
-    std::string proxy;
-    std::string expected_ip;
     bool unlocked = false;
   };
   int StartupCheckPort() const;
@@ -297,8 +295,15 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   bool StartupCheckBlocked(const std::string& env_id) const;
   void ShowStartupCheck(const std::string& env_id);
   void CloseStartupEnvironment(const std::string& env_id);
+  void CloseEnvironmentTabsForRestart(const std::string& env_id);
+  bool RestartEnvironment(const std::string& env_id);
+  void FinishEnvironmentRestart(std::string env_id, bool success);
+  bool ProxyRestartRequired(const EnvProfile& spec) const;
   void HandleStartupCheck(const base::DictValue& command, std::string* result);
   std::map<std::string, StartupGate> startup_gates_;
+  std::map<std::string, std::string> applied_environment_proxies_;
+  std::set<std::string> restarting_environments_;
+  std::set<std::string> failed_environment_restarts_;
 
 
   raw_ptr<Profile> profile_;

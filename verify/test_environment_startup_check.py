@@ -284,9 +284,29 @@ class StartupTests(unittest.TestCase):
     def test_changed_runtime_proxy_requires_restart_without_probing(self):
         self.row['restart_required'] = True
         result = self.start()
-        self.assertEqual(result['status'], 'error')
-        self.assertIn('重启', result['error'])
+        self.assertEqual(result['status'], 'restart_required')
+        self.assertIn('重启此环境', result['error'])
         self.assertEqual(self.calls, [])
+
+        self.checks.decide('test-env', KEY, 'restart')
+        self.assertEqual(self.commands[-1], {'command':'startup-check', 'env_id':'test-env',
+                                            'key':KEY, 'action':'restart'})
+        self.row['restarting'] = True
+        self.assertEqual(self.checks.start('test-env', KEY, force=True)['status'], 'restarting')
+        self.assertEqual(self.calls, [])
+
+    def test_restarting_environment_cannot_reuse_previously_unlocked_result(self):
+        result = self.start()
+        self.assertTrue(result['unlocked'])
+        self.row['restarting'] = True
+        status = self.checks.status('test-env', KEY)
+        self.assertEqual(status['status'], 'restarting')
+        self.assertFalse(status.get('unlocked', False))
+        previous_commands = list(self.commands)
+        with self.assertRaisesRegex(ValueError, '完成环境重启'):
+            self.checks.decide('test-env', KEY, 'pass', result['receipt'])
+        self.assertEqual([command for command in self.commands[len(previous_commands):]
+                          if command['action'] == 'unlock'], [])
 
     def test_real_http_proxy_transport_and_latency(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

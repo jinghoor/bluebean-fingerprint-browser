@@ -1,26 +1,44 @@
 // DSH page journey backed only by the disposable fixture profile.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const {spawn}=require('node:child_process');const assert=require('node:assert/strict');
-const {chromium,request}=require('C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const {chromium,request}=require(process.env.BLUEBEAN_TEST_PLAYWRIGHT||'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
 const ROOT=path.resolve(__dirname,'..');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'bluebean-workspace-ui-')),info=path.join(temp,'server.json');
  const child=spawn('python',[path.join(__dirname,'env_management_server.py'),info],{cwd:ROOT,windowsHide:true,stdio:['ignore','pipe','pipe']});
- let browser,api;const errors=[];
+ let browser,api,fixture;const errors=[];
  try{
   for(let i=0;i<100&&!fs.existsSync(info);i++)await sleep(50);
-  const fixture=JSON.parse(fs.readFileSync(info,'utf8')),base='http://127.0.0.1:'+fixture.port;
+  fixture=JSON.parse(fs.readFileSync(info,'utf8'));
+  const base='http://127.0.0.1:'+fixture.port;
   api=await request.newContext({extraHTTPHeaders:{Authorization:'Bearer isolated-tests'}});
-  browser=await chromium.launch({executablePath:'E:/chromium/src/out/Release-pgo/chrome.exe',headless:true,args:['--no-first-run','--disable-extensions']});
+  browser=await chromium.launch({executablePath:process.env.BLUEBEAN_TEST_CHROME||'E:/chromium/src/out/Release-pgo/chrome.exe',headless:true,args:['--no-first-run','--disable-extensions']});
   const page=await browser.newPage({viewport:{width:1280,height:1000}});page.on('pageerror',e=>errors.push(e.message));await page.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async value=>{window.fixtureClipboard=value;}}}));
   const evidence=path.join(ROOT,'.work/env-workspace-v3');fs.mkdirSync(evidence,{recursive:true});
-  await page.route('**/api/**',route=>/\/(describe|list|inventory|syncInspectManifest|modelCatalog|catalog|listProviders)$/.test(new URL(route.request().url()).pathname)?route.continue():route.fulfill({json:{ok:false,error:'Isolated test blocked'}}));
+  await page.route('**/api/**',route=>{
+   const endpoint=new URL(route.request().url()).pathname;
+   const isolatedInit=process.env.BLUEBEAN_TEST_DSH_STATE&&
+    ['/api/workspace/initializeDefault','/api/session/create','/api/settings/mutate'].includes(endpoint);
+   return isolatedInit||/\/(describe|list|inventory|syncInspectManifest|modelCatalog|catalog|listProviders)$/.test(endpoint)
+    ?route.continue():route.fulfill({json:{ok:false,error:'Isolated test blocked'}});
+  });
   await page.route('**/plugins/**',async route=>{if(new URL(route.request().url()).pathname.endsWith('/events'))return route.abort();const res=await route.fetch(),body=await res.text();return body.includes("id: 'lan-seats'")?route.fulfill({response:res,body:fs.readFileSync(path.join(ROOT,'lan_seats/lib/client.js'),'utf8')}):route.fulfill({response:res});});
   let multiActivity=null;
   await page.route('http://127.0.0.1:8799/**',async route=>{const u=new URL(route.request().url());if(u.pathname==='/v1/lan/manage/status')return route.fulfill({json:{ok:true,live_status:'ready',active:'fb-020',active_session:'fb-020',states:{'fb-008':{state:'running',label:'运行中',running:true,network:'unchecked'},'fb-012':{state:'network-error',label:'网络异常',running:true,network_warning:true},'fb-020':multiActivity||{state:'agent-complete',label:'Agent 操作完成',running:true}}}});if(u.pathname.startsWith('/v1/lan/manage/')){const res=await api.post(base+u.pathname,{data:route.request().postDataJSON()||{}});return route.fulfill({response:res});}return route.fulfill({json:{ok:true,envs:[],active:'',scope_env_ids:[]}});});
-  const dsh=JSON.parse(fs.readFileSync(path.join(ROOT,'.dsh-web.json'),'utf8')).url;
-  await page.goto(dsh);await page.getByText('我的环境',{exact:true}).click();await page.locator('.lm-row').first().waitFor();
+  const dsh=JSON.parse(fs.readFileSync(process.env.BLUEBEAN_TEST_DSH_STATE||path.join(ROOT,'.dsh-web.json'),'utf8')).url;
+  await page.goto(dsh);
+  const preview=page.getByRole('button',{name:'继续',exact:true});
+  const environmentEntry=page.getByText('我的环境',{exact:true});
+  await environmentEntry.waitFor();
+  try {
+    await environmentEntry.click({timeout:2500});
+  } catch (error) {
+    if(!await preview.isVisible())throw error;
+    await preview.click();
+    await environmentEntry.click();
+  }
+  await page.locator('.lm-row').first().waitFor();
   assert.equal(await page.locator('.lm-row').count(),3);
   assert.equal(await page.locator('.lm-row img[data-platform-icon="environment"]').count(),3);
   await page.locator('.lm-row[data-env="fb-020"] .lan-env-sidebar-dot[data-state="agent-complete"]').waitFor();
@@ -75,18 +93,21 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   await page.screenshot({path:path.join(evidence,'new-environment-platform-icons.png'),animations:'disabled'});
   await newAccount.getByRole('button',{name:'移除此条',exact:true}).click();
   await page.getByRole('button',{name:'网络代理',exact:true}).click();
-  await page.getByLabel('连接方式').selectOption('http');
+  await page.getByLabel('启用落地代理').check();
+  await page.getByLabel('落地协议').selectOption('http');
   await page.locator('[name="proxy.host"]').fill('127.0.0.1');
   await page.locator('[name="proxy.port"]').fill('8899');
   await page.locator('[name="expected_exit_ip"]').fill('203.0.113.10');
-  await page.getByRole('button',{name:'测试当前代理',exact:true}).click();
-  await page.locator('.lm-enter [role="status"]').filter({hasText:'通过 · 203.0.113.10'}).waitFor();
+  await page.getByRole('button',{name:'测试完整链路',exact:true}).click();
+  await page.locator('.lm-enter [role="status"]').filter({hasText:'最终出口：203.0.113.10 · 通过'}).waitFor();
   await page.getByRole('button',{name:'保存环境',exact:true}).click();
   await page.locator('[data-environment-detail="'+createdId+'"]').waitFor();
   let created;
   for(let i=0;i<20&&!created?.proxy_test;i++){await sleep(50);created=(await(await api.post(base+'/v1/lan/manage/list',{data:{}})).json()).envs.find(e=>e.env_id===createdId);}
   assert.equal(created.proxy,'http://127.0.0.1:8899');
   assert.equal(created.proxy_test.status,'success');
+  assert.equal(created.proxy_route.landing,true);
+  assert.equal(created.proxy_route.transit,false);
 
   await page.getByRole('button',{name:'返回上一级',exact:true}).click();
   await page.getByRole('tab',{name:'账号',exact:true}).click();
@@ -190,7 +211,70 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   await page.getByRole('heading',{name:'代理检测结果',exact:true}).waitFor();
   await page.getByRole('button',{name:'返回上一级',exact:true}).click();
   assert.equal(await page.getByRole('tab',{name:'代理检测',exact:true}).getAttribute('aria-selected'),'true');
+  if(process.env.BLUEBEAN_MIHOMO){
+   await page.locator('details').filter({has:page.getByText(/^节点库/)}).locator('summary').click();
+   await page.getByRole('button',{name:'添加订阅或节点',exact:true}).click();
+   await page.getByLabel('来源名称').fill('订阅验收');
+   await page.getByLabel('导入方式').selectOption('text');
+   await page.getByLabel('选择 YAML / TXT').setInputFiles({
+    name:'fixture.yaml',mimeType:'text/yaml',
+    buffer:Buffer.from('proxies: [{name: UI-Transit, type: socks5, server: 127.0.0.1, port: 18899}]'),
+   });
+   await page.getByRole('button',{name:'导入节点',exact:true}).click();
+   await page.getByText('已导入 1 个节点',{exact:true}).waitFor();
+   const library=(await(await api.post(base+'/v1/lan/manage/proxy-library',{data:{}})).json());
+   assert.equal(library.nodes.length,1);
+   const [node]=library.nodes;
+   await page.getByRole('button',{name:'＋ 新建环境',exact:true}).click();
+   const draft=page.getByRole('button',{name:'放弃草稿并新建',exact:true});
+   await draft.or(page.locator('[name="display_name"]')).first().waitFor();
+   if(await draft.isVisible())await draft.click();
+   await page.locator('[name="display_name"]').fill('双跳代理验收');
+   const chainEnv=await page.locator('[data-env-id]').getAttribute('data-env-id');
+   await page.getByRole('button',{name:'网络代理',exact:true}).click();
+   await page.getByLabel('启用中转节点').check();
+   await page.getByLabel('中转节点',{exact:true}).selectOption(node.id);
+   await page.getByLabel('启用落地代理').check();
+   await page.getByLabel('落地协议').selectOption('socks5');
+   await page.locator('[name="proxy.host"]').fill('127.0.0.1');
+   await page.locator('[name="proxy.port"]').fill('18898');
+   await page.getByRole('button',{name:'测试中转',exact:true}).click();
+   await page.getByRole('status').filter({hasText:'中转出口：203.0.113.10'}).waitFor();
+   await page.getByRole('button',{name:'测试完整链路',exact:true}).click();
+   await page.getByRole('status').filter({hasText:'最终出口：203.0.113.10'}).waitFor();
+   await page.getByRole('button',{name:'保存环境',exact:true}).click();
+   await page.locator('[data-environment-detail="'+chainEnv+'"]').waitFor();
+   const state=(await(await api.post(base+'/v1/lan/manage/list',{data:{}})).json());
+   const chained=state.envs.find(env=>env.env_id===chainEnv);
+   assert.equal(chained.proxy_route.node_id,node.id);
+   assert.equal(chained.proxy_route.transit,true);
+   assert.equal(chained.proxy_route.landing,true);
+   assert.equal(chained.proxy_fields.scheme,'socks5');
+   assert.match(chained.proxy,/^socks5:\/\/127\.0\.0\.1:\d+$/);
+
+   await page.getByRole('button',{name:'返回上一级',exact:true}).click();
+   await page.locator('.lm-row[data-env="fb-012"]').getByRole('button',{name:'管理',exact:true}).click();
+   await page.getByRole('button',{name:'环境设置',exact:true}).click();
+   await page.getByRole('button',{name:'网络代理',exact:true}).click();
+   const enableTransit=page.getByLabel('启用中转节点');
+   assert.equal(await enableTransit.isChecked(),false);
+   await enableTransit.check();
+   const sharedNodes=page.getByLabel('中转节点',{exact:true});
+   await sharedNodes.selectOption(node.id);
+   assert.equal(await sharedNodes.inputValue(),node.id);
+  }
   assert.deepEqual(errors,[]);
   console.log('PASS: DSH workspace create/proxy/account/bulk/backup/restore flows run against a disposable profile; multi-account credentials remain encrypted.');
- }finally{if(browser)await browser.close();if(api)await api.dispose();child.kill();fs.rmSync(temp,{recursive:true,force:true});}
+ }finally{
+  if(browser)await browser.close();
+  if(api)await api.dispose();
+  if(fixture&&process.env.BLUEBEAN_MIHOMO){
+   await request.newContext().then(async control=>{
+    try{await control.post('http://127.0.0.1:'+fixture.port+'/__test/control',{data:{stop_relays:true}});}
+    finally{await control.dispose();}
+   }).catch(()=>{});
+  }
+  child.kill();
+  fs.rmSync(temp,{recursive:true,force:true});
+ }
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -316,6 +316,15 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(len(reply['envs']),3)
         self.assertIn('写入失败',reply['warning'])
 
+    def test_restart_environment_only_sends_the_selected_environment(self):
+        with patch.object(self.manager, '_command', return_value={'ok': True}) as command:
+            reply = self.manager.dispatch('restart-environment', {'env_id': 'fb-012'})
+            self.assertTrue(reply['ok'])
+            command.assert_called_once_with({'command': 'restart-environment', 'env_id': 'fb-012'})
+            with self.assertRaises(ManagementError):
+                self.manager.dispatch('restart-environment', {'env_id': 'missing'})
+            self.assertEqual(command.call_count, 1)
+
     def test_schema_migration_and_future_rejection(self):
         atomic_json(self.manager.path, {'envs': {'fb-008': {'created_at':123}}})
         self.edit(notes='migration')

@@ -54,6 +54,7 @@
 #include "ui/views/widget/widget.h"
 #include "content/public/browser/security_principal.h"
 #include "content/public/browser/site_instance.h"
+#include "content/public/browser/storage_partition.h"
 #include "content/public/browser/storage_partition_config.h"
 #include "content/public/browser/devtools_agent_host.h"
 #include "base/run_loop.h"
@@ -181,7 +182,7 @@ bool EnvManager::UpsertEnv(const EnvProfile& spec, std::string* error) {
   }
   if (EnvProfile* existing = FindMutableEnv(spec.env_id)) {
     if (existing->proxy_config != spec.proxy_config && startup_gates_.contains(spec.env_id)) {
-      // The existing NetworkContext retains its old proxy until browser restart.
+      // The existing NetworkContext retains its old proxy until restarted.
       // Never validate the new proxy and then release pages using the old one.
       startup_gates_.at(spec.env_id).unlocked = false;
     } else if (existing->expected_exit_ip != spec.expected_exit_ip ||
@@ -309,7 +310,9 @@ std::unique_ptr<content::WebContents> EnvManager::CreateTabForEnv(
     }
   }
   if (StartupCheckBlocked(spec.env_id)) {
-    start = GURL(startup_gates_.at(spec.env_id).url);
+    const auto gate = startup_gates_.find(spec.env_id);
+    start = gate == startup_gates_.end() ? GURL(url::kAboutBlankURL)
+                                        : GURL(gate->second.url);
   }
   content::NavigationController::LoadURLParams load_params{start};
   load_params.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
@@ -332,19 +335,29 @@ void EnvManager::EnsureStartupGate(const EnvProfile& spec) {
   gate.key = base::UnguessableToken::Create().ToString();
   gate.url = base::StringPrintf("http://127.0.0.1:%d/?env=%s&key=%s",
       StartupCheckPort(), spec.env_id.c_str(), gate.key.c_str());
-  gate.proxy = spec.proxy_config;
-  gate.expected_ip = spec.expected_exit_ip;
   gate.destination = !spec.start_url.empty() ? spec.start_url :
       (!spec.homepage.empty() ? spec.homepage : kDefaultHomepage);
   startup_gates_.emplace(spec.env_id, std::move(gate));
 }
 
 bool EnvManager::StartupCheckBlocked(const std::string& env_id) const {
-  if (!StartupCheckPort() || !FindEnv(env_id)) {
+  if (restarting_environments_.contains(env_id) ||
+      failed_environment_restarts_.contains(env_id)) {
+    return true;
+  }
+  const EnvProfile* spec = FindEnv(env_id);
+  if (!StartupCheckPort() || !spec) {
     return false;
   }
   auto gate = startup_gates_.find(env_id);
-  return gate == startup_gates_.end() || !gate->second.unlocked;
+  return gate == startup_gates_.end() || !gate->second.unlocked ||
+         ProxyRestartRequired(*spec);
+}
+
+bool EnvManager::ProxyRestartRequired(const EnvProfile& spec) const {
+  const auto applied = applied_environment_proxies_.find(spec.env_id);
+  return applied != applied_environment_proxies_.end() &&
+         applied->second != spec.proxy_config;
 }
 
 // static
@@ -470,7 +483,12 @@ void EnvManager::HandleStartupCheck(const base::DictValue& command, std::string*
     out.Set("ip_mode", spec->ip_mode);
     out.Set("unlocked", gate.unlocked);
     out.Set("destination", gate.destination);
-    out.Set("restart_required", gate.proxy != spec->proxy_config);
+    out.Set("restart_required", ProxyRestartRequired(*spec) ||
+                                failed_environment_restarts_.contains(id));
+    out.Set("restarting", restarting_environments_.contains(id));
+    out.Set("restart_failed", failed_environment_restarts_.contains(id));
+  } else if (action == "restart") {
+    out.Set("ok", RestartEnvironment(id));
   } else if (action == "close") {
     out.Set("ok", true);
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
@@ -480,7 +498,9 @@ void EnvManager::HandleStartupCheck(const base::DictValue& command, std::string*
     const std::string* proxy = command.FindString("proxy");
     const std::string* expected = command.FindString("expected_exit_ip");
     const std::string decision = command.FindString("decision") ? *command.FindString("decision") : "";
-    if (!proxy || !expected || *proxy != spec->proxy_config || *expected != spec->expected_exit_ip ||
+    if (ProxyRestartRequired(*spec) || restarting_environments_.contains(id) ||
+        failed_environment_restarts_.contains(id) ||
+        !proxy || !expected || *proxy != spec->proxy_config || *expected != spec->expected_exit_ip ||
         (decision != "pass" && decision != "continue_once" && decision != "dynamic" && decision != "baseline")) {
       out.Set("error", "startup_check_configuration_changed");
     } else {
@@ -511,6 +531,86 @@ void EnvManager::HandleStartupCheck(const base::DictValue& command, std::string*
     out.Set("error", "unknown_startup_check_action");
   }
   base::JSONWriter::Write(out, result);
+}
+
+bool EnvManager::RestartEnvironment(const std::string& env_id) {
+  const EnvProfile* spec = FindEnv(env_id);
+  if (!spec) {
+    return false;
+  }
+  if (!restarting_environments_.insert(env_id).second) {
+    return true;
+  }
+  failed_environment_restarts_.erase(env_id);
+  if (auto gate = startup_gates_.find(env_id); gate != startup_gates_.end()) {
+    gate->second.unlocked = false;
+  }
+  auto config = content::StoragePartitionConfig::Create(
+      profile_, kPartitionDomain, spec->PartitionName(), /*in_memory=*/false);
+  auto done = base::BindOnce(&EnvManager::FinishEnvironmentRestart,
+                            weak_factory_.GetWeakPtr(), env_id);
+  if (auto* partition =
+          profile_->GetStoragePartition(config, /*can_create=*/false)) {
+    partition->RestartNetworkContext(std::move(done));
+  } else {
+    std::move(done).Run(true);
+  }
+  return true;
+}
+
+void EnvManager::FinishEnvironmentRestart(std::string env_id, bool success) {
+  restarting_environments_.erase(env_id);
+  if (!success) {
+    failed_environment_restarts_.insert(env_id);
+    LOG(ERROR) << "Unable to complete environment network restart: " << env_id;
+    return;
+  }
+  // Reopen the environment against the same on-disk storage partition so that
+  // the next startup check uses the new context and a fresh capability.
+  CloseEnvironmentTabsForRestart(env_id);
+  std::string error;
+  if (!ActivateEnv(env_id, &error)) {
+    LOG(ERROR) << "Unable to reopen environment after network restart: " << error;
+  }
+}
+
+void EnvManager::CloseEnvironmentTabsForRestart(const std::string& env_id) {
+  auto* collection = ProfileBrowserCollection::GetForProfile(profile_);
+  if (!collection) {
+    return;
+  }
+  base::AutoReset<bool> synchronizing(&group_sync_in_progress_, true);
+  remember_tab_.erase(env_id);
+  startup_gates_.erase(env_id);
+  if (active_env_id_ == env_id) {
+    active_env_id_.clear();
+  }
+  BrowserWindowInterface* main_window = MainWindowIfReady();
+  collection->ForEach([&](BrowserWindowInterface* window) {
+    TabStripModel* strip = window->GetTabStripModel();
+    if (!strip) {
+      return true;
+    }
+    int environment_tabs = 0;
+    for (int i = 0; i < strip->count(); ++i) {
+      environment_tabs += EnvIdOf(strip->GetWebContentsAt(i)) == env_id;
+    }
+    if (!environment_tabs) {
+      return true;
+    }
+    if (window == main_window && environment_tabs == strip->count()) {
+      auto blank = content::WebContents::Create(
+          content::WebContents::CreateParams(profile_));
+      strip->AddWebContents(std::move(blank), strip->count(),
+                           ui::PAGE_TRANSITION_AUTO_TOPLEVEL, AddTabTypes::ADD_ACTIVE);
+    }
+    for (int i = strip->count() - 1; i >= 0; --i) {
+      if (EnvIdOf(strip->GetWebContentsAt(i)) == env_id) {
+        strip->DetachAndDeleteWebContentsAt(i);
+      }
+    }
+    return true;
+  });
 }
 
 bool EnvManager::NewTab(const std::string& env_id, const std::string& url,
@@ -627,6 +727,10 @@ bool EnvManager::NavigateEnv(const std::string& env_id,
 }
 
 bool EnvManager::ActivateEnv(const std::string& env_id, std::string* error) {
+  if (restarting_environments_.contains(env_id)) {
+    *error = "environment_restart_in_progress";
+    return false;
+  }
   if (!FindEnv(env_id)) {
     *error = "unknown environment: " + env_id;
     return false;
@@ -1333,7 +1437,7 @@ std::string EnvManager::FingerprintLanguagesForPartition(
 }
 
 std::string EnvManager::ProxyRulesForPartition(
-    const content::StoragePartitionConfig& partition_config) const {
+    const content::StoragePartitionConfig& partition_config) {
   // Uses the partition name, not the on-disk path: Chromium hashes the name into
   // a hex directory, so the path carries no recoverable identity.
   const std::string& name = partition_config.partition_name();
@@ -1341,7 +1445,11 @@ std::string EnvManager::ProxyRulesForPartition(
     return std::string();
   }
   const EnvProfile* found = FindEnv(name.substr(kPartitionNamePrefix.size()));
-  return found ? found->proxy_config : std::string();
+  if (!found) {
+    return std::string();
+  }
+  applied_environment_proxies_[found->env_id] = found->proxy_config;
+  return found->proxy_config;
 }
 
 std::string EnvManager::SeedForPartition(
@@ -1420,6 +1528,9 @@ std::string EnvManager::DescribeStateJson() const {
     d.Set("accept_languages", e.accept_languages);
     d.Set("active", e.env_id == active_env_id_);
     d.Set("used", e.used);
+    d.Set("proxy_restart_required", ProxyRestartRequired(e) ||
+                                     failed_environment_restarts_.contains(e.env_id));
+    d.Set("proxy_restarting", restarting_environments_.contains(e.env_id));
     // No parked tabs any more: every environment's tabs live in its own window.
     d.Set("detached_tabs", 0);
     d.Set("tabs", LiveTabsJson(e.env_id));
@@ -1794,6 +1905,13 @@ void EnvManager::HandleCommand(const std::string& json, std::string* result) {
 
   if (*command == "startup-check") {
     HandleStartupCheck(d, result);
+    return;
+  }
+
+  if (*command == "restart-environment") {
+    const std::string* env_id = d.FindString("env_id");
+    const bool ok = env_id && RestartEnvironment(*env_id);
+    *result = ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"unknown environment\"}";
     return;
   }
 

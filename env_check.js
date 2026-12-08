@@ -35,7 +35,7 @@ function button(label, action, primary = false) {
 function render(row) {
   result = row;
   text('env', row.display_name || env); text('expected', row.expected_exit_ip || '尚未保存');
-  const querying = row.status === 'checking' || row.checking_network;
+  const querying = ['checking','restarting'].includes(row.status) || row.checking_network;
   const ipLabel = row.exit_ip || (querying ? '正在查询出口 IP…' : '出口 IP 暂未取得');
   text('current', ipLabel); text('ipnum', ipLabel);
   text('mode', row.status === 'direct' ? '直连 · 不核对静态 IP' : row.ip_mode === 'dynamic' ? '动态 IP' : '静态 IP');
@@ -63,6 +63,11 @@ function render(row) {
   text('explain', '检测结束前暂不能打开账号网站，你仍可切换到其他环境。');
   if (row.status === 'checking') {
     message = '正在通过当前环境的网络查询出口 IP 与网站连通性…'; button('关闭环境', 'close');
+  } else if (row.status === 'restarting') {
+    message = '正在重启此环境，重启后会自动重新检测…';
+  } else if (row.status === 'restart_required') {
+    kind = 'warn'; message = row.error;
+    button('重启此环境并重新检测', 'restart', true); button('关闭环境', 'close');
   } else if (row.status === 'mismatch' && !row.unlocked) {
     kind = 'warn'; message = '当前 IP 与环境中保存的 IP 不一致，继续访问网站存在账号风险。';
     text('explain', '请先确认本次 IP 变化，再选择右侧的账号。');
@@ -257,7 +262,7 @@ async function start(force = false) {
   if (busy) return; const token = ++run; busy = true; render({status:'checking', display_name:env});
   try {
     let row = await api('/check', {force});
-    while (token === run && (row.status === 'checking' || row.checking_network || (row.allowed && !row.unlocked))) {
+    while (token === run && (['checking','restarting'].includes(row.status) || row.checking_network || (row.allowed && !row.unlocked))) {
       busy = !row.unlocked; render(row); await new Promise(resolve => setTimeout(resolve, 350));
       const response = await fetch('/status?' + new URLSearchParams({env,key}), {cache:'no-store'});
       row = await response.json(); if (!response.ok || !row.ok) throw new Error(row.error || '检测服务连接失败');
@@ -274,6 +279,7 @@ async function decide(action) {
   try {
     await api('/decision', {action, receipt:result?.receipt || ''});
     if (action === 'close') { ++run; text('status', '环境已关闭。'); return; }
+    if (action === 'restart') { busy = false; await start(true); return; }
     const response = await fetch('/status?' + new URLSearchParams({env,key}), {cache:'no-store'});
     const row = await response.json(); if (!response.ok || !row.ok) throw new Error(row.error || '状态读取失败，请重试');
     busy = false; render(row); $('account-list').querySelector('[data-open-account]:not(:disabled)')?.focus();

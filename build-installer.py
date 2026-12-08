@@ -35,14 +35,15 @@ ENTRY_MODULES = {
     "session_browser_scope.py", "dsh_client.py", "local_account_vault.py",
     "environment_agent.py", "environment_api.py", "environment_accounts.py",
     "environment_import.py", "environment_status.py",
-    "environment_workspace.py", "environment_proxy.py", "env_management.py", "fp_identity.py",
+    "environment_workspace.py", "environment_proxy.py", "environment_proxy_core.py",
+    "proxy_node_library.py", "env_management.py", "fp_identity.py",
 }
 
 # Include delayed imports as well as startup imports. These support SOCKS proxy
 # testing, encrypted migration, compressed session logs, and IANA time zones.
 RUNTIME_DISTRIBUTIONS = (
     "websockets", "requests", "certifi", "charset-normalizer", "idna", "urllib3",
-    "PySocks", "cryptography", "cffi", "pycparser", "zstandard", "tzdata",
+    "PySocks", "PyYAML", "cryptography", "cffi", "pycparser", "zstandard", "tzdata",
 )
 
 
@@ -133,7 +134,7 @@ def copy_python_runtime(destination: Path) -> None:
     shutil.copytree(source, destination, ignore=ignore)
     copy_runtime_packages(destination)
     probe = subprocess.run([str(destination / "python.exe"), "-I", "-c",
-                            "import tkinter,websockets,requests,socks,zstandard; "
+                            "import tkinter,websockets,requests,socks,yaml,zstandard; "
                             "from cryptography.hazmat.primitives.ciphers.aead import AESGCM; "
                             "from zoneinfo import ZoneInfo; ZoneInfo('America/Los_Angeles'); "
                             "print(websockets.__version__)"],

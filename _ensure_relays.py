@@ -40,14 +40,17 @@ def listening(port: int, timeout: float = 0.4) -> bool:
         return False
 
 
-def dead_envs(profile: pathlib.Path = PROFILE.parent) -> list[str]:
+def dead_envs(profile: pathlib.Path = PROFILE.parent, exclude=()) -> list[str]:
     state_file = profile / "Default" / "envs.json"
     if not state_file.exists():
         return []
     state = json.loads(state_file.read_text(encoding="utf-8"))
     dead = []
     for entry in state.get("envs", []):
-        port = port_of(entry.get("proxy", ""))
+        proxy = entry.get("proxy", "")
+        if proxy in exclude:
+            continue
+        port = port_of(proxy)
         if port is None:
             continue
         if not listening(port):
@@ -57,16 +60,27 @@ def dead_envs(profile: pathlib.Path = PROFILE.parent) -> list[str]:
 
 def ensure_relays(verbose: bool = True, profile: pathlib.Path = PROFILE.parent) -> dict:
     """Start relays for environments whose local proxy port stopped listening."""
+    from env_management import ManagementError
     from environment_proxy import ProxySettings
     state_file = profile / 'Default' / 'envs.json'
+    managed = set()
+    failed = []
     if state_file.exists():
         entries = json.loads(state_file.read_text(encoding='utf-8')).get('envs', [])
-        ProxySettings(profile / 'Default').restore(row.get('proxy', '') for row in entries)
-    dead = dead_envs(profile)
+        settings = ProxySettings(profile / 'Default')
+        managed = {record['proxy'] for record in settings.read().values()}
+        for row in entries:
+            proxy = row.get('proxy', '')
+            if proxy in managed:
+                try:
+                    settings.restore([proxy])
+                except ManagementError:
+                    failed.append(row['env_id'])
+    dead = dead_envs(profile, managed)
     if not dead:
         if verbose:
-            print("  relays: all listening")
-        return {"ok": True, "restarted": []}
+            print("  relays: unavailable for " + ", ".join(failed) if failed else "  relays: all listening")
+        return {"ok": not failed, "restarted": [], "failed": failed}
     if verbose:
         print(f"  relays: dead for {dead} -> starting them")
     result = subprocess.run(
@@ -80,7 +94,7 @@ def ensure_relays(verbose: bool = True, profile: pathlib.Path = PROFILE.parent) 
             print("   ", line)
         if result.returncode != 0:
             print("   ", (result.stderr or "")[-300:])
-    return {"ok": result.returncode == 0, "restarted": dead,
+    return {"ok": result.returncode == 0 and not failed, "restarted": dead, "failed": failed,
             "output": result.stdout or "", "rc": result.returncode}
 
 

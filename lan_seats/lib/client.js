@@ -22,6 +22,29 @@ window.__ModuleLoader__.load({
     const TOKEN = '__BLUEBEAN_BRIDGE_TOKEN_INJECTED_AT_RUNTIME__';
     const BLUEBEAN_VERSION = '1.0.8'; // Synchronized with bluebean_version.VERSION at runtime.
 
+    function createProjectLink() {
+      const link = document.createElement('a');
+      link.href = 'https://github.com/jinghoor/bluebean-fingerprint-browser';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.title = '在 GitHub 查看蓝豆指纹浏览器';
+      link.setAttribute('aria-label', link.title);
+      link.style.cssText = 'display:inline-grid;place-items:center;justify-self:start;width:28px;height:28px;border-radius:6px;color:var(--dsw-alias-text-primary,inherit);background:var(--dsw-alias-border-l2,rgba(128,128,128,.12))';
+
+      const svgNamespace = 'http://www.w3.org/2000/svg';
+      const icon = document.createElementNS(svgNamespace, 'svg');
+      icon.setAttribute('viewBox', '0 0 16 16');
+      icon.setAttribute('width', '16');
+      icon.setAttribute('height', '16');
+      icon.setAttribute('aria-hidden', 'true');
+      const mark = document.createElementNS(svgNamespace, 'path');
+      mark.setAttribute('fill', 'currentColor');
+      mark.setAttribute('d', 'M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.65 7.65 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8Z');
+      icon.append(mark);
+      link.append(icon);
+      return link;
+    }
+
     function ProductInfo() {
       return h('div', { 'data-lan-product-info': '', style: { display: 'grid', gap: 5, fontSize: 12, lineHeight: '18px', userSelect: 'text' } },
         h('div', { style: { fontWeight: 600, color: 'var(--dsw-alias-text-primary,inherit)' } }, '蓝豆指纹浏览器 v' + BLUEBEAN_VERSION),
@@ -29,8 +52,8 @@ window.__ModuleLoader__.load({
     }
 
     function installProductInfo(ctx) {
-      // The account launcher owns a fixed menu with no additive slot. Add only
-      // passive information to that menu; keep its native actions and focus order.
+      // The account launcher owns a fixed menu with no additive slot.
+      // Mount BlueBean's footer alongside the native actions.
       ctx.effect(() => {
         let queued = 0;
         const decorate = () => {
@@ -46,7 +69,7 @@ window.__ModuleLoader__.load({
             const author = document.createElement('div');
             author.textContent = '联系邮箱：277030704@qq.com';
             author.style.cssText = 'color:var(--dsw-alias-text-secondary,#687386);overflow-wrap:anywhere';
-            footer.append(title, author);
+            footer.append(title, createProjectLink(), author);
             (menu.querySelector('[role="presentation"]') || menu).append(footer);
           }
         };
@@ -70,7 +93,7 @@ window.__ModuleLoader__.load({
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
         body: JSON.stringify(body ?? {}),
-        signal: AbortSignal.timeout(path === MANAGE + 'status' ? 8000 : path === '/v1/lan/session-scope' ? 15000 : 30000),
+        signal: AbortSignal.timeout(path === MANAGE + 'proxy-library' ? 180000 : path === MANAGE + 'proxy-test' ? 45000 : path === MANAGE + 'status' ? 8000 : path === '/v1/lan/session-scope' ? 15000 : 30000),
       });
       return response.json().catch(() => ({ ok: false, error: 'bad json' }));
     }
@@ -201,11 +224,11 @@ window.__ModuleLoader__.load({
       if(!match||Number(match[2])<1||Number(match[2])>65535)return null;
       return {host:match[1].replace(/^\[|\]$/g,''),port:match[2],username:match[3]||'',password:match[4]||''};
     }
-    const configOf = row => ({...Object.fromEntries(CONFIG_FIELDS.map(key => [key, row?.[key] || (key==='ip_mode'?'static':'')])),...(row?.proxy_fields?{proxy_fields:{...row.proxy_fields}}:{})});
+    const configOf = row => ({...Object.fromEntries(CONFIG_FIELDS.map(key => [key, row?.[key] || (key==='ip_mode'?'static':'')])),...(row?.proxy_fields?{proxy_fields:{...row.proxy_fields}}:{}),...(row?.proxy_route?{proxy_route:{...row.proxy_route}}:{})});
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const dateLabel = seconds => seconds ? new Date(seconds * 1000).toLocaleString('zh-CN', { hour12: false }) : '—';
     const proxyStatus = env => ['', 'direct', 'system'].includes(env.proxy) ? '无需检测' :
-      env.proxy?.startsWith('socks') ? '暂不支持检测' : env.proxy_test?.stale ? '待重新检测' :
+      env.proxy_test?.stale ? '待重新检测' :
       ({ success: '连接正常', failed: '连接失败', mismatch: '出口与预期不符', unsupported: '暂不支持检测', not_required: '无需检测' }[env.proxy_test?.status] || '未检测');
     const CSS = `
       .lan-manager { --lm-border:var(--dsw-alias-border-l2,#d9dde5); --lm-blue:#2367df; --lm-muted:var(--dsw-alias-text-secondary,#586174);
@@ -462,6 +485,8 @@ window.__ModuleLoader__.load({
       const [more,setMore]=React.useState(false),[selected,setSelected]=React.useState([]),[page,setPage]=React.useState(0),[size,setSize]=React.useState(25);
       const [focusEnv,setFocusEnv]=React.useState(''),[form,setForm]=React.useState(null),[initial,setInitial]=React.useState(null),[editing,setEditing]=React.useState(false);
       const [accounts,setAccounts]=React.useState([]),[drafts,setDrafts]=React.useState([]),[proxyResult,setProxyResult]=React.useState(null),[errors,setErrors]=React.useState({});
+      const [nodeLibrary,setNodeLibrary]=React.useState(null),[nodeEntry,setNodeEntry]=React.useState(null);
+      const [nodeConfirmation,setNodeConfirmation]=React.useState(null),[nodeNotice,setNodeNotice]=React.useState('');
       const [maintenance,setMaintenance]=React.useState(null),[restore,setRestore]=React.useState(null),[restoreSource,setRestoreSource]=React.useState(null),[restoreIds,setRestoreIds]=React.useState([]);
       const [results,setResults]=React.useState([]),[job,setJob]=React.useState(null),[jobFilter,setJobFilter]=React.useState(false);
       const [savedDraft,setSavedDraft]=React.useState(null),[draftLoaded,setDraftLoaded]=React.useState(false),[draftPrompt,setDraftPrompt]=React.useState(false),[versions,setVersions]=React.useState(null);
@@ -474,6 +499,10 @@ window.__ModuleLoader__.load({
       const rememberScroll=()=>{if(content.current)scrollPositions.current[screenKey]=content.current.scrollTop;};
       const btn=(text,fn,primary=false,disabled=false)=>h('button',{type:'button',onClick:fn,disabled:!!busy||disabled,className:primary?'lm-primary':''},text);
       const request=async(action,p={})=>{const r=await call(MANAGE+action,p);if(!r.ok&&!r.results)throw Object.assign(new Error(r.error||'操作失败，请重试'),{reply:r});return r;};
+      const loadNodeLibrary=()=>request('proxy-library').then(setNodeLibrary);
+      React.useEffect(()=>{
+        if(tab==='proxy'||form&&editorSection==='network')loadNodeLibrary().catch(e=>setNodeNotice(e.message));
+      },[tab,!!form,editorSection]);
       const run=async(key,fn)=>{if(gate.current)return;gate.current=true;setBusy(key);setNotice('');try{await fn();}catch(e){setNotice(e.message||'操作失败');if(e.reply?.field_errors){setErrors(e.reply.field_errors);const keys=Object.keys(e.reply.field_errors);setEditorSection(keys.some(k=>k==='proxy'||k==='expected_exit_ip')?'network':keys.some(k=>['start_url','homepage','locale','accept_languages','fingerprint_seed'].includes(k))?'browser':'basic');if(content.current)content.current.scrollTop=0;}if(e.reply?.conflict){const fresh=await refresh(true);setConflict(fresh.envs?.find(x=>x.env_id===form?.env_id));}}finally{gate.current=false;setBusy('');}};
       const updateView=p=>{setView(old=>({...old,...p}));setPage(0);};
       const loadAccounts=async env=>{if(!env){setAccounts([]);return;}const r=await request('accounts',{env_id:env});setAccounts(r.accounts);};
@@ -500,7 +529,15 @@ window.__ModuleLoader__.load({
       const removeAccountDraft=i=>run('remove-draft',async()=>{const next=drafts.filter((_,j)=>j!==i);setDrafts(next);clearTimeout(draftTimer.current);if(!form&&!next.length){setAccountEditing(false);setSavedDraft(null);await enqueueDraft('clear');}else await enqueueDraft('save',{draft:{...draftValue(),drafts:next}});});
       const accountEditor=h(React.Fragment,null,...drafts.map((a,i)=>h(AccountFields,{key:a.client_id||a.account_id,value:a,platforms,onChange:v=>setDrafts(old=>old.map((x,j)=>j===i?v:x)),onRemove:()=>removeAccountDraft(i)})),btn('＋ 继续添加账号',()=>setDrafts(old=>[...old,freshAccount()])));
       const saveAccounts=async env=>{if(!drafts.length)return true;const r=await request('accounts',{action:'save',env_id:env,accounts:drafts});setResults(r.results.map(r=>({...r,label:r.account?.login||drafts.find(d=>d.client_id===r.client_id)?.login||r.account_id})));const failed=r.results.filter(r=>!r.ok);setDrafts(drafts.filter(d=>failed.some(r=>r.client_id===d.client_id||r.account_id&&r.account_id===d.account_id)).map(d=>({...d,error:failed.find(r=>r.client_id===d.client_id||r.account_id===d.account_id)?.error})));await loadAccounts(env);return r.ok;};
-      const save=async open=>{setErrors({});const r=await request('save',{...form,create_only:!editing,allow_duplicate_name:!!form.allow_duplicate_name});setEditing(true);const savedForm={...form,proxy:r.proxy??form.proxy,proxy_fields:r.proxy_fields??form.proxy_fields,revision:r.revision};setInitial(savedForm);setForm(savedForm);let testWarning='';if(proxyResult?.formKey===JSON.stringify([form.proxy,form.proxy_fields])){try{await request('proxy-attach',{env_id:form.env_id,receipt:proxyResult.receipt});}catch{testWarning='；检测记录未关联，请在代理页重新检测';}}const accountOk=await saveAccounts(form.env_id);if(!accountOk){setEditorSection('accounts');setNotice('环境已保存；部分账号未保存，请修正后重试失败项。');await refresh();return;}const env=form.env_id;setView({sort:'updated'});setPage(0);setFocusEnv(env);setEnvDetail(env);setTab('envs');setProxyDetail(false);setDataSection('');setForm(null);setDrafts([]);setSavedDraft(null);clearTimeout(draftTimer.current);await enqueueDraft('clear');await refresh();setNotice((r.restart_required?.length?'已保存，网络或浏览器身份变更需重启蓝豆浏览器后完整生效。':'环境和账号已保存')+testWarning);if(r.warning)setNotice(r.warning);if(open)await request('open',{env_id:env});};
+      const savedMessage=fields=>fields?.some(field=>field!=='proxy')
+        ?'已保存，浏览器身份设置需重启蓝豆浏览器后生效。'
+        :fields?.includes('proxy')?'已保存，重启此环境后使用新代理。':'环境和账号已保存';
+      const save=async open=>{setErrors({});const r=await request('save',{...form,create_only:!editing,allow_duplicate_name:!!form.allow_duplicate_name});setEditing(true);const savedForm={...form,proxy:r.proxy??form.proxy,proxy_fields:r.proxy_fields??form.proxy_fields,proxy_route:r.proxy_route??form.proxy_route,revision:r.revision};setInitial(savedForm);setForm(savedForm);let testWarning='';if(proxyResult?.receipt&&proxyResult.formKey===proxyKey()){try{await request('proxy-attach',{env_id:form.env_id,receipt:proxyResult.receipt});}catch{testWarning='；检测记录未关联，请在代理页重新检测';}}const accountOk=await saveAccounts(form.env_id);if(!accountOk){setEditorSection('accounts');setNotice('环境已保存；部分账号未保存，请修正后重试失败项。');await refresh();return;}const env=form.env_id;setView({sort:'updated'});setPage(0);setFocusEnv(env);setEnvDetail(env);setTab('envs');setProxyDetail(false);setDataSection('');setForm(null);setDrafts([]);setSavedDraft(null);clearTimeout(draftTimer.current);await enqueueDraft('clear');await refresh();setNotice(savedMessage(r.restart_required)+testWarning);if(r.warning)setNotice(r.warning);if(open){
+        if(editing&&r.restart_required?.includes('proxy')){
+          const restarted=await request('restart-environment',{env_id:env});
+          setNotice(restarted.message);await refresh();
+        }else await request('open',{env_id:env});
+      }};
       const input=(key,label,wide=false)=>h('label',{className:'lm-field'+(wide?' lm-wide':'')},h('span',null,label),h(key==='notes'?'textarea':'input',{name:key,value:form?.[key]||'',disabled:!!busy,onChange:e=>{setForm({...form,[key]:e.target.value});setErrors({...errors,[key]:''});if(['proxy','expected_exit_ip'].includes(key))setProxyResult(null);},'aria-invalid':!!errors[key]}),errors[key]&&h('small',{role:'alert',className:'lm-error'},errors[key]));
       const select=(label,value,fn,opts)=>h('label',{className:'lm-field'},h('span',null,label),h('select',{'aria-label':label,value,onChange:e=>fn(e.target.value)},...opts.map(([v,t])=>h('option',{key:v,value:v},t))));
       const envPicker=select('选择环境',focusEnv,v=>{setAccountDetail('');if(drafts.length){setNotice('请先保存或取消当前账号编辑，再切换环境');return;}setAccounts([]);setFocusEnv(v);setResults([]);},state.envs.map(e=>[e.env_id,e.display_name+' · '+e.env_id]));
@@ -514,17 +551,99 @@ window.__ModuleLoader__.load({
       const shown=state.envs.filter(e=>[e.display_name,e.env_id,e.group,e.tags,e.notes,...(e.accounts||[]).flatMap(a=>[a.platform,a.login,a.username,a.label])].join(' ').toLowerCase().includes(query.toLowerCase())&&(!group||e.group===group)&&(!proxyFilter||(proxyFilter==='failed'?['failed','mismatch'].includes(e.proxy_test?.status):!e.proxy_test||e.proxy_test.stale))&&(!accountFilter||(accountFilter==='yes'?e.account_count>0:!e.account_count)));
       shown.sort((a,b)=>sort==='name'?a.display_name.localeCompare(b.display_name,'zh-CN',{numeric:true}):sort==='updated'?(b.updated_at||0)-(a.updated_at||0):(b.last_used_at||0)-(a.last_used_at||0));
       const actualPage=Math.min(page,Math.max(0,Math.ceil(shown.length/size)-1)),visible=shown.slice(actualPage*size,(actualPage+1)*size),groups=[...new Set(state.envs.map(e=>e.group).filter(Boolean))];
-      const proxyParts=form?.proxy_fields||(()=>{try{const u=new URL(form?.proxy);return{host:u.hostname,port:u.port||(u.protocol==='http:'?'80':u.protocol==='https:'?'443':''),username:'',password:''};}catch{return{host:'',port:'',username:'',password:''};}})();
+      const proxyParts=form?.proxy_fields||(()=>{try{const u=new URL(form?.proxy);return{host:u.hostname,port:u.port||(u.protocol==='http:'?'80':u.protocol==='https:'?'443':''),username:'',password:'',scheme:u.protocol.slice(0,-1)};}catch{return{host:'',port:'',username:'',password:''};}})();
+      const proxyRoute=form?.proxy_route||{transit:false,landing:!!proxyParts.host,node_id:'',unproxied:form?.proxy==='system'?'system':'direct'};
+      const routeEdit=changes=>{
+        setForm(old=>({...old,proxy_route:{...proxyRoute,...changes}}));
+        setErrors(old=>({...old,proxy:''}));
+        setProxyResult(null);
+      };
+      const editNodeEntry=changes=>{
+        setNodeEntry(old=>({...old,...changes}));
+        setNodeConfirmation(null);
+      };
+      const importNodes=payload=>run('node-library',async()=>{
+        setNodeNotice('');
+        const result=await request('proxy-library',payload);
+        if(result.confirm_providers){
+          setNodeConfirmation({payload,hosts:result.confirm_providers,approval:result.provider_approval});
+          return;
+        }
+        setNodeLibrary(result);setNodeConfirmation(null);setNodeEntry(null);
+        const rejected=Object.entries(result.rejected||{}).map(([reason,count])=>reason+' '+count+' 项');
+        setNodeNotice('已导入 '+result.imported.length+' 个节点'+(result.removed_count?'，失效 '+result.removed_count+' 个': '')+
+                      (rejected.length?'。'+rejected.join('，'):''));
+      });
+      const nodeLibraryEditor=()=>h('details',{className:'lm-section',onToggle:e=>{
+        if(!e.currentTarget.open){setNodeEntry(null);setNodeConfirmation(null);}
+      }},
+        h('summary',null,'节点库'+(nodeLibrary?'（'+nodeLibrary.nodes.length+' 个可用节点）':'')),
+        nodeNotice&&h('p',{role:'status'},nodeNotice),
+        nodeLibrary?.core_ready===false&&h('p',{className:'lm-muted'},'中转需要 Mihomo。请设置 BLUEBEAN_MIHOMO 指向本机内核，再重启蓝豆。'),
+        ...((nodeLibrary?.sources||[]).map(source=>h('div',{key:source.id,className:'lm-result'},h('span',null,source.name),
+          source.refreshable&&btn('刷新订阅',()=>importNodes({action:'refresh',source_id:source.id}))))),
+        !nodeEntry&&btn('添加订阅或节点',()=>editNodeEntry({mode:'url',name:'',url:'',text:''})),
+        nodeEntry&&h('div',{className:'lm-section'},
+          h('label',{className:'lm-field'},h('span',null,'来源名称'),h('input',{value:nodeEntry.name,maxLength:120,autoComplete:'off',onChange:e=>editNodeEntry({name:e.target.value})})),
+          h('label',{className:'lm-field'},h('span',null,'导入方式'),h('select',{value:nodeEntry.mode,onChange:e=>editNodeEntry({mode:e.target.value})},
+            h('option',{value:'url'},'订阅地址'),h('option',{value:'text'},'粘贴内容或选择文件'))),
+          nodeEntry.mode==='url'
+            ?h('label',{className:'lm-field'},h('span',null,'订阅 URL'),h('input',{type:'password',value:nodeEntry.url,autoComplete:'off',onChange:e=>editNodeEntry({url:e.target.value})}))
+            :h(React.Fragment,null,
+              h('label',{className:'lm-field'},h('span',null,'Clash YAML 或分享链接'),h('textarea',{value:nodeEntry.text,rows:4,spellCheck:false,autoComplete:'off',onChange:e=>editNodeEntry({text:e.target.value})})),
+              h('label',{className:'lm-file'},h('span',null,'选择 YAML / TXT'),h('input',{type:'file',accept:'.yaml,.yml,.txt',onChange:e=>{
+                const file=e.target.files?.[0];e.target.value='';
+                if(file)run('node-file',async()=>{if(file.size>2*1024*1024)throw Error('文件不能超过 2 MB');editNodeEntry({text:await file.text()});});
+              }}))),
+          btn('导入节点',()=>importNodes({action:'import',name:nodeEntry.name,...(nodeEntry.mode==='url'?{url:nodeEntry.url}:{text:nodeEntry.text})}),true,
+              !(nodeEntry.mode==='url'?nodeEntry.url:nodeEntry.text))),
+        nodeConfirmation&&h('div',{className:'lm-notice'},h('p',null,'此订阅还需要从以下来源获取 Provider 节点。'+nodeConfirmation.hosts.join('、')),
+          btn('确认读取 Provider',()=>importNodes({...nodeConfirmation.payload,provider_approval:nodeConfirmation.approval}),true),
+          btn('取消',()=>setNodeConfirmation(null))));
+      const proxyKey=()=>JSON.stringify([form.proxy,form.proxy_fields,form.proxy_route]);
+      const testRoute=transitOnly=>run('proxy',async()=>{
+        const route=transitOnly?{...proxyRoute,landing:false}:proxyRoute;
+        const result=await call(MANAGE+'proxy-test',{proxy:form.proxy,proxy_fields:proxyParts,proxy_route:route,draft_env_id:form.env_id,
+          expected_exit_ip:transitOnly?'':form.expected_exit_ip,ip_mode:form.ip_mode});
+        if(Object.keys(result.field_errors||{}).length)throw Object.assign(new Error(result.error),{reply:result});
+        setProxyResult({...result,transitOnly,formKey:transitOnly?null:proxyKey()});
+      });
+      const selectedNode=nodeLibrary?.nodes?.find(node=>node.id===proxyRoute.node_id);
+      const nodeLabel=selectedNode?.name||proxyRoute.node_name||'请选择节点';
+      const landingScheme=proxyParts.scheme||'http';
+      const routeLabel=['此环境',...(proxyRoute.transit?[nodeLabel]:[]),...(proxyRoute.landing?[landingScheme.toUpperCase()+(proxyParts.host?' '+proxyParts.host:'')]:[]),
+        ...(!proxyRoute.transit&&!proxyRoute.landing?[proxyRoute.unproxied==='system'?'系统代理':'直连']:[]),'网站'].join(' → ');
       const proxyChange=(key,value)=>{setForm(old=>({...old,proxy_fields:{...proxyParts,edited:true,[key]:value,...(key==='password'?{password_action:'replace'}:{}),...(key==='username'&&!value?{password:'',has_password:false,password_action:'clear'}:{})}}));setErrors(old=>({...old,proxy:''}));setProxyResult(null);};
-      const splitProxyInput=value=>{const parsed=parseProxyInput(value);if(!parsed)return false;setForm(old=>({...old,proxy_fields:{...parsed,edited:true,has_password:false,password_action:'replace'}}));setErrors(old=>({...old,proxy:''}));setProxyResult(null);return true;};
+      const splitProxyInput=value=>{const parsed=parseProxyInput(value);if(!parsed)return false;setForm(old=>({...old,proxy_fields:{...parsed,scheme:proxyParts.scheme,edited:true,has_password:false,password_action:'replace'}}));setErrors(old=>({...old,proxy:''}));setProxyResult(null);return true;};
       const proxyField=(key,label)=>h('label',{className:'lm-field'},h('span',null,label),h('input',{name:'proxy.'+key,type:key==='password'?'password':'text',value:proxyParts[key]||'',disabled:!!busy,autoComplete:key==='password'?'new-password':'off',spellCheck:false,inputMode:key==='port'?'numeric':undefined,placeholder:key==='password'&&proxyParts.has_password?'已保存，留空保留':key==='host'?'IP 或 IP:端口:用户:密码':key==='port'?'例如 8080':'选填',onChange:e=>{if(key==='host'&&(e.nativeEvent?.data?.length>1||e.nativeEvent?.inputType==='insertFromPaste'||!e.nativeEvent?.inputType)&&splitProxyInput(e.target.value))return;proxyChange(key,e.target.value);},onPaste:key==='host'?e=>{const text=e.clipboardData.getData('text/plain');if(splitProxyInput(text))e.preventDefault();}:undefined,onBlur:key==='host'?e=>splitProxyInput(e.target.value):undefined,'aria-invalid':!!errors.proxy}));
       const subnav=(label,items,value,onChange)=>h('nav',{className:'lm-subnav','aria-label':label},...items.map(([key,title])=>h('button',{key,type:'button','aria-current':value===key?'page':undefined,onClick:()=>onChange(key)},title)));
       const editor=()=>h('form',{onSubmit:e=>{e.preventDefault();run('save',()=>save(false));},className:'lm-enter','data-editor-section':editorSection},
         subnav('环境设置分类',[['basic','基本信息'],['network','网络代理'],['browser','浏览器设置'],['accounts','平台账号']],editorSection,setEditorSection),
-        conflict&&h('section',{className:'lm-notice'},h('h3',null,'此环境已在其他页面更新'),h('p',null,'当前输入保留。请比较双方修改后选择：'),h('dl',null,...CONFIG_FIELDS.filter(k=>form[k]!==conflict[k]).flatMap(k=>[h('dt',{key:k},LABELS[k]),h('dd',{key:k+'v'},'本次：'+(form[k]||'空')+'；最新：'+(conflict[k]||'空'))])),btn('保留我的修改，合并最新配置',()=>{const merged={...configOf(conflict),revision:conflict.revision};for(const k of [...CONFIG_FIELDS,'proxy_fields'])if(!same(form[k],initial[k]))merged[k]=form[k];setInitial(conflict);setForm(merged);setConflict(null);}),btn('使用最新配置',()=>{setForm({...configOf(conflict),revision:conflict.revision});setInitial(conflict);setConflict(null);})),
+        conflict&&h('section',{className:'lm-notice'},h('h3',null,'此环境已在其他页面更新'),h('p',null,'当前输入保留。请比较双方修改后选择：'),h('dl',null,...CONFIG_FIELDS.filter(k=>form[k]!==conflict[k]).flatMap(k=>[h('dt',{key:k},LABELS[k]),h('dd',{key:k+'v'},'本次：'+(form[k]||'空')+'；最新：'+(conflict[k]||'空'))])),btn('保留我的修改，合并最新配置',()=>{const merged={...configOf(conflict),revision:conflict.revision};for(const k of CONFIG_FIELDS)if(!same(form[k],initial[k]))merged[k]=form[k];if(['proxy','proxy_fields','proxy_route'].some(k=>!same(form[k],initial[k]))){Object.assign(merged,{proxy:form.proxy,proxy_fields:form.proxy_fields,proxy_route:form.proxy_route});}setInitial(conflict);setForm(merged);setProxyResult(null);setConflict(null);}),btn('使用最新配置',()=>{setForm({...configOf(conflict),revision:conflict.revision});setInitial(conflict);setProxyResult(null);setConflict(null);})),
         editorSection==='basic'&&h('section',{className:'lm-section'},h('div',{className:'lm-grid'},input('display_name','环境名称 *'),input('group','分组'),input('tags','标签（逗号分隔）'),input('notes','备注')),h('p',{className:'lm-muted','data-env-id':form.env_id},'环境编号：'+form.env_id),h('label',{className:'lm-check'},h('input',{type:'checkbox',checked:!!form.allow_duplicate_name,onChange:e=>setForm({...form,allow_duplicate_name:e.target.checked})}),'允许与其他环境同名')),
-        editorSection==='network'&&h('section',{className:'lm-section','aria-label':'网络代理配置'},h('h3',null,'网络代理'),h('div',{className:'lm-grid'},proxyField('host','IP'),proxyField('port','端口'),proxyField('username','用户'),proxyField('password','密码')),errors.proxy&&h('small',{role:'alert',className:'lm-error'},errors.proxy),h('p',{className:'lm-muted'},'不使用代理时全部留空；无需认证时用户和密码留空。'),
-          h('h3',null,'网络检测'),btn('测试当前代理',()=>run('proxy',async()=>{const result=await call(MANAGE+'proxy-test',{proxy:form.proxy,...(form.proxy_fields?{proxy_fields:form.proxy_fields}:{}),expected_exit_ip:form.expected_exit_ip,ip_mode:form.ip_mode});if(Object.keys(result.field_errors||{}).length)throw Object.assign(new Error(result.error),{reply:result});setProxyResult({...result,formKey:JSON.stringify([form.proxy,form.proxy_fields])});})),proxyResult&&h('p',{role:'status'},(proxyResult.ok?'通过 · ':'失败 · ')+(proxyResult.exit_ip||proxyResult.error)+(proxyResult.exit_ip?' · 延迟 '+(proxyResult.latency_ms??'—')+' ms · '+[proxyResult.city,proxyResult.region,proxyResult.country].filter(Boolean).join('、')+' · '+(proxyResult.timezone||'时区未知')+' · '+(proxyResult.org||proxyResult.asn||'运营商未知')+(proxyResult.geo_error?' · '+proxyResult.geo_error:''):'')+'；保存环境时关联本次结果'),h('p',{className:'lm-muted'},'延迟为代理 HTTPS 出口查询往返时间；城市、时区和网络归属按出口 IP 查询。')),
+        editorSection==='network'&&h('section',{className:'lm-section','aria-label':'网络代理配置'},
+          h('h3',null,'网络代理'),
+          h('label',{className:'lm-check'},h('input',{type:'checkbox',checked:proxyRoute.transit,onChange:e=>routeEdit({transit:e.target.checked})}),'启用中转节点'),
+          proxyRoute.transit&&h('label',{className:'lm-field'},h('span',null,'中转节点'),h('select',{'aria-label':'中转节点',value:proxyRoute.node_id,onChange:e=>routeEdit({node_id:e.target.value,node_name:''})},
+            h('option',{value:''},'选择节点'),
+            proxyRoute.node_id&&!selectedNode&&h('option',{value:proxyRoute.node_id},nodeLabel+(nodeLibrary?'（已失效）':'')),
+            ...((nodeLibrary?.nodes||[]).map(node=>h('option',{key:node.id,value:node.id},node.name+' · '+node.protocol.toUpperCase()+' · '+(nodeLibrary.sources.find(source=>source.id===node.source_id)?.name||'')))))),
+          nodeLibraryEditor(),
+          h('label',{className:'lm-check'},h('input',{type:'checkbox',checked:proxyRoute.landing,onChange:e=>routeEdit({landing:e.target.checked})}),'启用落地代理'),
+          proxyRoute.landing&&h('div',{className:'lm-grid'},
+            h('label',{className:'lm-field'},h('span',null,'落地协议'),h('select',{'aria-label':'落地协议',value:landingScheme,onChange:e=>proxyChange('scheme',e.target.value)},
+              ...[['http','HTTP'],['https','HTTPS'],['socks5','SOCKS5'],...(landingScheme==='socks4'?[['socks4','SOCKS4（旧配置）']]:[])].map(([value,label])=>h('option',{key:value,value},label)))),
+            proxyField('host','IP / 主机名'),proxyField('port','端口'),proxyField('username','用户'),proxyField('password','密码')),
+          !proxyRoute.transit&&!proxyRoute.landing&&h('label',{className:'lm-field'},h('span',null,'连接方式'),
+            h('select',{value:proxyRoute.unproxied||'direct',onChange:e=>routeEdit({unproxied:e.target.value})},h('option',{value:'direct'},'直接连接'),h('option',{value:'system'},'跟随系统'))),
+          errors.proxy&&h('small',{role:'alert',className:'lm-error'},errors.proxy),
+          h('p',{className:'lm-muted'},routeLabel),
+          (proxyRoute.transit||proxyRoute.landing)&&h('div',{className:'lm-grid'},input('expected_exit_ip','预期出口 IP（选填）'),
+            h('label',{className:'lm-field'},h('span',null,'出口 IP 模式'),h('select',{value:form.ip_mode||'static',onChange:e=>{setForm({...form,ip_mode:e.target.value});setProxyResult(null);}},h('option',{value:'static'},'静态'),h('option',{value:'dynamic'},'动态')))),
+          h('div',{className:'lm-actions'},btn('测试完整链路',()=>testRoute(false),false,!proxyRoute.transit&&!proxyRoute.landing),
+            proxyRoute.transit&&proxyRoute.landing&&btn('测试中转',()=>testRoute(true))),
+          proxyResult&&h('p',{role:'status'},(proxyResult.transitOnly?'中转出口：':'最终出口：')+(proxyResult.exit_ip||proxyResult.error)+
+            (proxyResult.exit_ip?' · '+(proxyResult.ok?'通过':proxyResult.error||'失败')+' · '+(proxyResult.latency_ms??'—')+' ms · '+[proxyResult.city,proxyResult.region,proxyResult.country].filter(Boolean).join('、'):''))),
         editorSection==='browser'&&h('section',{className:'lm-section'},h('h3',null,'浏览器设置'),h('div',{className:'lm-grid'},input('start_url','首次打开页面'),input('homepage','新标签页地址'),input('locale','区域语言，例如 zh-CN'),input('accept_languages','网页请求语言，例如 zh-CN,zh'),input('fingerprint_seed','指纹种子（默认自动生成）')),h('p',{className:'lm-muted'},'修改代理、区域、语言或指纹种子后，需要重启蓝豆浏览器。网站登录数据会保留。'),editing?btn('查看当前指纹信息',()=>viewFingerprintFromEditor(form)):h('p',{className:'lm-muted'},'保存环境后，可在环境详情中查看完整指纹信息。')),
         editorSection==='accounts'&&h('section',{className:'lm-section'},h('h3',null,'平台账号'),h('p',{className:'lm-muted'},editing?'已保存账号可在环境详情的账号管理中维护。本页可随环境设置一起添加新账号。':'账号可以稍后添加，也可以连续录入多条后随环境一起保存。'),accountEditor),
         h('footer',{className:'lm-savebar lm-footer'},h('small',null,'草稿自动加密保存在本机'),h('div',{className:'lm-actions'},btn('稍后继续',()=>goto('envs')),h('button',{type:'submit',className:'lm-primary',disabled:!!busy||!!conflict||editing&&same(configOf(form),configOf(initial))&&!drafts.length},'保存环境'),btn('保存并打开',()=>run('save',()=>save(true)),false,!!conflict))));
@@ -553,7 +672,10 @@ window.__ModuleLoader__.load({
         :h('p',{className:'lm-empty'},'此环境已移出列表，请返回重新选择。');
       const environmentPage=()=>selectedEnvironment?h('section',{className:'lm-enter','data-environment-detail':selectedEnvironment.env_id},
         h('div',{className:'lm-head'},h('div',null,h('h3',{className:'lm-icon-title'},environmentIcon(20),selectedEnvironment.display_name),h('p',{className:'lm-muted'},selectedEnvironment.env_id+(selectedEnvironment.group?' · '+selectedEnvironment.group:''))),btn(selectedEnvironment.env_id===state.active?'回到网页':'打开环境',()=>run('open',()=>request('open',{env_id:selectedEnvironment.env_id})),true)),
-        h('dl',{className:'lm-summary'},h('dt',null,'账号'),h('dd',null,selectedEnvironment.account_count+' 条'),h('dt',null,'代理状态'),h('dd',null,status(selectedEnvironment)),h('dt',null,'配置状态'),h('dd',null,selectedEnvironment.restart_pending?'待重启生效':'配置已保存')),
+        h('dl',{className:'lm-summary'},h('dt',null,'账号'),h('dd',null,selectedEnvironment.account_count+' 条'),h('dt',null,'代理状态'),h('dd',null,status(selectedEnvironment)),h('dt',null,'配置状态'),h('dd',null,selectedEnvironment.proxy_restart_pending?'待重启此环境':selectedEnvironment.restart_pending?'待重启蓝豆浏览器':'配置已保存')),
+        selectedEnvironment.proxy_restart_pending&&btn(selectedEnvironment.proxy_restarting?'正在重启此环境':'重启此环境并重新检测',()=>run('restart-environment',async()=>{
+          const r=await request('restart-environment',{env_id:selectedEnvironment.env_id});setNotice(r.message);await refresh();
+        }),true,selectedEnvironment.proxy_restarting),
         h('div',{className:'lm-destinations'},destination('账号管理',selectedEnvironment.account_count+' 条账号 · 独立网站会话',()=>goto('accounts',selectedEnvironment.env_id)),destination('环境设置','基本信息、网络代理与浏览器设置',()=>begin(selectedEnvironment)),destination('指纹信息','浏览器、设备、语言、时区、字体与网络落地',()=>openFingerprint(selectedEnvironment)),destination('历史版本','查看修改并恢复先前配置',()=>run('history',async()=>setVersions({env:selectedEnvironment,items:(await request('history',{env_id:selectedEnvironment.env_id})).versions}))),destination('复制配置','新建独立环境，保留来源环境',()=>begin(selectedEnvironment,true))),
         h('details',{className:'lm-section'},h('summary',null,'更多维护操作'),h('p',{className:'lm-muted'},'移出列表会保留账号和网站数据，可以从配置备份找回。'),btn('移出列表，保留网站数据',()=>run('remove',async()=>{if(!confirm('移出此环境？账号和网站数据继续留在本机，可从配置备份找回。'))return;await request('remove',{env_id:selectedEnvironment.env_id,revision:selectedEnvironment.revision});setSelected(old=>old.filter(x=>x!==selectedEnvironment.env_id));setEnvDetail('');await refresh();setNotice('已移出列表，账号及网站数据保留');}),false,selectedEnvironment.env_id===state.active)))
         :h('p',{className:'lm-empty'},'此环境已移出列表，请返回重新选择。');
@@ -583,6 +705,7 @@ window.__ModuleLoader__.load({
         h('details',{className:'lm-section'},h('summary',null,'移除账号'),h('p',{className:'lm-muted'},'只移除账号资料，保留网站登录数据。'),btn('移除账号资料',()=>run('account-delete',async()=>{if(!confirm('仅移除这条账号资料，网站登录数据仍保留，继续？'))return;await request('accounts',{action:'delete',env_id:focusEnv,account_id:activeAccount.account_id,revision:activeAccount.revision});setAccountDetail('');await loadAccounts(focusEnv);await refresh();}))));
       const jobTitle=job?({running:'检测中',cancelling:'取消中',complete:'检测完成',cancelled:'已取消',interrupted:'检测中断'}[job.status]||job.status)+' · '+job.done+'/'+job.total:'';
       const proxyPage=()=>h('section',{className:'lm-enter'},
+        !proxyDetail&&nodeLibraryEditor(),
         h('div',{className:'lm-head'},h('div',null,h('h3',null,proxyDetail?'检测结果':'代理检测'),h('small',null,'HTTPS 请求往返延迟；城市与时区按出口 IP 查询。结果 15 分钟后标为历史。')),
           btn('测试全部代理',()=>startJob(state.envs.filter(e=>!['','direct','system'].includes(e.proxy)).map(e=>e.env_id)),true,!state.envs.some(e=>!['','direct','system'].includes(e.proxy)))),
         job&&h('section',{className:'lm-section'},h('h3',null,jobTitle),h('progress',{className:'lm-progress',value:job.done,max:job.total}),

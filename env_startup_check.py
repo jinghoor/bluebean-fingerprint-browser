@@ -160,7 +160,9 @@ def transient_site_failure(reply):
 
 def network_check(row, probe=probe_url, progress=None):
     if row.get('restart_required'):
-        return {'status': 'error', 'error': '此环境的代理设置已更改。请重启蓝豆浏览器后重新检测，避免使用旧代理连接。', 'probes': {}}
+        error = ('环境重启未完成，请重试。' if row.get('restart_failed') else
+                 '此环境的代理设置已更改。请重启此环境后重新检测。')
+        return {'status': 'restart_required', 'error': error, 'probes': {}}
     proxy = row.get('proxy', '').strip()
     direct = proxy in ('', 'direct')
     probes, geo, source, rank = {}, {}, '', float('inf')
@@ -344,7 +346,7 @@ class StartupChecks:
             return {'ok': True, **totp(account['otp_secret'], now=now), 'server_time': now}
         if action != 'open':
             raise ValueError('账号操作无效。')
-        if not row.get('unlocked') or row.get('restart_required'):
+        if not row.get('unlocked') or row.get('restart_required') or row.get('restarting'):
             raise ValueError('请先完成当前环境的代理检测和风险确认，再打开账号网站。')
         from environment_accounts import catalog
         platform = next((p for p in catalog() if p['id'] == account.get('platform_id') or
@@ -369,7 +371,7 @@ class StartupChecks:
     def inherited_check(self, env, row):
         """An account partition may reuse its own verified parent's network check."""
         owner = self.account_owner(env)
-        if owner == env or row.get('restart_required'):
+        if owner == env or row.get('restart_required') or row.get('restarting'):
             return None
         with self.lock:
             parents = [(k, v) for k, v in self.jobs.items()
@@ -379,7 +381,7 @@ class StartupChecks:
                 current = self.inspect(parent, key)
             except (ValueError, OSError):
                 continue  # Parent closed; the account must run its own check.
-            if (not current.get('unlocked') or current.get('restart_required') or
+            if (not current.get('unlocked') or current.get('restart_required') or current.get('restarting') or
                     signature(current) != job['signature'] or signature(row) != signature(current)):
                 continue
             result = {k: v for k, v in job['result'].items()
@@ -417,6 +419,10 @@ class StartupChecks:
 
     def start(self, env, key, force=False):
         row = self.inspect(env, key)
+        if row.get('restarting'):
+            return {'ok': True, 'status': 'restarting'}
+        if row.get('restart_required'):
+            return {'ok': True, **network_check(row)}
         identity = (env, key)
         with self.lock:
             # Expired capabilities never retain unbounded per-launch history.
@@ -426,7 +432,7 @@ class StartupChecks:
             previous = self.jobs.get(identity)
             if previous and previous['signature'] == signature(row) and (previous['result']['status'] == 'checking' or previous['result'].get('checking_network')):
                 return self.public(previous)
-            if not force and row.get('unlocked') and not row.get('restart_required'):
+            if not force and row.get('unlocked'):
                 if previous and previous['signature'] == signature(row) and previous['result'].get('unlocked'):
                     return self.public(previous)
                 try:
@@ -462,8 +468,15 @@ class StartupChecks:
     def _run(self, identity, job):
         env, key = identity
         try:
+            proxy = job['row'].get('proxy', '').strip()
+            if urlsplit(proxy).hostname == '127.0.0.1':
+                # The browser can enter this check without going through the
+                # management UI, including after a managed relay has exited.
+                from env_cli import resolve_profile_dir
+                from environment_proxy import ProxySettings
+                ProxySettings(resolve_profile_dir(self.profile)).restore([proxy])
             inherited = self.inherited_check(env, job['row'])
-            direct = job['row'].get('proxy', '').strip() in ('', 'direct') and not job['row'].get('restart_required')
+            direct = proxy in ('', 'direct')
             if direct and not inherited:
                 # Displaying direct-network information must not add a startup
                 # gate or a static-IP risk decision to direct browsing.
@@ -476,7 +489,7 @@ class StartupChecks:
                         job['result'].update(partial, checking_network=True)
             result = inherited or network_check(job['row'], self.probe, progress)
             current = self.inspect(env, key)
-            if signature(current) != job['signature']:
+            if current.get('restart_required') or current.get('restarting') or signature(current) != job['signature']:
                 raise ValueError('环境代理或 IP 设置已改变，请重新检测。')
             with self.lock:
                 if self.jobs.get(identity) is not job:
@@ -498,6 +511,10 @@ class StartupChecks:
 
     def status(self, env, key):
         current = self.inspect(env, key)
+        if current.get('restarting'):
+            return {'ok': True, 'status': 'restarting'}
+        if current.get('restart_required'):
+            return {'ok': True, **network_check(current)}
         with self.lock:
             job = self.jobs.get((env, key))
             if not job:
@@ -508,8 +525,15 @@ class StartupChecks:
 
     def decide(self, env, key, action, receipt='', navigate=True):
         row = self.inspect(env, key)
-        if action == 'close':
-            return self.command({'command': 'startup-check', 'env_id': env, 'key': key, 'action': 'close'})
+        if action in ('close', 'restart'):
+            if action == 'restart' and not (row.get('restart_required') or row.get('restarting')):
+                raise ValueError('当前环境代理已生效，请重新检测。')
+            reply = self.command({'command': 'startup-check', 'env_id': env, 'key': key, 'action': action})
+            if action == 'restart' and not reply.get('ok'):
+                raise ValueError('当前内核暂不支持单独重启环境，请重启蓝豆浏览器。')
+            return reply
+        if row.get('restart_required') or row.get('restarting'):
+            raise ValueError('请完成环境重启后重新检测。')
         with self.lock:
             job = self.jobs.get((env, key))
             if not job or not secrets.compare_digest(str(receipt), job['receipt']):

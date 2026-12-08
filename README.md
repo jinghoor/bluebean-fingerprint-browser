@@ -45,6 +45,14 @@ python dsh_updater.py --update
 
 安装器首先选择随机命名、仅当前用户/管理员/SYSTEM 可访问的可写临时目录，验证内嵌安装包的 SHA-256 后启动安装向导。它只为自身进程设置 TEMP/TMP，不改变系统设置或系统目录权限。系统临时目录不可用时，会尝试用户本地数据目录和安装包所在目录；至少一个候选目录必须允许当前用户写入。
 
+## 我的环境代理
+
+在「我的环境 → 环境设置 → 网络代理」分别开启中转节点和落地代理。中转节点从节点库中选择，落地代理可用 SOCKS5、HTTP 或 HTTPS。两者同时开启时，中转节点负责连接落地代理，网页请求从落地代理出网。保存代理修改后，使用「重启此环境并重新检测」应用新线路。也可以用「测试完整链路」核对配置的出口 IP。
+
+节点库支持订阅地址、Clash/Mihomo YAML 文件和 VMess、VLESS、Trojan、Shadowsocks 分享链接。订阅中引用的远程 Provider 会列出域名，确认后开始读取。文件型 Provider 可直接选择其节点 YAML 导入。刷新失败时保留上一次的节点列表。当前使用的节点从订阅移除后，环境保留原线路配置，节点选择器会显示该节点已失效。
+
+本地开发时，将 `BLUEBEAN_MIHOMO` 设为 Mihomo 可执行文件的路径，或将内核放在应用目录的 `tools/mihomo.exe`。安装 Python 依赖后，可执行 `python -m unittest verify.test_proxy_chains` 验证节点导入和代理链路。设置 `BLUEBEAN_TEST_CHROME` 后会额外运行浏览器测试。使用编译了当前补丁的 Chromium 时，设置 `BLUEBEAN_TEST_RELAY_ONLY=1` 可验证 DNS、WebRTC、QUIC 和回环旁路。兼容模式中的 SOCKS4 需要在本机解析目标的 IPv4 地址。
+
 ## 数据和安全
 
 登录资料、Cookie、代理密码、API Key 和 DSH 会话属于本机用户数据，不应提交到版本库。应用默认把用户数据放在 `%LOCALAPPDATA%\BlueBean Fingerprint Browser\Data`。公开提交前请检查配置文件、日志、测试目录和构建产物。

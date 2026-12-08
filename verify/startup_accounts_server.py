@@ -22,7 +22,7 @@ second = store.save('portal', {'platform_id':'instagram', 'login':'second@exampl
 store.save('portal', {'platform_id':'tiktok', 'login':'very-long-account-name-for-layout-check@example.test',
     'password':'fixture-second-password', 'otp_secret':'JBSWY3DPEHPK3PXQ'})
 control = {'credential_delay':0, 'totp_delay':0, 'fail_totp':False,'network_mode':'china','network_delay':0}
-counts = {'credential':0, 'totp':0, 'open':0, 'probes':0}
+counts = {'credential':0, 'totp':0, 'open':0, 'probes':0, 'restarts':0}
 probe_attempts = {}
 probe_lock = threading.Lock()
 row = {'ok':True, 'env_id':'portal', 'display_name':'运营环境 · fb-020', 'proxy':'direct',
@@ -32,6 +32,9 @@ def command(p):
     if p.get('env_id') != 'portal' or p.get('key') != KEY:
         return {'ok':False, 'error':'expired fixture capability'}
     if p.get('action') == 'unlock': row['unlocked'] = True
+    if p.get('action') == 'restart':
+        counts['restarts'] += 1
+        row.update(restarting=True, unlocked=False)
     return copy.deepcopy(row)
 
 def probe(proxy,url):
@@ -78,6 +81,8 @@ class Handler(Base):
                 (root/'env-check/portal.json').unlink(missing_ok=True)
                 with probe_lock:
                     probe_attempts.clear();counts['probes']=0
+            if 'restart_required' in data:
+                row.update(restart_required=data.pop('restart_required'), restarting=False, unlocked=False)
             control.update(data)
             return self.send({'ok':True, 'counts':counts})
         return super().do_POST()

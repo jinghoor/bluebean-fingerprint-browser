@@ -1,5 +1,7 @@
 """Temporary-profile HTTP fixture used by the isolated real-browser tests."""
 import json
+import os
+import signal
 import sys
 import tempfile
 import time
@@ -53,6 +55,21 @@ class Handler(make_handler(bridge, 'isolated-tests')):
             payload=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
             if payload.pop('forget_jobs',False):
                 with bridge.env_management.job_lock: bridge.env_management.jobs={}
+            if payload.pop('stop_relays',False):
+                from _runtime_state import process_identity
+                from environment_proxy import _CHILDREN
+                for state_file in bridge.env_management.proxy_settings.directory.glob('*.json'):
+                    state = json.loads(state_file.read_text(encoding='utf-8'))
+                    core_pid = state.get('core_pid')
+                    if core_pid:
+                        identity = process_identity(core_pid)
+                        if identity.get('alive') and identity.get('started') == state.get('core_started'):
+                            os.kill(core_pid, signal.SIGTERM)
+                    process = _CHILDREN.get(state['pid'])
+                    if process:
+                        if not core_pid and process.poll() is None:
+                            process.terminate()
+                        process.wait(timeout=7)
             control.update(payload)
             bridge.backend.offline=bool(control.get('native_offline'))
             self._send({'ok':True,**native_counts}); return

@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -143,7 +144,9 @@ class EnvironmentManagement(WorkspaceServices):
         self.bridge = bridge
         self.profile = Path(bridge.account_vault.path).parent
         from environment_proxy import ProxySettings
+        from proxy_node_library import ProxyNodeLibrary
         self.proxy_settings = ProxySettings(self.profile)
+        self.proxy_nodes = ProxyNodeLibrary(self.profile)
         self.path = self.profile / 'env-management.json'
         self.backup_dir = self.profile / 'env-config-backups'
         self.lock = threading.RLock()
@@ -322,6 +325,13 @@ class EnvironmentManagement(WorkspaceServices):
             raise ManagementError('环境文件格式损坏，未执行写入', 409)
         return state
 
+    def _proxy_node_status(self):
+        from proxy_node_library import NodeImportError
+        try:
+            return self.proxy_nodes.read()['nodes'], ''
+        except NodeImportError as exc:
+            return {}, f'{exc}，已保留保存的代理线路'
+
     def list(self):
         # Slow native I/O runs outside the metadata lock, coalesced in one worker.
         # A stopped or frozen browser must not delay reading saved definitions.
@@ -348,6 +358,7 @@ class EnvironmentManagement(WorkspaceServices):
                 account_warning = '本机账号库暂时不可读；环境配置仍可使用，账号操作请稍后重试'
             rows = []
             proxy_entries = self.proxy_settings.read()
+            proxy_nodes, proxy_warning = self._proxy_node_status()
             for entry in disk['envs']:
                 if entry['env_id'] in internal: continue
                 row = {**live_rows.get(entry['env_id'], {}), **definition(entry)}
@@ -356,10 +367,16 @@ class EnvironmentManagement(WorkspaceServices):
                 row['account_count'] = len(row['accounts'])
                 row['has_account'] = bool(row['accounts'])
                 row.update(meta['envs'].get(entry['env_id'], {}))
-                row['restart_pending'] = bool(row.get('restart_pending_pid') and
-                                              row['restart_pending_pid'] == self._browser_pid())
+                restart_fields = row.get('restart_pending_fields', RESTART_FIELDS)
+                restart_in_process = bool(row.get('restart_pending_pid') and
+                                          row['restart_pending_pid'] == self._browser_pid())
+                row['proxy_restart_pending'] = bool(row.get('proxy_restart_required',
+                                                           restart_in_process and 'proxy' in restart_fields))
+                row['restart_pending'] = row['proxy_restart_pending'] or bool(
+                    restart_in_process and set(restart_fields) - {'proxy'})
                 row['revision'] = revision(entry)
                 row['proxy_fields'] = self.proxy_settings.fields(row['proxy'], proxy_entries)
+                row['proxy_route'] = self.proxy_settings.route_fields(row['proxy'], proxy_entries, proxy_nodes)
                 test = row.get('proxy_test')
                 if test and (time.time()-test.get('at',0)>900 or test.get('proxy') != row['proxy'] or
                              ip_key(test.get('expected_exit_ip', '')) != ip_key(row['expected_exit_ip'])):
@@ -379,9 +396,11 @@ class EnvironmentManagement(WorkspaceServices):
                         row['last_used_at'] = stamp
             return {'ok': True, 'api_version': API_VERSION, 'schema_version': SCHEMA_VERSION,
                     'active': active, 'envs': rows,
-                    'warning': warning, 'account_warning': account_warning, 'live_status': live_status,
+                    'warning': '；'.join(filter(None, (warning, proxy_warning))),
+                    'account_warning': account_warning, 'live_status': live_status,
                     'workspace_version':3,'platforms': __import__('environment_accounts').catalog(),
                     'capabilities': {'proxy_test': ['http', 'https','socks4','socks5'], 'proxy_auth': True,
+                                     'proxy_node_library': True,
                                      'account_encryption': 'Windows DPAPI', 'cloud_sync': False}}
 
     def save(self, payload):
@@ -389,9 +408,16 @@ class EnvironmentManagement(WorkspaceServices):
             self._meta()  # Reject unknown metadata versions before native writes.
             state = self._state()
             current = next((e for e in state['envs'] if e['env_id'] == payload.get('env_id')), None)
-            settings = self.proxy_settings.normalize(payload['proxy_fields'], payload.get('proxy', 'direct')) if 'proxy_fields' in payload else None
+            original = (current or {}).get('proxy') or payload.get('proxy') or 'direct'
+            if 'proxy_route' in payload:
+                settings = self.proxy_settings.normalize_route(payload, original, self.proxy_nodes,
+                                                               environment_id=payload.get('env_id'))
+            elif 'proxy_fields' in payload:
+                settings = self.proxy_settings.normalize(payload['proxy_fields'], original)
+            else:
+                settings = None
             if settings is not None:
-                payload = {**payload, 'proxy': settings['proxy']}
+                payload = {**payload, 'proxy': settings.get('proxy', original)}
             row = validate_definition(payload, current)
             if payload.get('create_only') and current:
                 raise ManagementError('环境编号已存在', 409, {'env_id': '请换一个环境编号'})
@@ -438,8 +464,11 @@ class EnvironmentManagement(WorkspaceServices):
                     info['versions']=[{'id':secrets.token_hex(8),'at':time.time(),'config':definition(current)},*info.get('versions',[])][:30]
                 info.setdefault('created_at', time.time())
                 if current and RESTART_FIELDS.intersection(changed):
-                    # A browser PID check clears this pending indication after a restart.
-                    info['restart_pending_pid'] = self._browser_pid()
+                    pid = self._browser_pid()
+                    pending = (set(info.get('restart_pending_fields', ()))
+                               if info.get('restart_pending_pid') == pid else set())
+                    info['restart_pending_pid'] = pid
+                    info['restart_pending_fields'] = sorted(pending | RESTART_FIELDS.intersection(changed))
                 try:
                     self._write_meta(meta)
                     self._record('create' if not current else 'edit', row['env_id'], fields=changed)
@@ -461,6 +490,10 @@ class EnvironmentManagement(WorkspaceServices):
                                              '账号已保存，但维护记录写入失败；请检查本机磁盘空间与权限')
             result['proxy'] = row['proxy']
             result['proxy_fields'] = self.proxy_settings.fields(row['proxy'])
+            proxy_nodes, proxy_warning = self._proxy_node_status()
+            result['proxy_route'] = self.proxy_settings.route_fields(row['proxy'], library=proxy_nodes)
+            if proxy_warning:
+                result['warning'] = '；'.join(filter(None, (result.get('warning'), proxy_warning)))
             return result
 
     @staticmethod
@@ -779,7 +812,11 @@ class EnvironmentManagement(WorkspaceServices):
     def test_proxy(self, payload):
         from lan_bridge import validate_proxy_config
         proxy = validate_proxy_config(str(payload.get('proxy', '')).strip())
-        if 'proxy_fields' in payload:
+        if 'proxy_route' in payload:
+            settings = self.proxy_settings.normalize_route(payload, proxy, self.proxy_nodes,
+                                                           environment_id=payload.get('env_id') or payload.get('draft_env_id'))
+            proxy = self.proxy_settings.prepare(settings)
+        elif 'proxy_fields' in payload:
             proxy = self.proxy_settings.prepare(self.proxy_settings.normalize(payload['proxy_fields'], proxy))
         expected = str(payload.get('expected_exit_ip', '')).strip()
         ip_mode = str(payload.get('ip_mode', 'static'))
@@ -795,6 +832,10 @@ class EnvironmentManagement(WorkspaceServices):
         if proxy in ('', 'direct', 'system'):
             return {'ok': False, 'status': 'not_required', 'proxy': proxy, 'at': time.time(),
                     'error': '直连或系统代理不执行远端出口检测'}
+        if 'proxy_route' not in payload and 'proxy_fields' not in payload:
+            # A saved environment stores the local endpoint. Recreate a managed
+            # listener before an explicit retest if its process has exited.
+            self.proxy_settings.restore([proxy])
         started = time.monotonic()
         result = self._probe(proxy)
         result = {**result, 'proxy': proxy, 'at': time.time(),
@@ -961,6 +1002,34 @@ class EnvironmentManagement(WorkspaceServices):
             if warning:
                 job['warning'] = warning
 
+    def proxy_library(self, payload):
+        from environment_proxy_core import core_path
+        from proxy_node_library import NodeImportError
+        try:
+            action = payload.get('action', 'list')
+            if action == 'list':
+                return {'ok': True, 'core_ready': core_path().is_file(), **self.proxy_nodes.catalogue()}
+            if action in ('import', 'refresh'):
+                return {'ok': True, 'core_ready': core_path().is_file(), **self.proxy_nodes.import_nodes(payload)}
+        except NodeImportError as exc:
+            raise ManagementError(str(exc)) from None
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ManagementError('本机节点库暂时不可用，请保留输入后重试', 503) from None
+        raise ManagementError('节点库操作不存在', 404)
+
+    def restart_environment(self, payload):
+        env_id = payload.get('env_id')
+        with getattr(self.bridge, 'execution_lock', nullcontext()), self.lock:
+            row = next((row for row in self._state()['envs'] if row['env_id'] == env_id), None)
+            if not row:
+                raise ManagementError('环境不存在', 404)
+            self.proxy_settings.restore([row.get('proxy', '')])
+            reply = self._send({'command': 'restart-environment', 'env_id': env_id})
+            if not reply.get('ok'):
+                raise ManagementError('当前内核暂不支持单独重启环境，请重启蓝豆浏览器。', 409)
+            self._invalidate_live()
+            return {'ok': True, 'message': '正在重启此环境，重启后会自动重新检测。'}
+
     def dispatch(self, action, payload):
         methods = {'list': self.list, 'maintenance': self.maintenance,
                    'save': self.save, 'account': self.account, 'remove': self.remove,
@@ -968,6 +1037,7 @@ class EnvironmentManagement(WorkspaceServices):
                    'proxy-job': self.job,'accounts':self.account_services,'draft':self.draft,
                    'bulk':self.bulk,'history':self.history,'portable':self.portable,'open':self.workspace_open,
                    'proxy-attach':self.attach_proxy_test,'status':self.runtime_status,
+                   'proxy-library': self.proxy_library, 'restart-environment': self.restart_environment,
                    'fingerprint': self.fingerprint,
                    'import':self.imports.dispatch}
         method = methods.get(action)

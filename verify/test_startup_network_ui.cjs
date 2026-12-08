@@ -1,7 +1,7 @@
 // Six-site reachability and domestic/foreign exits; real HTTP + headless Chromium.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');
-const {chromium,request}=require('C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const {chromium,request}=require(process.env.BLUEBEAN_TEST_PLAYWRIGHT||'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
 const ROOT=path.resolve(__dirname,'..'),OUT=path.join(ROOT,'.work/environment-startup-check/network-ui');
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
@@ -13,7 +13,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
   const fixture=JSON.parse(fs.readFileSync(info,'utf8')),base='http://127.0.0.1:'+fixture.port;
   fs.mkdirSync(OUT,{recursive:true});api=await request.newContext();
   const control=async data=>(await(await api.post(base+'/__test/control',{data})).json()).counts;
-  browser=await chromium.launch({executablePath:'E:/chromium/src/out/Release-pgo/chrome.exe',headless:true,args:['--no-first-run','--disable-extensions']});
+  browser=await chromium.launch({executablePath:process.env.BLUEBEAN_TEST_CHROME||'E:/chromium/src/out/Release-pgo/chrome.exe',headless:true,args:['--no-first-run','--disable-extensions']});
   const page=await browser.newPage({viewport:{width:1280,height:960}});page.setDefaultTimeout(12000);page.on('pageerror',e=>errors.push(e.message));
   await control({network_delay:1.8});await page.goto(fixture.url);
   // Domestic IP arrives while a foreign endpoint is still pending. Direct
@@ -73,6 +73,20 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
   assert.equal((await control({})).probes,12,'reload must reuse recovered results');
   assert.equal(await cold.locator('#services').getByText(/复测通过/).count(),4);
   checks.push('recovered results survive page reload without retesting the network');
+
+  await control({restart_required:true});
+  await cold.reload();
+  const restart=cold.getByRole('button',{name:'重启此环境并重新检测'});
+  await restart.waitFor();
+  assert.equal(await cold.locator('[data-open-account]').first().isDisabled(),true);
+  await restart.click();
+  await cold.waitForFunction(()=>result?.status==='restarting');
+  assert.equal(await cold.locator('[data-open-account]').first().isDisabled(),true);
+  assert.equal(await cold.locator('#refresh').isDisabled(),true);
+  const restarting=await control({});
+  assert.equal(restarting.restarts,1);
+  assert.equal(restarting.probes,12,'the previous environment must not probe while restarting');
+  checks.push('a changed proxy offers an environment restart and keeps browsing locked while restarting');
   assert.deepEqual(errors,[]);fs.writeFileSync(path.join(OUT,'report.json'),JSON.stringify({passed:true,checks,page_errors:errors},null,2));
   console.log('PASS: startup network UI '+checks.length+' checks; '+OUT);
  }finally{if(browser)await browser.close();if(api)await api.dispose();child.kill();fs.rmSync(temp,{recursive:true,force:true});}

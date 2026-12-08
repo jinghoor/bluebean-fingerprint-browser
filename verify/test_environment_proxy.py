@@ -114,6 +114,17 @@ class ProxyEditorTests(unittest.TestCase):
         self.assertEqual(len(self.store.read()), 1)
         self.assertEqual(self.get(second['proxy'])[0], 200)
 
+    def test_legacy_authenticated_proxy_is_reused_by_new_route_editor(self):
+        legacy = self.save()
+        previous = self.store.path.read_bytes()
+        row = next(row for row in self.manager.list()['envs'] if row['env_id'] == 'fb-008')
+        self.assertFalse(row['proxy_route']['transit'])
+        self.assertTrue(row['proxy_route']['landing'])
+        updated = self.save(proxy_route=row['proxy_route'], proxy_fields=row['proxy_fields'], notes='migrated')
+        self.assertEqual(updated['proxy'], legacy['proxy'])
+        self.assertEqual(self.store.path.read_bytes(), previous)
+        self.assertEqual(self.get(updated['proxy']), (200, b'authenticated-page'))
+
     def test_wrong_password_cannot_fall_back_to_direct(self):
         bad = self.save(proxy_fields={**self.fields, 'password': 'wrong'})
         self.assertEqual(self.get(bad['proxy'])[0], 407)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.9 - 2026-12-08
+
+- Add a GitHub repository shortcut above the contact email in the DSH account menu through the BlueBean plugin.
+- Add a proxy node library and per-environment support for transit and exit proxy chains.
+- Check the configured route when starting an environment, and allow proxy changes to restart the selected environment while retaining its site data.
+- Preserve the active DSH workbench authentication cookie when clearing stale DSH cookies.
+
 ## 1.0.8 - 2026-12-04
 
 - Schedule DSH tasks by tab, with parallel execution across tabs and a queue for each tab.

@@ -13,9 +13,12 @@ second invocation just re-opens the panel.
 from __future__ import annotations
 
 import argparse
+import http.cookiejar
 import json
 import os
 import subprocess
+import urllib.parse
+import urllib.request
 
 from _nowindow import no_window
 from _nowindow import console_python, detached_no_window, hidden_startup_info
@@ -39,7 +42,7 @@ DEFAULT_PROFILE = str(PROFILE_DIR)
 
 
 def repair_dsh_auth_cookies(browser: EnvBrowser, profile: Path) -> int:
-    """Remove stale loopback DSH auth cookies before attaching the workbench.
+    """Remove old DSH cookies while preserving the running workbench's cookie.
 
     Every ephemeral ``dsh web`` port uses a distinct cookie name. After many
     restarts, sending all of those cookies can exceed the local server header
@@ -49,6 +52,20 @@ def repair_dsh_auth_cookies(browser: EnvBrowser, profile: Path) -> int:
     """
     removed = 0
     try:
+        import _dsh_web
+
+        url = _dsh_web.load_state().get("url", "")
+        endpoint = urllib.parse.urlsplit(url)
+        if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port:
+            return 0
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                            urllib.request.HTTPCookieProcessor(jar))
+        with opener.open(url, timeout=1.5):
+            current = {cookie.name for cookie in jar
+                       if cookie.domain == "127.0.0.1" and cookie.name.startswith("dsh-auth-")}
+        if not current:
+            return 0
         targets = browser.targets()
         for target in targets:
             websocket_url = target.get("webSocketDebuggerUrl")
@@ -59,7 +76,8 @@ def repair_dsh_auth_cookies(browser: EnvBrowser, profile: Path) -> int:
                     "result", {}).get("cookies", [])
                 stale = [cookie for cookie in cookies
                          if cookie.get("domain") == "127.0.0.1" and
-                         str(cookie.get("name", "")).startswith("dsh-auth-")]
+                         str(cookie.get("name", "")).startswith("dsh-auth-") and
+                         cookie["name"] not in current]
                 for cookie in stale:
                     connection.send("Network.deleteCookies", {
                         "name": cookie["name"],
