@@ -13226,16 +13226,16 @@ index 788df9dce1..f3638766c8 100644
 +  // stable, independent fingerprint without additional IPC. The embedder owns
 +  // the seed value: the stock implementation returns empty, which leaves the
 +  // renderer reporting its real identity.
-+  if (auto* site_instance = GetSiteInstance()) {
-+    renderer_preferences_.fingerprint_seed =
-+        GetContentClient()->browser()->GetFingerprintSeedForPartition(
-+            GetBrowserContext(),
-+            site_instance->GetSecurityPrincipal().GetStoragePartitionConfig());
-+    renderer_preferences_.fingerprint_languages =
-+        GetContentClient()->browser()->GetFingerprintLanguagesForPartition(
-+            GetBrowserContext(),
-+            site_instance->GetSecurityPrincipal().GetStoragePartitionConfig());
-+  }
++  // During navigation the receiving renderer can differ from the committed
++  // page's SiteInstance. Read the partition of the process receiving the prefs.
++  const auto& partition_config =
++      render_view_host->GetProcess()->GetStoragePartition()->GetConfig();
++  renderer_preferences_.fingerprint_seed =
++      GetContentClient()->browser()->GetFingerprintSeedForPartition(
++          GetBrowserContext(), partition_config);
++  renderer_preferences_.fingerprint_languages =
++      GetContentClient()->browser()->GetFingerprintLanguagesForPartition(
++          GetBrowserContext(), partition_config);
    return renderer_preferences_;
  }
  

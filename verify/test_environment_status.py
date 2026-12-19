@@ -4,7 +4,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from environment_status import AgentActivity, ProxyHealth, aggregate_status, project_status
 from verify.test_env_management import fixture
@@ -21,6 +21,28 @@ class StatusTests(unittest.TestCase):
             self.assertTrue(EnvironmentManagement.probe_proxy_health('socks5://127.0.0.1:1234')['ok'])
             self.assertFalse(session.trust_env)
             self.assertEqual(session.get.call_args.kwargs['proxies']['https'], 'socks5h://127.0.0.1:1234')
+
+    def test_proxy_probe_retries_when_primary_ip_service_fails_tls(self):
+        import requests
+        with patch('requests.Session') as constructor:
+            session = constructor.return_value.__enter__.return_value
+            primary, secondary, fallback = MagicMock(), MagicMock(), MagicMock()
+            primary.raise_for_status.side_effect = requests.exceptions.SSLError('primary endpoint TLS failure')
+            secondary.raise_for_status.side_effect = requests.exceptions.SSLError('IPv4 endpoint TLS failure')
+            fallback.raise_for_status.return_value = None
+            fallback.text = '203.0.113.7\n'
+            session.get.return_value.__enter__.side_effect = [primary, secondary, fallback]
+            result = EnvironmentManagement.probe_proxy_health('socks5://127.0.0.1:1234')
+        self.assertEqual(result, {'ok': True, 'exit_ip': '203.0.113.7'})
+
+    def test_proxy_probe_all_fallback_services_fail_closed(self):
+        import requests
+        with patch('requests.Session') as constructor:
+            session = constructor.return_value.__enter__.return_value
+            session.get.side_effect = requests.ConnectionError('no route')
+            with self.assertRaises(requests.ConnectionError):
+                EnvironmentManagement.probe_proxy_health('socks5://127.0.0.1:1234')
+        self.assertEqual(session.get.call_count, 3)
 
     def test_priority_matrix(self):
         for known in (False, True):

@@ -35,15 +35,26 @@ const { tmpdir } = require('node:os')
     assert(prompt.text({agent}).includes('wait_for'))
     assert(registry.get('browser_task').description.includes('wait_for'));count++
     assert(registry.get('browser_task').description.includes('opaque'))
+    assert(registry.get('browser_task').description.includes('visual:true'))
     assert(prompt.text({agent}).includes('不猜测e0'))
     assert(prompt.text({agent}).includes('不要轮询整页'));count++
+    const visualOutput = registry.get('browser_task').output.render({}, {
+      ok:true, per_page:{tab:{results:[{
+        visual_status:'captured', visual:{data:'/9j/test-image',mimeType:'image/jpeg'},
+      }]}}
+    })
+    assert.equal(visualOutput.length,2)
+    assert.equal(visualOutput[1].type,'image')
+    assert.equal(visualOutput[1].mimeType,'image/jpeg')
+    assert.equal(visualOutput[1].data,'/9j/test-image')
+    assert(!visualOutput[0].text.includes('/9j/test-image'));count++
     const pageTasks = []
     global.fetch = async (url, options) => {
       assert(String(url).endsWith('/v1/session/task'))
       pageTasks.push(JSON.parse(options.body))
       return { ok: true, json: async () => ({ ok: true }) }
     }
-    await run('browser_task', { env: 'fb-008', steps: [{ observe: {} }] }, 'current-page')
+    await run('browser_task', { env: 'fb-008', steps: [{ observe: {visual:true,accessibility:true} }] }, 'current-page')
     await run('browser_task', { mode: 'sequential', steps: [{ switch_tab: { index: 1 } }] }, 'explicit-switch')
     assert.deepEqual(pageTasks.map(({ session_id, task }) => [session_id, task.mode]), [
       ['plugin-session', 'parallel'], ['plugin-session', 'sequential'],

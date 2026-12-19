@@ -56,7 +56,8 @@ function render(row) {
     const label = document.createElement('span');
     label.textContent = name + ' · ' + (item?.retrying ? '首次连接未成功，正在自动复测…' : item ?
       (item.ok ? '可连接' : item.reachable ? '站点限制' : '未连通') + ' · ' + (item.latency_ms ?? '—') + ' ms' +
-      (item.status ? ' · HTTP ' + item.status : '') + (item.attempts > 1 ? item.recovered ? ' · 复测通过' : ' · 已复测' : '') : '等待检测');
+      (item.status ? ' · HTTP ' + item.status : '') + (item.probe_host ? ' · ' + item.probe_host : '') +
+      (item.attempts > 1 ? item.recovered ? ' · 复测通过' : ' · 已复测' : '') : '等待检测');
     el.append(dot, label); $('services').appendChild(el);
   }
   let message = '', kind = '';

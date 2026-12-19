@@ -24,13 +24,14 @@ from local_account_vault import _dpapi
 MAX_BYTES = 2 * 1024 * 1024
 MAX_NODES = 1500
 MAX_PROVIDERS = 8
-PROTOCOLS = {'ss', 'vmess', 'vless', 'trojan', 'socks5', 'http', 'https'}
-SHARE_TYPES = {'ss', 'vmess', 'vless', 'trojan'}
+PROTOCOLS = {'ss', 'ssr', 'vmess', 'vless', 'trojan', 'socks5', 'http', 'https'}
+SHARE_TYPES = {'ss', 'ssr', 'vmess', 'vless', 'trojan'}
 COMMON = {'server', 'port', 'tls', 'servername', 'sni', 'alpn', 'client-fingerprint',
           'network', 'ws-opts', 'grpc-opts', 'h2-opts', 'http-opts', 'xhttp-opts',
           'reality-opts', 'skip-cert-verify'}
 PROTOCOL_FIELDS = {
     'ss': {'cipher', 'password'},
+    'ssr': {'cipher', 'password', 'protocol', 'protocol-param', 'obfs', 'obfs-param'},
     'vmess': {'uuid', 'alterId', 'cipher', 'packet-encoding', 'global-padding', 'authenticated-length'},
     'vless': {'uuid', 'flow', 'encryption', 'packet-encoding'},
     'trojan': {'password'},
@@ -109,10 +110,16 @@ def canonical_node(raw):
     if kind == 'vmess':
         node['alterId'] = int(raw.get('alterId', 0))
         node['cipher'] = bounded_text(raw.get('cipher', 'auto'), 80)
-    if kind in ('ss', 'trojan'):
+    if kind in ('ss', 'ssr', 'trojan'):
         node['password'] = bounded_text(raw.get('password'))
-    if kind == 'ss':
+    if kind in ('ss', 'ssr'):
         node['cipher'] = bounded_text(raw.get('cipher'), 80)
+    if kind == 'ssr':
+        node['protocol'] = bounded_text(raw.get('protocol'), 80)
+        node['obfs'] = bounded_text(raw.get('obfs'), 80)
+        for field in ('protocol-param', 'obfs-param'):
+            if field in node and node[field] != '':
+                bounded_text(node[field])
     if kind in ('socks5', 'http'):
         for field in ('username', 'password'):
             if field in node and node[field]:
@@ -144,6 +151,18 @@ def share_node(line):
     protocol, value = line.split('://', 1)
     if protocol not in SHARE_TYPES:
         raise NodeImportError('分享链接协议暂不支持')
+    if protocol == 'ssr':
+        target, _, options = base64_bytes(value).decode('utf-8').partition('/?')
+        server, port, auth, cipher, obfs, password = target.rsplit(':', 5)
+        fields = parse_qs(options, keep_blank_values=True, max_num_fields=12)
+        if set(fields) - {'remarks', 'group', 'obfsparam', 'protoparam'} or any(len(v) != 1 for v in fields.values()):
+            raise NodeImportError('ShadowsocksR 分享链接包含不支持的参数')
+        raw = {'type': 'ssr', 'server': server, 'port': port, 'protocol': auth, 'cipher': cipher,
+               'obfs': obfs, 'password': base64_bytes(password).decode('utf-8')}
+        for key, field in (('remarks', 'name'), ('obfsparam', 'obfs-param'), ('protoparam', 'protocol-param')):
+            if key in fields:
+                raw[field] = base64_bytes(fields[key][0]).decode('utf-8')
+        return canonical_node(raw)
     if protocol == 'vmess':
         doc = json.loads(base64_bytes(value))
         if not isinstance(doc, dict):

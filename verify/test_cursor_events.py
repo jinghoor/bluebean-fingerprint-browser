@@ -3,7 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from browser_backend import BrowserBackend, Observation
 
@@ -64,11 +64,58 @@ class CursorEventTest(unittest.TestCase):
                 self.assertTrue(backend.cursor_event("env-1", 80, 90, "click"))
             sleep.assert_called_once_with(0.145)
 
+    def test_pinned_cursor_follows_the_selected_tab_without_sending_page_input(self):
+        backend = BrowserBackend()
+        selected = {"target_id": "one", "selected": True}
+        sibling = {"target_id": "two", "selected": False}
+        backend.live_state = Mock(return_value={"shared_agent_input": True,
+            "envs": [{"env_id": "env-1", "tabs": [selected, sibling]}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backend.KERNEL_PORT_FILE = root / "port"
+            backend.KERNEL_TOKEN_FILE = root / "token"
+            backend.KERNEL_PORT_FILE.write_text("1234", encoding="utf-8")
+            backend.KERNEL_TOKEN_FILE.write_text("test", encoding="utf-8")
+            backend.kernel_task = Mock(return_value={"ok": True})
+            with patch('socket.create_connection') as connect:
+                with backend.background_page("session", "env-1", "one", lambda: None):
+                    self.assertTrue(backend.cursor_event("env-1", 80, 90, "click"))
+                    selected["selected"], sibling["selected"] = False, True
+                    self.assertFalse(backend.cursor_event("env-1", 80, 90, "scroll"))
+                    self.assertFalse(backend.cursor_event("env-2", 80, 90, "type"))
+                with backend.background_page("session", "env-1", "two", lambda: None):
+                    self.assertTrue(backend.cursor_event("env-1", 55, 65, "type"))
+            connect.assert_called_once()
+            self.assertEqual([call.args for call in backend.kernel_task.call_args_list],
+                             [("env-1", []), ("env-1", [])])
+            self.assertEqual([call.kwargs['cursor']['action']
+                              for call in backend.kernel_task.call_args_list], ['click', 'type'])
+
+    def test_pinned_click_does_not_use_the_environment_only_input_executor(self):
+        backend = BrowserBackend()
+        cdp = Mock()
+        cdp.evaluate.return_value = '[{"x":12,"y":34}]'
+        backend._cdp = Mock(return_value=cdp)
+        backend.kernel_available = Mock(return_value=True)
+        backend.kernel_task = Mock()
+        backend.cursor_event = Mock()
+        with backend.background_page("session", "env-1", "one", lambda: None):
+            result = backend.click_selectors("env-1", ["button"])
+        self.assertEqual(result["clicked"], 1)
+        backend.kernel_task.assert_not_called()
+        backend.cursor_event.assert_called_once_with("env-1", 12, 34, "click")
+        self.assertEqual([call.args[1]['type'] for call in cdp.send.call_args_list],
+                         ['mousePressed', 'mouseReleased'])
+
     def test_typing_waits_for_cursor_event_before_input(self):
         backend = BrowserBackend()
         events = []
 
         class FakeCdp:
+            def evaluate(self, expression, timeout=10.0):
+                events.append(("verify", expression))
+                return '{"verified": true}'
+
             def send(self, method, params=None, timeout=10.0):
                 events.append(("input", method))
                 return {"result": {}}
@@ -86,6 +133,8 @@ class CursorEventTest(unittest.TestCase):
 
         backend.cursor_event = cursor_event
         result = backend.type_text("env-1", "e1", "ab")
+        self.assertTrue(result["verified"])
+        self.assertEqual(events[-1][0], "verify")
         self.assertEqual(result["typed"], "ab")
         self.assertEqual(events[0], ("cursor_start", "type"))
         self.assertEqual(events[1], ("cursor_done", "type"))

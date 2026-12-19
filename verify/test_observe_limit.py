@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -51,7 +52,8 @@ with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     debug_port = sock.getsockname()[1]
 
-chrome = Path(r"E:\chromium\src\out\Release-pgo\chrome.exe")
+chrome = Path(os.environ.get("BLUEBEAN_TEST_CHROME") or
+              r"E:\chromium\src\out\Release-pgo\chrome.exe")
 env_id = "observe-limit-fixture"
 url = f"http://127.0.0.1:{server.server_port}/?e={env_id}"
 process = subprocess.Popen([
@@ -67,13 +69,19 @@ report = {"passed": False, "checks": [], "scope": "private headless browser and 
 
 try:
     deadline = time.monotonic() + 15
+    page_ready = False
     while time.monotonic() < deadline:
-        if next((item for item in backend.targets() if f"e={env_id}" in item.get("url", "")), None):
-            break
+        target = next((item for item in backend.targets()
+                       if f"e={env_id}" in item.get("url", "")), None)
+        if target:
+            page_ready = backend._cdp(env_id).evaluate("document.readyState === 'complete'")
+            if page_ready:
+                break
         time.sleep(0.05)
+    assert page_ready, "fixture page did not finish loading before observation"
     observed = backend.observe(env_id)
     by_selector = {item["selector"]: item for item in observed["elements"]}
-    assert len(observed["elements"]) >= 132
+    assert len(observed["elements"]) >= 132, len(observed["elements"])
     assert "#gender-late" in by_selector and "#location-late" in by_selector
     report["checks"].append("default_observe_reaches_controls_after_130_prior_fields")
 

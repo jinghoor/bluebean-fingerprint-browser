@@ -18,15 +18,19 @@ import urllib.request
 
 from _runtime_state import atomic_json, startup_lock
 
-VERSION = 5
+VERSION = 7
 SITES = [('Google', 'https://www.gstatic.com/generate_204'),
          ('Facebook', 'https://www.facebook.com/robots.txt'),
          ('Instagram', 'https://www.instagram.com/robots.txt'),
          ('TikTok', 'https://www.tiktok.com/robots.txt'),
          ('百度', 'https://www.baidu.com/robots.txt'),
          ('哔哩哔哩', 'https://www.bilibili.com/robots.txt')]
+SITE_FALLBACKS = {'Facebook': 'https://m.facebook.com/'}
 EXIT_SOURCES = [('IPinfo', 'https://ipinfo.io/json'), ('IPIP', 'https://myip.ipip.net/')]
-EXIT_FALLBACKS = [('ipify', 'https://api.ipify.org?format=json'), ('3322', 'https://ip.3322.net/')]
+EXIT_FALLBACKS = [('ipify', 'https://api.ipify.org?format=json'),
+                  ('ipify 双栈', 'https://api64.ipify.org?format=json'),
+                  ('icanhazip', 'https://icanhazip.com/'),
+                  ('3322', 'https://ip.3322.net/')]
 
 
 def signature(row):
@@ -178,7 +182,7 @@ def network_check(row, probe=probe_url, progress=None):
         # Only this environment is queried. Alternate services use the same route;
         # a failed proxy is never retried through a direct/system connection.
         with ThreadPoolExecutor(max_workers=3 if attempt == 2 else 8) as pool:
-            futures = {pool.submit(probe, proxy, url): ('site', name, 0) for name, url in sites}
+            futures = {pool.submit(probe, proxy, url): ('site', name, url) for name, url in sites}
             futures.update({pool.submit(probe, proxy, url): ('exit', name, index)
                             for index, (name, url) in enumerate(sources)})
             for future in as_completed(futures):
@@ -198,6 +202,8 @@ def network_check(row, probe=probe_url, progress=None):
                         probes[name].update(first_error=previous.get('error', ''),
                                             first_latency_ms=previous.get('latency_ms'),
                                             recovered=bool(reply.get('ok')))
+                        if priority == SITE_FALLBACKS.get(name):
+                            probes[name]['probe_host'] = urlsplit(priority).hostname
                 else:
                     found = exit_result(reply)
                     if found and priority < rank:
@@ -211,8 +217,15 @@ def network_check(row, probe=probe_url, progress=None):
     # responded, verify only connection failures once, using the same route and
     # at most three concurrent requests. Never rerun successful/restricted sites,
     # IP lookups, other environments, or fall back to a direct connection.
-    retry_sites = [(name, url) for name, url in SITES
-                   if transient_site_failure(probes.get(name, {}))] if geo or responded else []
+    retry_sites = []
+    if geo or responded:
+        for name, url in SITES:
+            reply = probes.get(name, {})
+            fallback = SITE_FALLBACKS.get(name)
+            if fallback and reply.get('error') == 'SSLError':
+                retry_sites.append((name, fallback))
+            elif transient_site_failure(reply):
+                retry_sites.append((name, url))
     if retry_sites:
         for name, _ in retry_sites:
             probes[name]['retrying'] = True
@@ -487,7 +500,11 @@ class StartupChecks:
                 with self.lock:
                     if self.jobs.get(identity) is job:
                         job['result'].update(partial, checking_network=True)
-            result = inherited or network_check(job['row'], self.probe, progress)
+            result = network_check(job['row'], self.probe, progress)
+            # Reuse the parent's approval only if this session independently
+            # sees the same exit. Keep the account's own probe results.
+            if inherited and result.get('exit_ip') and result['exit_ip'] == inherited.get('exit_ip'):
+                result.update(allowed=True, inherited=True, auto_open_url=inherited['auto_open_url'])
             current = self.inspect(env, key)
             if current.get('restart_required') or current.get('restarting') or signature(current) != job['signature']:
                 raise ValueError('环境代理或 IP 设置已改变，请重新检测。')

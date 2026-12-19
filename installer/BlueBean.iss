@@ -8,7 +8,7 @@
   #error PermissionHelper must point to the native sandbox ACL helper.
 #endif
 #ifndef ProductVersion
-  #define ProductVersion "1.0.8"
+  #define ProductVersion "1.1.3"
 #endif
 
 [Setup]
@@ -27,7 +27,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
 OutputDir={#InstallerOutput}
-OutputBaseFilename=BlueBean-Setup-Windows-x64
+OutputBaseFilename=BlueBean-Setup-{#ProductVersion}-Windows-x64
 SetupIconFile={#PayloadRoot}\landou-browser.ico
 UninstallDisplayIcon={app}\BlueBean.exe
 Compression=lzma2/fast

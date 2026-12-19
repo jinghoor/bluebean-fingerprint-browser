@@ -45,7 +45,7 @@ class Backend:
         env_id = command['env_id']
         if command['command'] == 'create':
             old = next((r for r in state['envs'] if r['env_id'] == env_id), {})
-            row = {**old, **definition(command)}
+            row = {**old, **definition({**old, **command})}
             state['envs'] = [r for r in state['envs'] if r['env_id'] != env_id] + [row]
         elif command['command'] == 'delete':
             if state['active'] == env_id:
@@ -420,6 +420,92 @@ class ManagementTests(unittest.TestCase):
             self.assertIn('已有同编号账号',duplicate['results'][0]['error'])
         finally:
             imported_tmp.cleanup()
+
+    def test_parent_network_change_updates_only_its_saved_account_routes(self):
+        store = self.manager._workspace()
+        account = store.save('fb-008', {'platform_id': 'facebook', 'login': 'first@example.test'})
+        other = store.save('fb-012', {'platform_id': 'facebook', 'login': 'other@example.test'})
+        child = self.manager._ensure_account_session('fb-008', account)
+        other_child = self.manager._ensure_account_session('fb-012', other)
+        before = {row['env_id']: row for row in self.bridge.backend.env_state()['envs']}
+        proxy = 'socks5://127.0.0.1:45679'
+        self.edit(proxy=proxy, ip_mode='static', expected_exit_ip='203.0.113.9')
+        after = {row['env_id']: row for row in self.bridge.backend.env_state()['envs']}
+        self.assertEqual(after[child], {**before[child], 'proxy': proxy,
+                                       'expected_exit_ip': '203.0.113.9'})
+        self.assertEqual(after[other_child], before[other_child])
+
+    def test_switching_to_saved_account_repairs_old_proxy_before_activation(self):
+        account = self.manager._workspace().save('fb-008',
+            {'platform_id': 'facebook', 'login': 'existing@example.test'})
+        proxy = 'socks5://127.0.0.1:45679'
+        child = self.manager._ensure_account_session('fb-008', account)
+        self.bridge.backend.command({'command': 'create', 'env_id': 'fb-008', 'proxy': proxy})
+        meta = self.manager._meta()
+        meta['envs'].setdefault('fb-008', {})['selected_account_session'] = child
+        self.manager._write_meta(meta)
+        actions = []
+        def live_state(max_age=0):
+            state = self.bridge.backend.env_state()
+            row = next(row for row in state['envs'] if row['env_id'] == child)
+            self.assertEqual(row['proxy'], proxy)
+            row['proxy_restart_required'] = not actions
+            return state
+        with (
+            patch.object(self.bridge.backend, 'live_state', live_state),
+            patch.object(self.manager, '_restart_environment_network',
+                         side_effect=lambda env, proxy: actions.append(('restart', env))),
+            patch.object(self.bridge, 'ensure_live', create=True,
+                         side_effect=lambda env: actions.append(('activate', env))),
+        ):
+            reply = self.manager.workspace_open({'env_id': 'fb-008'})
+        self.assertEqual(reply['session_env_id'], child)
+        self.assertEqual(actions, [('restart', child), ('activate', child)])
+
+    def test_restart_keeps_the_active_account_and_reports_stale_route_on_the_parent(self):
+        account = self.manager._workspace().save('fb-008',
+            {'platform_id': 'facebook', 'login': 'active@example.test'})
+        child = self.manager._ensure_account_session('fb-008', account)
+        proxy = 'socks5://127.0.0.1:45679'
+        self.bridge.backend.command({'command': 'create', 'env_id': 'fb-008', 'proxy': proxy})
+        state = self.bridge.backend.env_state()
+        atomic_json(self.bridge.backend.path, {**state, 'active': child})
+        defaults = next(row for row in self.manager.list()['envs'] if row['env_id'] == 'fb-008')
+        self.assertTrue(defaults['proxy_restart_pending'])
+
+        with patch.object(self.manager, '_command', wraps=self.bridge.backend.command) as command:
+            reply = self.manager.restart_environment({'env_id': 'fb-008'})
+        self.assertEqual(reply['session_env_id'], child)
+        self.assertEqual([call.args[0]['env_id'] for call in command.call_args_list], [child, child])
+        self.assertEqual(command.call_args_list[-1].args[0]['command'], 'restart-environment')
+        current = self.bridge.backend.env_state()
+        self.assertEqual(current['active'], child)
+        self.assertEqual(next(row['proxy'] for row in current['envs'] if row['env_id'] == child), proxy)
+        # Once the account has switched, its own readiness controls the notice.
+        defaults = next(row for row in self.manager.list()['envs'] if row['env_id'] == 'fb-008')
+        self.assertFalse(defaults['proxy_restart_pending'])
+
+    def test_unavailable_managed_relay_blocks_activating_an_existing_account(self):
+        proxy = 'socks5://127.0.0.1:45679'
+        self.edit(proxy=proxy)
+        account = self.manager._workspace().save('fb-008',
+            {'platform_id': 'facebook', 'login': 'existing@example.test'})
+        child = self.manager._ensure_account_session('fb-008', account)
+        meta = self.manager._meta()
+        meta['envs'].setdefault('fb-008', {})['selected_account_session'] = child
+        self.manager._write_meta(meta)
+
+        with (
+            patch.object(self.manager.proxy_settings, 'restore',
+                         side_effect=ManagementError('中转代理服务启动失败', 503)) as restore,
+            patch.object(self.bridge, 'ensure_live', create=True) as activate,
+            self.assertRaisesRegex(ManagementError, '中转代理服务启动失败'),
+        ):
+            self.manager.workspace_open({'env_id': 'fb-008'})
+        restore.assert_called_once_with([proxy])
+        activate.assert_not_called()
+        current = next(row for row in self.bridge.backend.env_state()['envs'] if row['env_id'] == child)
+        self.assertEqual(current['proxy'], proxy)
 
     def test_internal_account_sessions_are_hidden_from_list_and_config_backup(self):
         row=self.manager._workspace().save_many('fb-008',[{'client_id':'internal-session',

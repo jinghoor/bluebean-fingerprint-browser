@@ -68,7 +68,7 @@ def process_alive(pid: int) -> bool:
     return bool(process_identity(pid).get("alive"))
 
 
-def probe(url: str, timeout: float = 1.5) -> tuple[bool, str]:
+def probe(url: str, timeout: float = 8.0) -> tuple[bool, str]:
     """Check the authenticated shell and the same read-only API the mode selector uses."""
     if not url:
         return False, "no url"
@@ -134,7 +134,8 @@ def api_key() -> str:
 
 def plugin_signature() -> str:
     digest = hashlib.sha256()
-    for relative in ("lan_plugin/index.js", "lan_seats/lib/client.js"):
+    for relative in ("lan_plugin/index.js", "lan_plugin/environment-tools.json",
+                     "lan_seats/lib/client.js"):
         digest.update((APP_ROOT / relative).read_bytes())
     return digest.hexdigest()
 
@@ -225,6 +226,11 @@ def start(timeout: float = 120.0) -> dict:
         return {"ok": False, "error": "no URL printed by dsh web", "log": str(LOG)}
 
     ok, detail = probe(url)
+    for delay in (1, 3):
+        if ok or process.poll() is not None or time.monotonic() + delay >= deadline:
+            break
+        time.sleep(delay)
+        ok, detail = probe(url)
     if not ok:
         process.terminate()
         return {"ok": False, "error": f"probe failed: {detail}", "url": url}
@@ -249,7 +255,10 @@ def prepare_profile() -> None:
     if installed and marker.is_file() and marker.read_text(encoding="utf-8").strip() == signature:
         return
     if installed:
-        # Existing profile: update our client in place, preserve user's plugins/config.
+        browser_plugin = target / "node_modules" / "lan-browser"
+        for filename in ("index.js", "environment-tools.json"):
+            atomic_text(browser_plugin / filename,
+                        (APP_ROOT / "lan_plugin" / filename).read_text(encoding="utf-8"))
         sync_seat_plugin()
         marker.write_text(signature, encoding="utf-8")
         return
@@ -295,26 +304,37 @@ def stop() -> dict:
     return {"ok": True, "stopped": 0, "foreign_state_ignored": bool(pid)}
 
 
-def ensure() -> dict:
-    """Reuse a healthy instance, otherwise start one."""
+def ensure(*, recovery_only: bool = False) -> dict:
+    """Watchdog recovery may replace a dead service, never a live one."""
     with startup_lock(DATA_ROOT / ".dsh-startup.lock", timeout=180):
         state = load_state()
         url = str(state.get("url") or "")
         owned = owns_state(state)
+        # Recheck under the launch lock. Another launcher may already have
+        # recovered DSH while the watchdog was waiting. A stalled HTTP API
+        # cannot tell us whether a native DSH turn is still running.
+        if recovery_only and owned:
+            return {"ok": False, "deferred": True, "error": "DSH is still running"}
         compatible = (state.get("plugin_signature") == plugin_signature() and
                       state.get("bridge_signature") == bridge_signature() and
                       state.get("runtime_environment_version") == DSH_ENVIRONMENT_VERSION)
-        if owned and compatible and url:
+        if owned and url:
             ok, detail = probe(url)
-            if ok:
+            if ok and compatible:
                 overlay = bind_overlay(url)
                 return {"ok": True, "reused": True, **state, "probe": detail,
                         "overlay_bound": bool(overlay.get("ok")),
                         **({} if overlay.get("ok") else {"overlay_error": overlay.get("error") or overlay.get("skipped")})}
+            if not ok:
+                if owns_state(state):
+                    return {"ok": False, "deferred": True,
+                            "error": "DSH is running but its API is not ready"}
+                owned = False
         if owned:
             stop()
         result = start()
-        if result.get("ok"):
+        # The watchdog refreshes only an existing panel, without opening it.
+        if result.get("ok") and not recovery_only:
             overlay = bind_overlay(str(result.get("url") or ""))
             result["overlay_bound"] = bool(overlay.get("ok"))
             if not overlay.get("ok"):

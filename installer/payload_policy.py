@@ -38,7 +38,10 @@ def startup_violations(path: Path) -> list[str]:
 
 
 def audit_payload(app: Path) -> dict:
-    app = Path(app).resolve()
+    absolute = os.path.abspath(app)
+    if os.name == 'nt' and not absolute.startswith('\\\\?\\'):
+        absolute = '\\\\?\\' + absolute
+    app = Path(absolute)
     if not app.is_dir():
         raise FileNotFoundError(app)
     violations, count = [], 0

@@ -19,6 +19,11 @@ function config() {
   const saved = JSON.parse(readFileSync(
     dataRoot ? join(dataRoot, '.lan-bridge.json') : new URL('../.lan-bridge.json', import.meta.url),
     'utf8'))
+  if (dataRoot) {
+    if (!Number.isInteger(saved.port) || saved.port < 1 || saved.port > 65535 || !saved.token)
+      throw new Error('蓝豆浏览器桥接服务正在初始化，请稍后重试')
+    return { base: `http://127.0.0.1:${saved.port}`, token: saved.token }
+  }
   return { base: process.env.LAN_BRIDGE_URL || `http://127.0.0.1:${saved.port}`,
     token: process.env.LAN_BRIDGE_TOKEN || saved.token }
 }
@@ -50,7 +55,25 @@ async function call(path, body, signal) {
   return payload
 }
 
-const rendered = (value) => [{ type: 'text', text: JSON.stringify(value) }]
+function stripVisuals(value, images) {
+  if (Array.isArray(value)) return value.map(item => stripVisuals(item, images))
+  if (!value || typeof value !== 'object') return value
+  const summary = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (key === 'visual' && typeof item?.data === 'string' && typeof item?.mimeType === 'string') {
+      images.push({ type: 'image', data: item.data, mimeType: item.mimeType })
+      continue
+    }
+    summary[key] = stripVisuals(item, images)
+  }
+  return summary
+}
+
+const rendered = (value) => {
+  const images = []
+  const summary = stripVisuals(value, images)
+  return [{ type: 'text', text: JSON.stringify(summary) }, ...images]
+}
 
 function managementResult(reply, request_id, recovered = false) {
   if (!reply.result) return reply
@@ -152,7 +175,8 @@ export function apply(ctx) {
           + '搜索、筛选和站内查找必须优先走真实网页交互：先observe找到搜索输入框，使用type填写关键词，再act点击搜索/提交按钮，最后wait_for结果。不要把关键词直接拼成搜索URL或用goto替代输入框，除非用户明确要求打开指定URL，或页面没有可用的搜索控件。这样浏览器会展示完整的指针移动和输入过程。'
           + '目标或业务结果未出现时，用browser_task的wait_for等待准确selector/text/url条件，优先替代固定wait或反复截图；只读等待不会点击、输入或重新导航。'
           + '按钮存在不等于业务完成：登录、提交、发布后wait_for成功提示或目标URL，不因仍在转圈而重复提交。STALE_OBSERVATION先observe更新目标；PAGE_CONDITION_TIMEOUT先检查页面，不自动重放操作。'
-          + '每次observe返回的元素id只用于该次最新观察，必须原样使用，不猜测e0等编号。已知道目标selector时直接wait_for目标，目标就绪后observe一次；不要轮询整页或连续重复observe。'
+          + '每次observe返回的元素id只用于该次最新观察，必须原样使用，不猜测e0等编号。已知道目标selector时直接wait_for目标，目标就绪后observe一次；不要轮询整页或连续重复observe。需要核对画面布局时一次调用observe({visual:true})，它会把截图与DOM绑定到同一URL和文档；visual_status不是captured时不要根据旧图像点坐标。'
+          + 'type结果中的verified=true才表示输入值已从页面DOM读回核对。verified=false时先observe并检查页面的格式化或校验状态；verified=null表示核对通道不可用，不得重复输入，先读取页面确认。'
           + '如果明确按钮已经可用，直接act/type即可，它们会自动检查目标；不要再额外wait固定时长。可把已确定的连续步骤放在一次browser_task中，提交之后仍须等待业务成功结果。'
           + 'BROWSER_CONTROL_UNAVAILABLE表示控制连接不可用，不代表环境已关闭；停止当前浏览器任务，不反复environment_open，不改用shell/pwsh或其它通道，不仅凭该错误要求用户重启电脑。'
           + '本机「我的环境」管理必须使用environment_*工具，不要用页面点击配置表单。可查询、新建/编辑/删除环境、管理多账号、真实代理测试、批量导入、备份恢复，并可用environment_fingerprint读取单个环境的浏览器身份、设备、语言、字体、WebGL和网络落地信息；该工具不读取Cookie、密码、2FA或网站登录数据。常见平台直接用facebook/instagram/tiktok/x/amazon；不熟悉的平台或CSV格式再查environment_catalog，不必每次重复查目录。'
@@ -189,6 +213,7 @@ export function apply(ctx) {
     description:
       'Operate the Lan fingerprint browser. Steps run in order inside one task.\n' +
       '- getter: {observe:{}} returns "elements" with ids, roles, names and boxes.\n' +
+      '  Use {observe:{visual:true}} when layout, icons, overlays, canvas, or visible state matters. It returns a synchronized page image with DOM evidence. Use accessibility:true when semantic roles need more detail.\n' +
       '- mutate: {act:{id:"e3"}} clicks an element id from the SAME environment\'s last observe.\n' +
       '  Element ids are opaque and change with each observe: copy the full returned id, never guess an id.\n' +
       '- {type:{id:"e5", text:"...", replace:true}}, {clear:{id:"e5"}}, {key:{id:"e5", keys:["CTRL+A","ENTER"]}}, {select:{id:"e6", values:["us","ca"]}}, {check:{id:"e7", checked:true}}, {range:{id:"e8", value:50}}, {drag:{from:"e9", to:"e10"}}, {canvas:{action:"connect", selector:"#board", from_point:[120,80], to_point:[420,160]}}, {dialog:{accept:true}}, {clipboard:{mode:"write", text:"..."}}, {accessibility:{limit:120}}, {date_time:{id:"e11", value:"2026-12-25"}}, {menu_select:{id:"e12", path:["一级","二级","三级","四级"]}}, {scroll_into_view:{selector:"#target"}}, {upload_file:{id:"e13", path:"C:/path/file.png"}}, {download_wait:{timeout_ms:30000}}, {new_tab:{url:"https://..."}}, {switch_tab:{index:1}}, {close_tab:{}}, {goto:{url:"https://..."}}, {read:{selector:"body"}},\n' +

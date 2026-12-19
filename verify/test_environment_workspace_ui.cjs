@@ -3,6 +3,7 @@ const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const {spawn}=require('node:child_process');const assert=require('node:assert/strict');
 const {chromium,request}=require(process.env.BLUEBEAN_TEST_PLAYWRIGHT||'C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
 const ROOT=path.resolve(__dirname,'..');
+const hasProxyWorker=fs.existsSync(path.join(ROOT,'build','BlueBeanProxy.exe'));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'bluebean-workspace-ui-')),info=path.join(temp,'server.json');
@@ -32,13 +33,51 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const environmentEntry=page.getByText('我的环境',{exact:true});
   await environmentEntry.waitFor();
   try {
-    await environmentEntry.click({timeout:2500});
+    await environmentEntry.click({timeout:10000,noWaitAfter:true});
   } catch (error) {
     if(!await preview.isVisible())throw error;
     await preview.click();
     await environmentEntry.click();
   }
   await page.locator('.lm-row').first().waitFor();
+  const workspace=page.locator('.lm-workspace');
+  const groupControls=workspace.getByLabel('分组管理',{exact:true});
+  await groupControls.click();
+  await workspace.getByRole('button',{name:'全部折叠',exact:true}).click();
+  await workspace.locator('.lm-row').first().waitFor({state:'hidden'});
+  await groupControls.click();
+  await workspace.getByRole('button',{name:'全部展开',exact:true}).click();
+  const search=workspace.getByRole('searchbox',{name:'搜索环境'});
+  await search.fill('FB-012');
+  assert.deepEqual(await workspace.locator('.lm-row').evaluateAll(rows=>rows.map(row=>row.dataset.env)),['fb-012']);
+  await search.clear();
+  const dragSource=workspace.locator('.lm-row[data-env=fb-020] .lm-drag-handle');
+  const dragTarget=workspace.locator('.lm-row[data-env=fb-008]');
+  await dragSource.dragTo(dragTarget,{targetPosition:{x:65,y:5}});
+  await workspace.locator('.lm-toast').getByText('已保存排序',{exact:true}).waitFor({timeout:7000});
+  assert.deepEqual(await workspace.locator('.lm-row').evaluateAll(rows=>rows.map(row=>row.dataset.env)),['fb-020','fb-008','fb-012']);
+  assert.equal(await workspace.locator('[data-drop],[data-dragging=true]').count(),0);
+  const networkRow=workspace.locator('.lm-row[data-env=fb-012] .lm-name');
+  await networkRow.click();
+  await workspace.getByRole('button',{name:'网络',exact:true}).click();
+  await workspace.getByRole('heading',{name:'环境启动检测',exact:true}).waitFor();
+  await workspace.getByRole('heading',{name:'手动代理检测',exact:true}).waitFor();
+  await workspace.getByRole('button',{name:'修改代理设置',exact:true}).click();
+  await workspace.locator('form[data-editor-section=network]').waitFor();
+  await workspace.getByRole('button',{name:'返回上一级',exact:true}).click();
+  await workspace.getByRole('heading',{name:'手动代理检测',exact:true}).waitFor();
+  await workspace.getByRole('button',{name:'返回上一级',exact:true}).click();
+  await networkRow.waitFor();
+  await page.emulateMedia({colorScheme:'dark',reducedMotion:'reduce'});
+  await workspace.evaluate(el=>{el.style.width='480px';el.style.setProperty('--dsw-alias-bg-base','#14171c');});
+  const darkNarrow=await workspace.evaluate(el=>{
+    const row=el.querySelector('.lm-row'),name=row.querySelector('.lm-name'),status=row.querySelector('.lm-status'),action=row.querySelector('.lm-row-actions');
+    return {background:getComputedStyle(el).backgroundColor,statusBelow:status.getBoundingClientRect().top>name.getBoundingClientRect().top,
+      openInside:action.getBoundingClientRect().right<=el.getBoundingClientRect().right,animation:getComputedStyle(el.querySelector('.lm-enter')).animationName};
+  });
+  assert.deepEqual(darkNarrow,{background:'rgb(20, 23, 28)',statusBelow:true,openInside:true,animation:'none'});
+  await workspace.evaluate(el=>{el.style.width='';el.style.removeProperty('--dsw-alias-bg-base');});
+  await page.emulateMedia({colorScheme:null,reducedMotion:null});
   assert.equal(await page.locator('.lm-row').count(),3);
   assert.equal(await page.locator('.lm-row img[data-platform-icon="environment"]').count(),3);
   await page.locator('.lm-row[data-env="fb-020"] .lan-env-sidebar-dot[data-state="agent-complete"]').waitFor();
@@ -199,7 +238,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   await page.getByText(/延迟 42 ms/).waitFor();
   await page.getByText(/测试城市/).waitFor();
   await page.getByRole('button',{name:'修改设置',exact:true}).first().click();
-  await page.locator('[data-editor-section="basic"]').waitFor();
+  await page.locator('[data-editor-section="network"]').waitFor();
   await page.getByRole('button',{name:'平台账号',exact:true}).click();
   await page.getByRole('button',{name:'＋ 继续添加账号',exact:true}).click();
   const editAccount=page.locator('.lm-account-edit').last();
@@ -211,8 +250,8 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   await page.getByRole('heading',{name:'代理检测结果',exact:true}).waitFor();
   await page.getByRole('button',{name:'返回上一级',exact:true}).click();
   assert.equal(await page.getByRole('tab',{name:'代理检测',exact:true}).getAttribute('aria-selected'),'true');
-  if(process.env.BLUEBEAN_MIHOMO){
-   await page.locator('details').filter({has:page.getByText(/^节点库/)}).locator('summary').click();
+  if(hasProxyWorker){
+   await page.getByRole('button',{name:'节点库',exact:true}).click();
    await page.getByRole('button',{name:'添加订阅或节点',exact:true}).click();
    await page.getByLabel('来源名称').fill('订阅验收');
    await page.getByLabel('导入方式').selectOption('text');
@@ -225,6 +264,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
    const library=(await(await api.post(base+'/v1/lan/manage/proxy-library',{data:{}})).json());
    assert.equal(library.nodes.length,1);
    const [node]=library.nodes;
+   await page.getByRole('button',{name:'关闭节点库',exact:true}).click();
    await page.getByRole('button',{name:'＋ 新建环境',exact:true}).click();
    const draft=page.getByRole('button',{name:'放弃草稿并新建',exact:true});
    await draft.or(page.locator('[name="display_name"]')).first().waitFor();
@@ -253,7 +293,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
    assert.match(chained.proxy,/^socks5:\/\/127\.0\.0\.1:\d+$/);
 
    await page.getByRole('button',{name:'返回上一级',exact:true}).click();
-   await page.locator('.lm-row[data-env="fb-012"]').getByRole('button',{name:'管理',exact:true}).click();
+   await page.locator('.lm-row[data-env="fb-012"] .lm-name').click();
    await page.getByRole('button',{name:'环境设置',exact:true}).click();
    await page.getByRole('button',{name:'网络代理',exact:true}).click();
    const enableTransit=page.getByLabel('启用中转节点');
@@ -268,7 +308,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
  }finally{
   if(browser)await browser.close();
   if(api)await api.dispose();
-  if(fixture&&process.env.BLUEBEAN_MIHOMO){
+  if(fixture&&hasProxyWorker){
    await request.newContext().then(async control=>{
     try{await control.post('http://127.0.0.1:'+fixture.port+'/__test/control',{data:{stop_relays:true}});}
     finally{await control.dispose();}

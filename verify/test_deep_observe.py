@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -38,7 +39,8 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     debug_port = sock.getsockname()[1]
-chrome = Path(r"E:\chromium\src\out\Release-pgo\chrome.exe")
+chrome = Path(os.environ.get("BLUEBEAN_TEST_CHROME") or
+              r"E:\chromium\src\out\Release-pgo\chrome.exe")
 env_id = "deep-observe-fixture"
 url = f"http://127.0.0.1:{server.server_port}/?e={env_id}"
 process = subprocess.Popen([

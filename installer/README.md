@@ -1,6 +1,6 @@
 # Windows 安装包
 
-交付物为 `dist/BlueBean-Setup-Windows-x64.exe`，是带安装向导的普通 Windows 安装程序。
+交付物名为 `BlueBean-Setup-<版本>-Windows-x64.exe`，是带安装向导的普通 Windows 安装程序。
 
 用户双击安装包，选择安装目录，完成安装后从桌面、开始菜单或安装目录的
 `BlueBean.exe` 启动。用户无需安装 Python、Node.js、DSH、编译工具或 VC 开发环境。
@@ -47,6 +47,9 @@ Cookie、浏览器配置、DSH 用户 profile、开发凭据，以及仍会自�
 在开发机准备当前 Chromium 构建、Python 运行时和上文所列依赖以及 Inno Setup。
 运行 `python build-installer.py`。通过 `BLUEBEAN_ISCC` 可以指定 `ISCC.exe`，默认位置为
 `build/tools/InnoSetup/ISCC.exe`。构建结果保存在带时间戳的 `build/installers` 目录。
+已有完整安装但 Chromium 源码暂不可用时，可以把 `BLUEBEAN_BASE_INSTALL` 指向现有安装目录，
+只更新蓝豆应用和 DSH 插件文件并复用当前 Chromium、DSH 与运行时。该路径要求工作区已有
+经过验证的原生安装引导程序和权限配置组件，不会更改或打包用户数据。
 
 当前有效的安装器实现为 `BlueBean.iss`；不使用旧的 IExpress/PowerShell 安装草案。
 
@@ -56,7 +59,7 @@ Cookie、浏览器配置、DSH 用户 profile、开发凭据，以及仍会自�
 因此最后一次复制完成后必须执行，并按 SID 验证，不能只检查构建目录中的原件：
 
 ```powershell
-python installer/windows_security.py "X:/delivery/BlueBean-Setup-Windows-x64.exe"
+python installer/windows_security.py "X:/delivery/BlueBean-Setup-1.1.3-Windows-x64.exe"
 ```
 
 该操作只纠正指定安装 EXE 的完整性标签，不修改系统目录权限、不要求产品安装提权，

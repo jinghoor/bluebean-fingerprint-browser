@@ -48,6 +48,60 @@ class ObservationTests(unittest.TestCase):
         self.assertTrue(self.backend.observations['A'].summary['readiness']['background_loading'])
         self.cdp.evaluate.assert_called_once()
 
+    def test_visual_observation_returns_a_frame_from_the_observed_document(self):
+        self.cdp.evaluate.side_effect = [
+            json.dumps({'url':'https://example.test/','ready':'interactive',
+                'document_token':'doc','viewport':[800,600],'dpr':1,
+                'elements':[],'_snapshot':self.summary}),
+            False,
+            json.dumps({'url':'https://example.test/','document_token':'doc'}),
+        ]
+        self.cdp.send.return_value = {'result':{'data':'/9j/test-frame'}}
+
+        result = self.backend.observe('A', visual=True)
+
+        self.assertEqual(result['visual_status'],'captured')
+        self.assertEqual(result['visual']['data'],'/9j/test-frame')
+        self.assertEqual(result['visual']['mimeType'],'image/jpeg')
+        self.cdp.send.assert_called_once_with('Page.captureScreenshot',
+            {'format':'jpeg','quality':60,'fromSurface':False},timeout=12)
+
+    def test_visual_observation_drops_frame_if_navigation_changes_the_document(self):
+        self.cdp.evaluate.side_effect = [
+            json.dumps({'url':'https://example.test/','ready':'interactive',
+                'document_token':'doc','elements':[],'_snapshot':self.summary}),
+            False,
+            json.dumps({'url':'https://example.test/next','document_token':'new-doc'}),
+        ]
+        self.cdp.send.return_value = {'result':{'data':'/9j/stale-frame'}}
+
+        result = self.backend.observe('A', visual=True)
+
+        self.assertEqual(result['visual_status'],'page_changed_during_capture')
+        self.assertNotIn('visual',result)
+
+    def test_type_reports_when_dom_value_does_not_match_requested_text(self):
+        item = {'selector':'#text','bbox':[0,0,40,20]}
+        self.backend._prepare_editable = Mock(return_value=(item,self.cdp))
+        self.backend.cursor_event = Mock()
+        self.cdp.evaluate.return_value = json.dumps({'verified':False})
+        with patch('browser_backend.time.sleep'):
+            result = self.backend.type_text('A','e1','wanted',replace=True)
+        self.assertTrue(result['trusted'])
+        self.assertFalse(result['verified'])
+        self.assertEqual(result['typed'],'wanted')
+
+    def test_type_verification_failure_does_not_claim_known_failure_or_retry(self):
+        item = {'selector':'#text','bbox':[0,0,40,20]}
+        self.backend._prepare_editable = Mock(return_value=(item,self.cdp))
+        self.backend.cursor_event = Mock()
+        self.cdp.evaluate.side_effect = TimeoutError('verification probe timed out')
+        with patch('browser_backend.time.sleep'):
+            result = self.backend.type_text('A','e1','maybe',replace=True)
+        self.assertIsNone(result['verified'])
+        self.assertTrue(result['trusted'])
+        self.assertEqual(result['typed'],'maybe')
+
     def test_no_observation_result_does_not_silently_report_empty_page(self):
         self.backend.observe('A')
         self.cdp.evaluate.return_value=None

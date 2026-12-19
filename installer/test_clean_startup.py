@@ -178,9 +178,11 @@ class PayloadTests(unittest.TestCase):
         builder = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(builder)
         (self.app / 'envs.json').write_text('{}', encoding='utf-8')
-        with patch.object(builder.subprocess, 'run') as run:
+        with patch.object(builder, 'bundle_proxy_worker') as bundle, \
+             patch.object(builder.subprocess, 'run') as run:
             with self.assertRaises(RuntimeError):
                 builder.build_windows_installer(self.app.parent)
+            bundle.assert_not_called()
             run.assert_not_called()
 
 

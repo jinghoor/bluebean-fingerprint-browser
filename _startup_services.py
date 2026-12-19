@@ -17,6 +17,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", required=True, type=Path)
     args = parser.parse_args()
+    profile = args.profile.resolve()
+    os.environ["BLUEBEAN_PROFILE"] = str(profile)
+    os.environ["BLUEBEAN_PROFILE_ROOT"] = str(profile.parent)
+    import bluebean_paths
+    bluebean_paths.PROFILE_DIR = profile
+    bluebean_paths.PROFILE_ROOT = profile.parent
     started = time.monotonic()
     state = {"pid": os.getpid(), "status": "starting", "started_at": time.time()}
     def report(status, **fields):
@@ -41,6 +47,11 @@ def main() -> int:
                     return 2
                 report("bridge-ready", bridge_port=bridge["port"])
                 workbench = _dsh_web.ensure()
+                for delay in (2, 5, 10):
+                    if not workbench.get("deferred"):
+                        break
+                    time.sleep(delay)
+                    workbench = _dsh_web.ensure()
                 if not workbench.get("ok"):
                     report("workbench-unavailable", error=workbench.get("error"))
                     return 3

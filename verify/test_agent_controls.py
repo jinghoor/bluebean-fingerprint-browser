@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -67,7 +68,8 @@ with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     debug_port = sock.getsockname()[1]
 
-chrome = Path(r"E:\chromium\src\out\Release-pgo\chrome.exe")
+chrome = Path(os.environ.get("BLUEBEAN_TEST_CHROMIUM",
+    r"E:\chromium\src\out\Release-pgo\chrome.exe"))
 env_id = "agent-controls-fixture"
 url = f"http://127.0.0.1:{server.server_port}/?e={env_id}"
 process = subprocess.Popen([
@@ -83,7 +85,12 @@ backend.env_state = lambda: {"active": env_id, "envs": []}
 
 try:
     wait_for_target(backend, env_id)
-    observed = backend.observe(env_id)
+    observed = backend.observe(env_id, visual=True, accessibility=True)
+    assert observed.get('visual_status') == 'captured'
+    assert observed['visual']['mimeType'] == 'image/jpeg'
+    assert observed['visual']['data'].startswith('/9j/')
+    assert isinstance(observed['accessibility'], list)
+    report["checks"].append("dom_accessibility_and_matching_visual_frame")
     controls = {item["selector"]: item for item in observed["elements"]}
     assert "#text" in controls and "#check" in controls and "#range" in controls and "#file" in controls and "#hidden-file" in controls and "#drag" in controls and "#drop" in controls and "#download" in controls and "#offscreen-input" in controls and "#editor" in controls
     assert controls["#hidden-file"]["file_accept"] == ".png"
@@ -92,7 +99,7 @@ try:
     report["checks"].append("observe_finds_editable_check_range_file_controls")
 
     typed = backend.type_text(env_id, controls["#text"]["id"], "new", replace=True)
-    assert typed["replaced"]
+    assert typed["replaced"] and typed["verified"] is True
     keys = backend.send_keys(env_id, controls["#text"]["id"], ["CTRL+A", "x"])
     assert keys["ok"]
     checked = backend.set_checked(env_id, controls["#check"]["id"], True)

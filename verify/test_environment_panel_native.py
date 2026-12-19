@@ -82,7 +82,7 @@ assert desktop, c.WinError(c.get_last_error())
 with socket.socket() as sock:
     sock.bind(('127.0.0.1', 0))
     port = sock.getsockname()[1]
-chrome = Path(r'E:\chromium\src\out\Release-pgo\chrome.exe')
+chrome = Path(os.environ.get('BLUEBEAN_TEST_CHROME', str(Path(ROOT.anchor) / 'chromium/src/out/Release-pgo/chrome.exe')))
 argv = [str(chrome), f'--user-data-dir={PROFILE}', f'--remote-debugging-port={port}', '--no-first-run',
         '--no-default-browser-check', '--window-size=1500,950', '--disable-background-networking',
         '--disable-component-update', '--disable-features=CalculateNativeWinOcclusion', base + '/page']
@@ -136,6 +136,89 @@ def measure(text, key):
     return tuple(map(int, match.groups()))
 
 
+def verify_preview_routing(page, panel):
+    # Use the private desktop HWND so input goes through the native targeter.
+    callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    user.EnumDesktopWindows.argtypes = [w.HANDLE, callback, w.LPARAM]
+    user.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+    user.GetDpiForWindow.argtypes = [w.HWND]
+    user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+    user.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+
+    def window():
+        windows = []
+
+        @callback
+        def collect(hwnd, _):
+            pid = w.DWORD()
+            name = c.create_unicode_buffer(64)
+            user.GetWindowThreadProcessId(hwnd, c.byref(pid))
+            user.GetClassNameW(hwnd, name, len(name))
+            if pid.value == pi.dwProcessId and name.value == 'Chrome_WidgetWin_1':
+                windows.append(hwnd)
+            return True
+
+        user.EnumDesktopWindows(desktop, collect, 0)
+        return windows[0] if windows else None
+
+    hwnd = wait(window)
+    scale = user.GetDpiForWindow(hwnd) / 96
+    css = source.split('lan-conversation-dock-style', 1)[1].split('`', 2)[1]
+    css += '#preview:not([data-sidebar-right-open]) {display: none}'
+    watcher = source[source.index('    function watchConversationDockRegions()'):source.index('    function installConversationDockToggle(ctx)')]
+    evaluate(page, 'window.hits=0; document.onclick=()=>{hits++}; true')
+    evaluate(panel, """(() => {
+      const frame = document.querySelector('.shell');
+      frame.classList.add('mP3x-q_frame');
+      frame.style.setProperty('--lan-sidebar-width', '280px');
+      frame.style.setProperty('--lan-conversation-preferred', '420px');
+      document.querySelector('.mP3x-q_sidebarCol').style.width = '280px';
+      const holder = frame.appendChild(document.createElement('aside'));
+      holder.setAttribute('data-rightbar-col', '');
+      holder.innerHTML = `<div id=preview data-sidebar-right-panel=fullscreen style='position:absolute;inset:0;width:100vw'>
+        <button id=file-control style='width:90%;height:90%'>File preview</button></div>`;
+      window.previewHits = 0;
+      document.querySelector('#file-control').onclick = () => previewHits++;
+      const style = document.createElement('style');
+      style.textContent = """ + json.dumps(css) + """;
+      document.head.append(style);
+      document.documentElement.dataset.lanConversationDocked = 'true';
+    })();
+    """ + watcher + 'watchConversationDockRegions(); true')
+
+    def click(x, y):
+        host_x, host_y, _, _ = measure(geometry(), 'host')
+        x, y = round((host_x + x) * scale), round((host_y + y) * scale)
+        packed = (x & 0xffff) | ((y & 0xffff) << 16)
+        for message, flags in ((0x0200, 0), (0x0201, 1), (0x0202, 0)):
+            assert user.PostMessageW(hwnd, message, flags, packed)
+
+    for mode in ('left', 'right'):
+        evaluate(panel, """(() => {
+          const mode = """ + json.dumps(mode) + """;
+          document.documentElement.dataset.lanConversationDockMode = mode;
+          document.querySelector('#preview').setAttribute('data-sidebar-right-open', '');
+          console.info('LAN_OVERLAY_UI:' + JSON.stringify({action:'dock', shell_ready:true,
+            sidebar_width:280, conversation_width:420, fixed_right:mode==='right', docked_left:mode==='left'}));
+          return true;
+        })()""")
+        expected = f'fixed_right={int(mode == "right")}'
+        wait(lambda: expected in (g := geometry()) and 'collapsed=0' in g)
+        time.sleep(.3)
+        x = evaluate(panel, """(() => {const r = document.querySelector('#file-control').getBoundingClientRect();
+            return Math.round(r.left + r.width / 2);})()""")
+        browser_before = evaluate(page, 'hits')
+        preview_before = evaluate(panel, 'previewHits')
+        click(x, 50)
+        wait(lambda: evaluate(panel, 'previewHits') == preview_before + 1)
+        assert evaluate(page, 'hits') == browser_before
+        evaluate(panel, """document.querySelector('#preview').removeAttribute('data-sidebar-right-open'); true""")
+        time.sleep(.3)
+        click(350 if mode == 'right' else x, 50)
+        wait(lambda: evaluate(page, 'hits') == browser_before + 1)
+        report['checks'].append(f'{mode}_dock_preview_receives_native_click')
+
+
 try:
     assert kernel.CreateProcessW(str(chrome), c.create_unicode_buffer(subprocess.list2cmdline(argv)), None, None,
         False, 0x400 | 0x200, block, str(chrome.parent), c.byref(si), c.byref(pi)), c.WinError(c.get_last_error())
@@ -154,7 +237,7 @@ try:
     evaluate(panel, "document.getElementById('permission-dialog-fixture').remove();true")
     wait(lambda: 'modal=0' in geometry())
     report['checks'].append('permission_dialog_keeps_full_dsh_surface_interactive')
-    original_page = measure(initial, 'page')
+    original_page = measure(geometry(), 'page')
     for cycle in range(8):
         command(command='overlay', mode='rail')
         wait(lambda: 'collapsed=1' in geometry())
@@ -177,6 +260,13 @@ try:
     assert measure(expanded, 'native_clip')[2] > 280
     assert 'reserved=56' in expanded, expanded
     report['checks'].append('compact_rail_reopens_with_only_56_pixels_reserved')
+    # The first CDP target URL can be pending during browser startup.
+    fixture_url = base + '/page'
+    with Cdp(page['webSocketDebuggerUrl']) as connection:
+        navigation = connection.send('Page.navigate', {'url': fixture_url})['result']
+        assert not navigation.get('errorText'), navigation
+    wait(lambda: evaluate(page, '[location.href, document.readyState]') == [fixture_url, 'complete'])
+    verify_preview_routing(page, panel)
     report['passed'] = True
 finally:
     (OUT / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')

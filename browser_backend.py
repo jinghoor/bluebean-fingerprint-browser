@@ -264,8 +264,8 @@ class BrowserBackend:
         except Exception:                                        # noqa: BLE001
             return "unknown"
 
-    def target_for_env(self, env: str | None) -> dict:
-        state = self.live_state()
+    def target_for_env(self, env: str | None, *, require_owned: bool = False) -> dict:
+        state = self.live_state(max_age=0) if require_owned else self.live_state()
         env = env or state.get("active") or self.env_state().get("active", "")
         pages = self.targets()
         if not pages:
@@ -309,7 +309,7 @@ class BrowserBackend:
                         self._target_cache[env] = (time.time(), page["id"])
                         return page
 
-        if getattr(self, "strict_resolution", False):
+        if require_owned or getattr(self, "strict_resolution", False):
             raise RuntimeError(f"no authoritative live tab for environment {env!r}")
 
         cached = self._target_cache.get(env)
@@ -490,9 +490,12 @@ class BrowserBackend:
 
     def fingerprint_snapshot(self, env: str | None) -> dict:
         """Read one environment's browser-visible identity through its own tab."""
-        cdp = self._cdp(env)
-        version = cdp.send('Browser.getVersion', timeout=8).get('result', {})
-        raw = cdp.evaluate(self.FINGERPRINT_JS, timeout=15, await_promise=True)
+        if not env:
+            raise ValueError('environment id is required')
+        target = self.target_for_env(env, require_owned=True)
+        with Cdp(target['webSocketDebuggerUrl'], open_timeout=5) as cdp:
+            version = cdp.send('Browser.getVersion', timeout=8).get('result', {})
+            raw = cdp.evaluate(self.FINGERPRINT_JS, timeout=15, await_promise=True)
         values = json.loads(raw) if raw else {}
         if not isinstance(values, dict):
             raise RuntimeError('invalid browser fingerprint response')
@@ -740,7 +743,8 @@ class BrowserBackend:
 })()
 """
 
-    def observe(self, env: str | None, limit: int = OBSERVE_DEFAULT_LIMIT) -> dict:
+    def observe(self, env: str | None, limit: int = OBSERVE_DEFAULT_LIMIT, *,
+                visual: bool = False, accessibility: bool = False) -> dict:
         resolved_env = env or self.env_state().get("active", "")
         self.observations.pop(self.observation_key(env),None)
         cdp = self._cdp(env)
@@ -766,6 +770,33 @@ class BrowserBackend:
         data["env"] = resolved_env
         data["epoch"] = epoch
         data['readiness'] = readiness(data.get('ready','loading'))
+        if accessibility:
+            tree = self.accessibility_tree(env, limit=min(limit, 120))
+            data['accessibility'] = tree.get('nodes', []) if tree.get('ok') else {
+                'error_code': tree.get('error_code', 'ACCESSIBILITY_UNAVAILABLE')}
+        if visual:
+            try:
+                hidden = bool(cdp.evaluate('document.hidden', timeout=3))
+                reply = cdp.send('Page.captureScreenshot', {
+                    'format': 'jpeg', 'quality': 60, 'fromSurface': hidden,
+                }, timeout=12)
+                image = (reply.get('result') or {}).get('data') or ''
+                current = json.loads(cdp.evaluate(
+                    'JSON.stringify({url:location.href,document_token:String(performance.timeOrigin)})',
+                    timeout=3) or '{}')
+                if (image and current.get('url') == data.get('url') and
+                        current.get('document_token') == data.get('document_token')):
+                    data['visual'] = {
+                        'data': image,
+                        'mimeType': 'image/jpeg',
+                        'viewport': data.get('viewport'),
+                        'device_scale_factor': data.get('dpr'),
+                    }
+                    data['visual_status'] = 'captured'
+                else:
+                    data['visual_status'] = 'page_changed_during_capture'
+            except Exception:  # noqa: BLE001 - visual evidence is optional
+                data['visual_status'] = 'capture_unavailable'
         return data
 
     def wait_for(self, env: str | None, **condition) -> dict:
@@ -808,42 +839,147 @@ class BrowserBackend:
         return result
 
     @staticmethod
-    def _wait_for_render(cdp: Cdp, max_ms: int = 180) -> dict:
-        """Wait for a short quiet window after a scroll or virtual-list update."""
+    def _wait_for_render(cdp: Cdp, *, wheel_point=None, hidden=False) -> dict:
+        """Wait for the scroll position and freshly rendered controls to settle."""
+        if hidden and wheel_point is not None:
+            return BrowserBackend._wait_for_hidden_scroll(cdp, wheel_point)
+        window_ms = 110 if wheel_point is not None else 70
+        deadline_ms = 800 if wheel_point is not None else 180
         script = r"""
 new Promise(resolve => {
   const started = performance.now();
-  const limit = __LIMIT__;
-  const minimum = 70;
-  let frames = 0, stable = 0, last = '', lastMutation = started;
-  let observer;
-  const finish = () => {
-    if (observer) observer.disconnect();
-    resolve(JSON.stringify({frames, stable, elapsed_ms: Math.round(performance.now() - started)}));
+  const point = __POINT__;
+  let frames = 0, stable = 0, last = '', changedAt = started;
+  let frame, fallback, lastFrame = started;
+  const markChanged = () => { changedAt = performance.now(); stable = 0; };
+  const observer = new MutationObserver(markChanged);
+  observer.observe(document, {subtree: true, childList: true});
+  document.addEventListener('scroll', markChanged, true);
+  const finish = settled => {
+    clearTimeout(timer);
+    clearInterval(fallback);
+    cancelAnimationFrame(frame);
+    document.removeEventListener('scroll', markChanged, true);
+    observer.disconnect();
+    resolve(JSON.stringify({frames, stable, settled, scroll_x: scrollX, scroll_y: scrollY,
+      document_token: String(performance.timeOrigin),
+      elapsed_ms: Math.round(performance.now() - started)}));
   };
-  observer = new MutationObserver(() => { lastMutation = performance.now(); stable = 0; });
-  try { observer.observe(document, {subtree:true, childList:true}); } catch (_) {}
-  const timer = setTimeout(finish, limit);
+  const timer = setTimeout(() => finish(false), __DEADLINE__);
   const tick = () => {
-    const root = document.documentElement, body = document.body;
-    const signature = [
-      Math.round(scrollX), Math.round(scrollY),
-      root ? root.scrollHeight : 0, body ? body.scrollHeight : 0,
-      document.querySelectorAll('input,select,textarea,button,[role=option],[role=radio],[role=checkbox]').length
-    ].join(':');
-    stable = signature === last && performance.now() - lastMutation >= 24 ? stable + 1 : 0;
-    last = signature; frames += 1;
-    if (stable >= 2 && performance.now() - started >= minimum) { clearTimeout(timer); finish(); return; }
-    requestAnimationFrame(tick);
+    const positions = [scrollX, scrollY, document.documentElement.scrollHeight];
+    if (point) {
+      // Wheel input can move a nested viewport while the top-level page stays still.
+      for (let node = document.elementFromPoint(...point); node;
+           node = node.parentElement || node.getRootNode().host) {
+        if (node.scrollHeight > node.clientHeight || node.scrollWidth > node.clientWidth)
+          positions.push(node.scrollLeft, node.scrollTop);
+      }
+    }
+    const signature = positions.join(':');
+    if (signature !== last) { markChanged(); last = signature; }
+    else { stable += 1; }
+    frames += 1;
+    if (stable < 2 || performance.now() - changedAt < __QUIET__) return false;
+    finish(true);
+    return true;
   };
-  requestAnimationFrame(tick);
+  const onFrame = () => {
+    lastFrame = performance.now();
+    if (!tick()) frame = requestAnimationFrame(onFrame);
+  };
+  frame = requestAnimationFrame(onFrame);
+  // Hidden tabs may stop receiving animation frames between preview captures.
+  fallback = setInterval(() => { if (performance.now() - lastFrame > 48) tick(); }, 32);
 })"""
-        script = script.replace('__LIMIT__', str(max(70, int(max_ms))))
-        raw = cdp.evaluate(script, timeout=max(2, max_ms / 1000 + 1), await_promise=True)
+        script = (script.replace('__POINT__', json.dumps(wheel_point))
+                  .replace('__DEADLINE__', str(deadline_ms)).replace('__QUIET__', str(window_ms)))
+        raw = cdp.evaluate(script, timeout=3, await_promise=True)
         try:
-            return json.loads(raw or '{}') if raw else {}
+            return json.loads(raw or '{}')
         except (TypeError, ValueError):
             return {}
+
+    @staticmethod
+    def _wait_for_hidden_scroll(cdp: Cdp, point: tuple[float, float]) -> dict:
+        # Chromium can throttle both animation frames and timers in hidden tabs.
+        # Schedule the samples in the bridge so tabs do not need to become active.
+        script = r"""
+(([x, y]) => {
+  const positions = [scrollX, scrollY, document.documentElement.scrollHeight];
+  const hit = document.elementFromPoint(x, y);
+  for (let node = hit; node; node = node.parentElement || node.getRootNode().host) {
+    if (node.scrollHeight > node.clientHeight || node.scrollWidth > node.clientWidth)
+      positions.push(node.scrollLeft, node.scrollTop, node.scrollHeight, node.scrollWidth);
+  }
+  const controls = document.querySelectorAll('button,input,select,textarea,a[href],[role]');
+  return {positions, controls: controls.length, anchor: hit?.id || hit?.localName,
+          document_token: String(performance.timeOrigin)};
+})(__POINT__)""".replace('__POINT__', json.dumps(point))
+        started = time.monotonic()
+        changed = started
+        previous = None
+        frames = stable = 0
+        while True:
+            sample = cdp.evaluate(script, timeout=2)
+            now = time.monotonic()
+            frames += 1
+            if sample == previous:
+                stable += 1
+            else:
+                previous, changed, stable = sample, now, 0
+            settled = stable >= 2 and now - changed >= .15
+            if settled or now - started >= .8:
+                return {'frames': frames, 'stable': stable, 'settled': settled,
+                        'scroll_x': sample['positions'][0], 'scroll_y': sample['positions'][1],
+                        'positions': sample['positions'],
+                        'document_token': sample['document_token'],
+                        'elapsed_ms': round((now - started) * 1000)}
+            time.sleep(.035)
+
+    @staticmethod
+    def _hidden_scroll_snapshot(cdp: Cdp, point: tuple[float, float]) -> dict:
+        """Read top-level and nested scroll positions before hidden input."""
+        script = r"""
+(([x, y]) => {
+  const positions = [scrollX, scrollY, document.documentElement.scrollHeight];
+  const hit = document.elementFromPoint(x, y);
+  for (let node = hit; node; node = node.parentElement || node.getRootNode().host) {
+    if (node.scrollHeight > node.clientHeight || node.scrollWidth > node.clientWidth)
+      positions.push(node.scrollLeft, node.scrollTop, node.scrollHeight, node.scrollWidth);
+  }
+  return {positions};
+})(__POINT__)""".replace('__POINT__', json.dumps(point))
+        return cdp.evaluate(script, timeout=2) or {}
+
+    @staticmethod
+    def _fallback_hidden_scroll(cdp: Cdp, point: tuple[float, float],
+                                delta_x: float, delta_y: float) -> dict:
+        """Scroll through the DOM when hidden compositor input is ignored."""
+        script = r"""
+(([x, y, dx, dy]) => {
+  const scrollable = node => {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+    const style = getComputedStyle(node);
+    const overflow = style.overflow + style.overflowX + style.overflowY;
+    return /(auto|scroll|overlay)/.test(overflow) &&
+      ((dy && node.scrollHeight > node.clientHeight) ||
+       (dx && node.scrollWidth > node.clientWidth));
+  };
+  let target = null;
+  for (let node = document.elementFromPoint(x, y); node;
+       node = node.parentElement || node.getRootNode().host) {
+    if (scrollable(node)) { target = node; break; }
+  }
+  if (!target) target = document.scrollingElement;
+  if (!target) return {ok:false};
+  const before = [target.scrollLeft, target.scrollTop];
+  target.scrollLeft += dx;
+  target.scrollTop += dy;
+  return {ok:true, target:target.tagName.toLowerCase(), before,
+          after:[target.scrollLeft, target.scrollTop]};
+})(__ARGS__)""".replace('__ARGS__', json.dumps([point[0], point[1], delta_x, delta_y]))
+        return cdp.evaluate(script, timeout=2) or {}
 
     # ------------------------------------------------------------------- actions
 
@@ -929,8 +1065,6 @@ new Promise(resolve => {
         File existence is not enough: a leftover port file from an earlier run pointed at a closed
         socket and every kernel click failed with ConnectionRefused.
         """
-        if getattr(getattr(self, "_step_local", None), "background_key", None):
-            return False
         if not (self.KERNEL_PORT_FILE.exists() and self.KERNEL_TOKEN_FILE.exists()):
             return False
         now = time.monotonic()
@@ -974,6 +1108,18 @@ new Promise(resolve => {
         """Send a best-effort native cursor event without touching the page."""
         if not (self.KERNEL_PORT_FILE.exists() and self.KERNEL_TOKEN_FILE.exists()):
             return False
+        background = self.background_key()
+        if background:
+            _, owner, tab_id = background
+            if env != owner:
+                return False
+            try:
+                # A pinned task can follow a tab into the foreground. The native
+                # cursor is per environment, so only draw for its selected tab.
+                if self.require_background_input(owner, tab_id).get("selected") is not True:
+                    return False
+            except (OSError, ValueError, RuntimeError):
+                return False
         # A stale port file is common after an abnormal browser exit. Probe once
         # per cache window instead of waiting 1.5s for every Agent action.
         if not self.kernel_available():
@@ -1005,7 +1151,9 @@ new Promise(resolve => {
         """
         cdp = self._cdp(env)
         payload = json.dumps(selectors)
-        if trusted and kernel and self.kernel_available():
+        # The native click executor resolves only an environment, while pinned
+        # tasks must send actual input through their exact tab's CDP connection.
+        if trusted and kernel and not self.background_key() and self.kernel_available():
             # In-browser forwarding of WebMouseEvent pairs: 0.02 ms/click measured, isTrusted
             # preserved, and no CDP session involved.
             try:
@@ -1346,8 +1494,24 @@ new Promise(resolve => {
             for char in text:
                 cdp.send("Input.dispatchKeyEvent", {"type": "char", "text": char})
                 time.sleep(0.04)
+        verification = None
+        if item.get('selector'):
+            expression = self._resolve_element_expression(
+                item['selector'], item,
+                "const value = 'value' in el ? String(el.value) : "
+                "String(el.innerText ?? el.textContent ?? ''); "
+                "const expected = " + json.dumps(text, ensure_ascii=False) + "; "
+                "return JSON.stringify({verified: " +
+                ("value === expected" if replace else "value.endsWith(expected)") +
+                "});",
+            )
+            try:
+                verification = json.loads(cdp.evaluate(expression, timeout=3) or 'null')
+            except (OSError, RuntimeError, TypeError, ValueError):
+                verification = None
+        verified = verification.get('verified') if isinstance(verification, dict) else None
         return {"element": element_id, "typed": text, "replaced": replace,
-                "trusted": True}
+                "trusted": True, "verified": verified}
 
     def clear_text(self, env: str | None, element_id: str) -> dict:
         prepared = self._prepare_editable(env, element_id)
@@ -2281,34 +2445,65 @@ new Promise(resolve => {
                delta_y: float = 640, x: float | None = None,
                y: float | None = None) -> dict:
         cdp = self._cdp(env)
-        if x is None or y is None:
-            point = cdp.evaluate(
-                "JSON.stringify({x: innerWidth / 2, y: innerHeight / 2})")
-            viewport = json.loads(point or "{}")
-            x = float(viewport.get("x", 0))
-            y = float(viewport.get("y", 0))
-        self.cursor_event(env, x, y, "scroll")
-        cdp.send("Input.dispatchMouseEvent", {
-            "type": "mouseWheel", "x": x, "y": y,
-            "deltaX": float(delta_x), "deltaY": float(delta_y)})
-        # Virtualized lists often replace their rows in the scroll handler. Two
-        # animation frames let that replacement and its layout settle before
-        # we publish element ids. This keeps the next Agent action from using
-        # an id from the previous viewport.
-        settled = self._wait_for_render(cdp)
-        result = {"at": [x, y], "delta_x": delta_x, "delta_y": delta_y,
-                  "observe_after_scroll": True,
-                  "next_action": "observe before using ids from the newly visible area"}
-        if settled:
-            result["render_settled"] = settled
-        # Return a fresh observation with the scroll result. The Agent can use
-        # its ids immediately, while callers that prefer an explicit observe
-        # still get the same stable behavior.
+        viewport = cdp.evaluate('({width:innerWidth,height:innerHeight,hidden:document.hidden, '
+                                'token:String(performance.timeOrigin)})')
+        x = viewport['width'] / 2 if x is None else float(x)
+        y = viewport['height'] / 2 if y is None else float(y)
+        distance = math.hypot(delta_x, delta_y)
+        if (not math.isfinite(distance) or not 0 <= x < viewport['width'] or
+                not 0 <= y < viewport['height']):
+            return {'ok': False, 'action_sent': False, 'error_code': 'INVALID_SCROLL',
+                    'error': '滚动坐标或距离无效，请使用网页可视区域内的坐标。'}
+
+        result = {'at': [x, y], 'delta_x': delta_x, 'delta_y': delta_y,
+                  'observe_after_scroll': True}
+        self.observations.pop(self.observation_key(env), None)
+        hidden_before = (self._hidden_scroll_snapshot(cdp, (x, y))
+                         if viewport['hidden'] and distance else None)
+        if distance:
+            self.cursor_event(env, x, y, 'scroll')
+            if viewport['hidden']:
+                # A hidden tab may have no compositor ticks to drive a gesture.
+                cdp.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': x, 'y': y,
+                         'deltaX': delta_x, 'deltaY': delta_y})
+            else:
+                duration_ms = min(480, max(150, distance / 2.4))
+                speed = min(2_147_483_647, max(1, round(distance * (1000 / duration_ms))))
+                cdp.send('Input.synthesizeScrollGesture', {'x': x, 'y': y,
+                         'xDistance': -delta_x, 'yDistance': -delta_y, 'speed': speed,
+                         'gestureSourceType': 'mouse', 'preventFling': True}, timeout=4)
+
+        settled = self._wait_for_render(cdp, wheel_point=(x, y), hidden=viewport['hidden'])
+        if viewport['hidden'] and distance and hidden_before:
+            before_positions = hidden_before.get('positions') or []
+            after_positions = settled.get('positions') or []
+            moved = (len(before_positions) == len(after_positions) and
+                     any(abs(float(a) - float(b)) > 0.5
+                         for a, b in zip(before_positions, after_positions)))
+            if not moved:
+                # Hidden renderers can accept the CDP wheel event while their
+                # compositor drops the scroll. Apply the same delta to the
+                # actual scroll container, then wait for a fresh frame.
+                settled['fallback'] = self._fallback_hidden_scroll(
+                    cdp, (x, y), delta_x, delta_y)
+                settled = {**settled, **self._wait_for_render(
+                    cdp, wheel_point=(x, y), hidden=True)}
+        result['render_settled'] = settled
+        if not settled.get('settled') or settled.get('document_token') != viewport['token']:
+            return {**result, 'ok': False, 'error_code': 'SCROLL_VIEW_CHANGED',
+                    'error': '页面还在滚动、更新或已跳转，请重新观察页面后再操作。',
+                    'next_action': 'observe'}
         try:
-            result["observation"] = self.observe(env, limit=OBSERVE_DEFAULT_LIMIT)
-        except Exception as exc:
-            result["observation_error"] = str(exc)[:160]
-        return result
+            observation = self.observe(env, limit=OBSERVE_DEFAULT_LIMIT)
+            if observation.get('document_token') != viewport['token']:
+                self.observations.pop(self.observation_key(env), None)
+                return {**result, 'ok': False, 'error_code': 'SCROLL_VIEW_CHANGED',
+                        'error': '滚动后页面已跳转，请重新观察页面。', 'next_action': 'observe'}
+            result['observation'] = observation
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {**result, 'ok': False, 'observation_error': str(exc)[:160],
+                    'error': '滚动后无法读取新画面，请重新观察页面。', 'next_action': 'observe'}
+        return {**result, 'ok': True}
 
     def read(self, env: str | None, selector: str = "body",
              limit: int = 2000) -> dict:
@@ -2323,9 +2518,9 @@ new Promise(resolve => {
                    fast: bool = True) -> dict:
         """Capture a screenshot.
 
-        `fast=True` uses `fromSurface: false`: the renderer's own surface instead of asking the
-        compositor for a fresh frame. Measured 231 ms vs 1473 ms for the default, and adding a
-        clip costs nothing (217 ms) -- see design doc §36.
+        Visible tabs use the low-latency renderer surface for `fast=True`.
+        Hidden tabs use the compositor surface so a background scroll cannot
+        leave the returned image on an older viewport.
         """
         clip = None
         if element_id:
@@ -2336,8 +2531,19 @@ new Promise(resolve => {
             x, y, w, h = observation.by_id(element_id)["bbox"]
             clip = {"x": x, "y": y, "width": max(8, w), "height": max(8, h), "scale": 1}
         cdp = self._cdp(env)
-        params: dict[str, Any] = ({"format": "jpeg", "quality": 60, "fromSurface": False}
-                                  if fast else {"format": "png"})
+        # A renderer surface can retain the last visible frame while a tab is
+        # parked in the background. The DOM scroll position then advances, but
+        # a fast screenshot still shows the old viewport. Ask the compositor
+        # for the current surface whenever the target is hidden. Visible tabs
+        # keep the low-latency renderer path.
+        hidden = bool(cdp.evaluate('document.hidden'))
+        if fast and not hidden:
+            params: dict[str, Any] = {"format": "jpeg", "quality": 60,
+                                      "fromSurface": False}
+        elif fast:
+            params = {"format": "jpeg", "quality": 60, "fromSurface": True}
+        else:
+            params = {"format": "png", "fromSurface": True}
         if clip:
             params["clip"] = clip
         started = time.perf_counter()

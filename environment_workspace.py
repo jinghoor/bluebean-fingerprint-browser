@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from environment_accounts import AccountStore, catalog, totp
 from local_account_vault import _dpapi
 
+ACCOUNT_NETWORK_FIELDS = ('proxy', 'ip_mode', 'expected_exit_ip')
+
 class WorkspaceServices:
     def _workspace(self):
         if not hasattr(self,'accounts_v2'): self.accounts_v2=AccountStore(self.bridge.account_vault)
@@ -77,14 +79,12 @@ class WorkspaceServices:
         lock=getattr(self.bridge,'execution_lock',None) or nullcontext()
         with lock:
             child=self._ensure_account_session(env,a)
+            self._activate_account_session(env, child)
+            self._invalidate_live()
             if action=='open':
-                self.bridge.ensure_live(child)
-                self._invalidate_live()
                 # New sessions start at their entry; existing sessions keep their page.
                 meta=self._meta(); meta['envs'].setdefault(env,{})['selected_account_session']=child;self._write_meta(meta)
                 return {'ok':True,'session_env_id':child,'status':a.get('status','unknown'),'message':'账号网站已打开；登录状态以网站为准'}
-            self.bridge.ensure_live(child)
-            self._invalidate_live()
             meta=self._meta();meta['envs'].setdefault(env,{})['selected_account_session']=child;self._write_meta(meta)
             backend=self.bridge.backend
             strict=getattr(backend,'strict_resolution',False);backend.strict_resolution=True
@@ -103,24 +103,100 @@ class WorkspaceServices:
                 status=result.get('status','unknown');store.set_status(env,aid,status)
                 return {'ok':True,**result,'session_env_id':child}
             finally: backend.strict_resolution=strict
-    def _ensure_account_session(self,parent,a):
+    @staticmethod
+    def _account_network(source, existing):
+        network = {key: source.get(key) or ('static' if key == 'ip_mode' else '')
+                   for key in ACCOUNT_NETWORK_FIELDS}
+        # An account baseline remains valid for the same route and IP mode.
+        if (existing and existing.get('proxy') == network['proxy'] and
+                existing.get('ip_mode', 'static') == network['ip_mode'] == 'static' and
+                not network['expected_exit_ip']):
+            network['expected_exit_ip'] = existing.get('expected_exit_ip', '')
+        return network
+
+    def _update_account_session(self, child, fields):
+        from env_management import ManagementError
+        if not self._send({'command': 'create', 'env_id': child, **fields}).get('ok'):
+            raise ManagementError('账号会话的代理配置未能同步，请重新打开账号重试。', 503)
+        self._invalidate_live()
+
+    def _sync_account_routes(self, source):
+        parent = source['env_id']
+        children = {a['session_env_id'] for a in self._workspace().list(parent)} - {parent}
+        if children:
+            for existing in self._state()['envs']:
+                if existing['env_id'] in children:
+                    self._sync_account_route(source, existing)
+
+    def _sync_account_route(self, source, existing):
+        network = self._account_network(source, existing)
+        if any(existing.get(key, '') != value for key, value in network.items()):
+            self._update_account_session(existing['env_id'], network)
+        return network['proxy']
+
+    def _activate_account_session(self, parent, child):
+        from env_management import ManagementError
+        if child == parent:
+            self.bridge.ensure_live(child)
+            return
+        with self.lock:
+            rows = {row['env_id']: row for row in self._state()['envs']}
+            if parent not in rows:
+                raise ManagementError('所属环境不存在，请刷新环境列表。', 404)
+            if child not in rows:
+                account = next((item for item in self._workspace().list(parent)
+                                if item['session_env_id'] == child), None)
+                if account is None:
+                    raise ManagementError('账号会话不存在，请从账号列表重新打开。', 409)
+                self._ensure_account_session(parent, account)
+                proxy = rows[parent].get('proxy') or ''
+            else:
+                proxy = self._sync_account_route(rows[parent], rows[child])
+            self._await_account_network(child, proxy)
+            self.bridge.ensure_live(child)
+
+    def _await_account_network(self, child, proxy):
+        from env_management import ManagementError
+        deadline = time.monotonic() + 10
+        restart_sent = False
+        while time.monotonic() < deadline:
+            live = self.bridge.backend.live_state(max_age=0)
+            current = next((row for row in live['envs'] if row['env_id'] == child), None)
+            if current is not None and current.get('proxy', '') == proxy and not current.get('proxy_restarting'):
+                if not current.get('proxy_restart_required'):
+                    if not restart_sent and urlsplit(proxy).hostname == '127.0.0.1':
+                        self.proxy_settings.restore([proxy])
+                    return
+                if restart_sent:
+                    break
+                self._restart_environment_network(child, proxy)
+                restart_sent = True
+            time.sleep(.1)
+        raise ManagementError('账号代理尚未就绪，请重新打开账号重试。', 503)
+
+    def _ensure_account_session(self, parent, account):
         from env_management import definition
-        state=self._state();source=next(e for e in state['envs'] if e['env_id']==parent)
-        child=a['session_env_id']
-        if child==parent: return child
-        existing=next((e for e in state['envs'] if e['env_id']==child),None)
-        row={**definition(source),'env_id':child,'display_name':source['display_name']+' / '+a['platform']+' / '+a['login'],
-             'start_url':a['url'],'homepage':a['url'],'group':'账号会话',
-             'fingerprint_seed':''}
-        if not existing or any(existing.get(k,'')!=row[k] for k in row):
-            self._send({'command':'create',**row});self._invalidate_live()
+        child = account['session_env_id']
+        if child == parent:
+            return child
+        with self.lock:
+            rows = {row['env_id']: row for row in self._state()['envs']}
+            source, existing = rows[parent], rows.get(child)
+            row = {**definition(source), **self._account_network(source, existing),
+                   'display_name': source['display_name'] + ' / ' + account['platform'] + ' / ' + account['login'],
+                   'start_url': account['url'], 'homepage': account['url'], 'group': '账号会话',
+                   'fingerprint_seed': ''}
+            row.pop('env_id')
+            if not existing or any(existing.get(key, '') != value for key, value in row.items()):
+                self._update_account_session(child, row)
         return child
+
     def workspace_open(self,p,*,target_session=None):
         env=p.get('env_id')
         if env not in {e['env_id'] for e in self._state()['envs']}: raise ValueError('环境不存在')
         with getattr(self.bridge,'execution_lock',nullcontext()):
             session = target_session or self.selected_session(env)
-            self.bridge.ensure_live(session)
+            self._activate_account_session(env, session)
             self._invalidate_live()
         return {'ok':True,'message':'已切换到环境','session_env_id':session}
     def draft(self,p):

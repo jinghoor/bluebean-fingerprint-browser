@@ -107,10 +107,6 @@ def startup_lock(path: Path, timeout: float = 30):
     """Serialize launchers for one data directory; never lock another install."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as stream:
-        stream.seek(0, 2)
-        if stream.tell() == 0:
-            stream.write(b"0")
-            stream.flush()
         deadline = time.monotonic() + timeout
         while True:
             stream.seek(0)

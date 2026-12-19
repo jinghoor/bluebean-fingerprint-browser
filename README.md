@@ -4,13 +4,13 @@
 
 ## 安装
 
-1. 从 Releases 下载 `BlueBean-Setup-1.0.8-Windows-x64.exe`。
+1. 从 Releases 下载 `BlueBean-Setup-1.1.3-Windows-x64.exe`。
 2. 运行安装程序并按向导完成安装。
 3. 从桌面快捷方式、开始菜单或安装目录中的 `BlueBean.exe` 启动。
 
 安装包为 Windows 10 2004（19041）及以上的 x64 版本。浏览器、DSH、Python 和 Node 运行时均随安装包附带。模型服务、代理和网站账号仍需使用者自行配置。
 
-当前版本为 **1.0.8**，随附 DSH 0.2.2-rc.5，支持 Agent 多标签页并行、运行标记和原生实时预览。卸载会保留用户数据。
+当前版本为 **1.1.3**，支持 Agent 按页面调度、多标签并行、任务状态标记、可选的 DOM/无障碍/同步视觉观察，以及输入结果读回核验。卸载会保留用户数据。
 
 ## 从源码构建
 
@@ -49,9 +49,11 @@ python dsh_updater.py --update
 
 在「我的环境 → 环境设置 → 网络代理」分别开启中转节点和落地代理。中转节点从节点库中选择，落地代理可用 SOCKS5、HTTP 或 HTTPS。两者同时开启时，中转节点负责连接落地代理，网页请求从落地代理出网。保存代理修改后，使用「重启此环境并重新检测」应用新线路。也可以用「测试完整链路」核对配置的出口 IP。
 
-节点库支持订阅地址、Clash/Mihomo YAML 文件和 VMess、VLESS、Trojan、Shadowsocks 分享链接。订阅中引用的远程 Provider 会列出域名，确认后开始读取。文件型 Provider 可直接选择其节点 YAML 导入。刷新失败时保留上一次的节点列表。当前使用的节点从订阅移除后，环境保留原线路配置，节点选择器会显示该节点已失效。
+节点库支持 Clash 订阅地址、Clash YAML 文件和 SS、SSR、VMess、VLESS、Trojan 分享链接。导入读取节点，跳过订阅中的路由规则和代理组。订阅中引用的远程 Provider 会列出域名，确认后开始读取。文件型 Provider 可直接选择其节点 YAML 导入。刷新失败时保留上一次的节点列表。当前使用的节点从订阅移除后，环境保留原线路配置，节点选择器会显示该节点已失效。
 
-本地开发时，将 `BLUEBEAN_MIHOMO` 设为 Mihomo 可执行文件的路径，或将内核放在应用目录的 `tools/mihomo.exe`。安装 Python 依赖后，可执行 `python -m unittest verify.test_proxy_chains` 验证节点导入和代理链路。设置 `BLUEBEAN_TEST_CHROME` 后会额外运行浏览器测试。使用编译了当前补丁的 Chromium 时，设置 `BLUEBEAN_TEST_RELAY_ONLY=1` 可验证 DNS、WebRTC、QUIC 和回环旁路。兼容模式中的 SOCKS4 需要在本机解析目标的 IPv4 地址。
+蓝豆内置 TCP 代理组件，支持 SS、SSR、VMess、VLESS、Trojan 等中转节点。节点的加密和传输参数需受协议组件支持。开发构建方法见 [代理组件说明](proxy-worker/README.md)，安装器会自动构建并附带该组件，要求 Go 1.23 或更新版本。
+
+安装 Python 依赖后，可执行 `python -m unittest verify.test_proxy_chains` 验证节点导入和代理链路。设置 `BLUEBEAN_TEST_CHROME` 后会额外运行浏览器测试。使用编译了当前补丁的 Chromium 时，设置 `BLUEBEAN_TEST_RELAY_ONLY=1` 可验证 DNS、WebRTC、QUIC 和回环旁路。兼容模式中的 SOCKS4 需要在本机解析目标的 IPv4 地址。
 
 ## 数据和安全
 

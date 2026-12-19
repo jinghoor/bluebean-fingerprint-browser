@@ -400,7 +400,11 @@ class Bridge:
                 name != "wait_for" or args.get("auto_scroll")):
             self.backend.require_background_input(background_key[1], background_key[2])
         if name == "observe":
-            result = self.backend.observe(env, int(args.get("limit", 160)))
+            result = self.backend.observe(
+                env, int(args.get("limit", 160)),
+                visual=bool(args.get('visual', False)),
+                accessibility=bool(args.get('accessibility', False)),
+            )
             observation = self.backend.observations.get(background_key or result.get('env', env or ''))
             summary = getattr(observation,'summary',None)
             if isinstance(summary,dict):
@@ -1109,8 +1113,8 @@ def watch_sessions(bridge: "Bridge", home: Path, udd: Path) -> None:
 def workbench_watchdog(bridge: "Bridge") -> None:
     """Keep the embedded workbench alive and keep the layer pointed at it.
 
-    A dead workbench behind a live-looking layer is the worst failure this product can show; this loop restarts it and
-    re-points the overlay so the operator never sees a stale page.
+    Native DSH turns need not use the bridge. Keep a live workbench intact
+    even when its API stalls and all bridge activity counters are idle.
     """
     import _dsh_web
     import env_cli
@@ -1121,19 +1125,28 @@ def workbench_watchdog(bridge: "Bridge") -> None:
         time.sleep(pause)
         try:
             state = _dsh_web.load_state()
-            healthy = _dsh_web.owns_state(state) and _dsh_web.probe(str(state.get("url") or ""))[0]
-            if healthy:
-                failures, pause = 0, 15.0
+            if _dsh_web.owns_state(state):
+                healthy, detail = _dsh_web.probe(str(state.get("url") or ""))
+                failures = 0
+                if healthy:
+                    pause = 15.0
+                else:
+                    # Do not log the URL or arbitrary exception text.
+                    reason = detail.split(":", 1)[0] or "unknown"
+                    LOG.warning("workbench probe failed (%s), preserving live pid %s",
+                                reason, state.get("pid"))
+                    pause = min(60.0, pause * 2)
                 continue
+            pause = 15.0 if not failures else pause
             failures += 1
             # Give startup, transient load and active agent turns time to finish.
-            if failures < 3 or bridge.sessions.turn_started:
+            if failures < 3 or bridge.sessions.turn_started or bridge.execution_busy():
                 continue
             gateway = getattr(bridge, "environment_agent", None)
             if gateway and gateway.busy():
                 continue
             LOG.warning("workbench health unavailable; recovery attempt %s", failures - 2)
-            replacement = _dsh_web.ensure()
+            replacement = _dsh_web.ensure(recovery_only=True)
             if not replacement.get("ok"):
                 pause = min(300.0, pause * 2)
                 continue

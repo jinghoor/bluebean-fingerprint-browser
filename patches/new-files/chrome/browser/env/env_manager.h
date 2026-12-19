@@ -131,7 +131,8 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   bool NewTab(const std::string& env_id, const std::string& url,
               std::string* error);
   bool NewTab(const std::string& env_id, const std::string& url,
-              std::string* error, bool background, std::string* target_id);
+              std::string* error, bool background, std::string* target_id,
+              BrowserWindowInterface* target_window = nullptr);
 
   // Navigates an environment's existing tab (in the strip or parked) to `url`.
   // When the environment has no tab yet the URL becomes its start URL, so

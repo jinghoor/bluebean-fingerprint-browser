@@ -34,11 +34,29 @@ const element = {
   },
 };
 const sidebar = { getBoundingClientRect: () => ({ width: 280 }) };
-const handle = {
-  dataset: {}, setAttribute: () => {}, focus: () => {}, remove: () => {},
-  setPointerCapture: () => {}, hasPointerCapture: () => false,
+let handle;
+let previewVisible = false;
+const dividers = [];
+const observations = [];
+const attributes = new Set();
+const cssWidth = name => parseInt(styleProperties.get(name), 10);
+const rightbar = { getBoundingClientRect: () => {
+  const width = previewVisible ? cssWidth('--lan-file-preview-preferred') : 0;
+  return { left: 1200 - width, width };
+} };
+Object.assign(element, {
+  querySelector: () => rightbar, append: divider => dividers.push(divider),
+  hasAttribute: key => attributes.has(key), removeAttribute: key => attributes.delete(key),
+  toggleAttribute: (key, value) => value ? attributes.add(key) : attributes.delete(key),
+});
+const column = {
+  append: divider => { handle = divider; }, closest: () => element,
+  getBoundingClientRect: () => {
+    const width = cssWidth('--lan-conversation-preferred');
+    return { width, right: element.dataset.lanConversationDockMode === 'left' ? width + 280
+      : rightbar.getBoundingClientRect().left };
+  },
 };
-const column = { append: () => {}, style: element.style };
 const effects = [];
 let refs;
 let state;
@@ -58,12 +76,17 @@ const context = {
   document: {
     documentElement: element,
     querySelector: () => sidebar,
-    createElement: () => handle,
+    createElement: () => ({ dataset: {}, setAttribute() {}, focus() {}, remove() {},
+      setPointerCapture() {}, hasPointerCapture: () => false }),
   },
   localStorage: { getItem: name => saved.get(name), setItem: (name, value) => saved.set(name, value) },
   conversationLayoutWrite: Promise.resolve(),
   call: () => Promise.resolve({ ok: true }),
-  ResizeObserver: class { observe() {} disconnect() {} },
+  ResizeObserver: class {
+    constructor(callback) { observations.push(callback); }
+    observe() {}
+    disconnect() {}
+  },
   addEventListener: () => {},
   removeEventListener: () => {},
   innerWidth: 1200,
@@ -112,9 +135,100 @@ render();
 assert.equal(actions.length, actionCountAfterFirstMount,
   'remounting the header must not trigger a second native relayout');
 
+previewVisible = true;
+observations.at(-1)();
+assert.equal(attributes.has('data-lan-preview-linked'), true);
+const [previewDivider, sharedDivider] = dividers.slice(-2);
+const start = (divider, x) => divider.onpointerdown({ button: 0, pointerId: 3, clientX: x });
+const move = (divider, x) => { divider.onpointermove({ pointerId: 3, clientX: x }); frame(); };
+const end = (divider, x) => divider.onpointerup({ pointerId: 3, clientX: x });
+start(sharedDivider, 780);
+move(sharedDivider, 840);
+assert.equal(cssWidth('--lan-conversation-preferred'), 548);
+assert.equal(cssWidth('--lan-file-preview-preferred'), 360);
+assert.equal(saved.get('lan-conversation-width-v1'), '488');
+end(sharedDivider, 840);
+assert.equal(saved.get('lan-conversation-width-v1'), '548');
+assert.equal(saved.get('lan-file-preview-width-v1'), '360');
+start(previewDivider, 840);
+move(previewDivider, 820);
+assert.equal(cssWidth('--lan-conversation-preferred'), 548);
+assert.equal(cssWidth('--lan-file-preview-preferred'), 372); // clamped at the sidebar
+previewDivider.onpointercancel({ pointerId: 3 });
+assert.equal(cssWidth('--lan-file-preview-preferred'), 360);
+start(previewDivider, 840);
+end(previewDivider, 890);
+assert.equal(saved.get('lan-file-preview-width-v1'), '310');
+assert.equal(saved.get('lan-conversation-width-v1'), '548');
+previewVisible = false;
+observations.at(-1)();
+assert.equal(attributes.has('data-lan-preview-linked'), false);
+
+const regionsDefinition = client.match(
+  /^    function watchConversationDockRegions\(\) \{[\s\S]*?^    \}/m)?.[0];
+assert.ok(regionsDefinition);
+const regions = [];
+const observed = new Set();
+let onMutations;
+let geometryFrame;
+const conversationRect = { left: 280, top: 0, right: 768, bottom: 760 };
+const previewRect = { left: 1080, top: 0, right: 1500, bottom: 760 };
+const box = rect => ({
+  closest: () => null, getBoundingClientRect: () => rect, matches: () => true,
+});
+const panel = box(previewRect);
+let open = false;
+const fixtureRightbar = { querySelector: () => open ? panel : null };
+const main = box(conversationRect);
+const frameNode = { querySelector: selector => selector.startsWith('.') ? main : fixtureRightbar };
+const root = { dataset: { lanConversationDocked: 'true' } };
+const regionContext = {
+  document: { documentElement: root, querySelector: () => frameNode },
+  ResizeObserver: class {
+    observe(node) { observed.add(node); }
+    disconnect() { observed.clear(); }
+  },
+  MutationObserver: class {
+    constructor(callback) { onMutations = callback; }
+    observe() {}
+    disconnect() {}
+  },
+  getComputedStyle: () => ({ visibility: 'visible' }),
+  innerWidth: 1500, innerHeight: 760,
+  addEventListener: () => {}, removeEventListener: () => {},
+  requestAnimationFrame: callback => { geometryFrame = callback; return 1; },
+  cancelAnimationFrame: () => { geometryFrame = null; },
+  console: { info: message => regions.push(JSON.parse(message.slice('LAN_OVERLAY_UI:'.length))) },
+};
+const stopWatching = vm.runInNewContext(`(${regionsDefinition})()`, regionContext);
+const updateRegions = () => {
+  onMutations([{ type: 'attributes', target: panel }]);
+  geometryFrame();
+};
+geometryFrame();
+assert.equal(observed.size, 3);
+assert.deepEqual(regions.at(-1), { action: 'dock-regions', viewport_width: 1500,
+  viewport_height: 760, conversation: [280, 0, 768, 760], preview: null });
+open = true;
+updateRegions();
+assert.deepEqual(regions.at(-1).conversation, [280, 0, 768, 760]);
+assert.deepEqual(regions.at(-1).preview, [1080, 0, 1500, 760]);
+Object.assign(conversationRect, { left: 592, right: 1080 });
+updateRegions();
+assert.deepEqual(regions.at(-1).conversation, [592, 0, 1080, 760]);
+updateRegions();
+assert.equal(regions.length, 3, 'identical geometry is not reported twice');
+open = false;
+updateRegions();
+assert.equal(regions.at(-1).preview, null);
+stopWatching();
+assert.equal(observed.size, 0);
+assert.deepEqual(regions.at(-1), { action: 'dock-regions' });
+
 assert.match(native, /SetPageBackground\(bool transparent\)/);
 assert.match(native, /DockedSidebarBounds\(\)/);
 assert.match(native, /DockedConversationBounds\(\)/);
+assert.match(native, /DockedFilePreviewBounds\(\)\.Intersects\(rect\)/);
 assert.match(native, /return IsInteractivePoint\(point\)/);
 assert.match(native, /\*action != "dock"/);
 assert.match(native, /\*action != "undock"/);
@@ -127,4 +241,4 @@ assert.match(native, /resizing_conversation_/);
 assert.match(native, /canvas->DrawRect\(gfx::RectF\(DockedSidebarBounds\(\)\)/);
 assert.match(native, /canvas->DrawRect\(gfx::RectF\(DockedConversationBounds\(\)\)/);
 
-console.log('PASS: both layouts, live resizing, committed width, cancellation and native hit regions.');
+console.log('PASS: both layouts, live resizing, committed width, cancellation and preview region updates.');

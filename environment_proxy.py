@@ -150,7 +150,7 @@ class ProxySettings:
         from env_management import ManagementError
         from environment_proxy_core import core_path
         if settings.get('node_id') and not core_path().is_file():
-            message = '找不到 Mihomo 内核，请配置 BLUEBEAN_MIHOMO'
+            message = '蓝豆内置代理组件缺失，请重新安装或构建蓝豆'
             raise ManagementError(message, 503, fields={'proxy': message})
         candidate = {k: v for k, v in settings.items() if k != 'proxy'} if settings.get('node_id') else settings
         with self.lock, startup_lock(self.profile / '.network-proxy.lock'):
@@ -216,7 +216,9 @@ class ProxySettings:
             if child.poll() is None:
                 child.terminate()
             child.wait(timeout=5)
-            message = '中转代理服务启动失败，请检查 Mihomo 内核和节点配置' if record.get('node_id') else '本机代理认证服务暂不可用'
+            protocol = record.get('node', {}).get('type', '').upper()
+            message = (f'中转代理服务启动失败，请检查 {protocol} 节点的协议、加密和传输参数'
+                       if record.get('node_id') else '本机代理认证服务暂不可用')
             raise ManagementError(message, 503, fields={'proxy': message})
 
     def restore(self, proxies):
@@ -255,7 +257,7 @@ class ProxySettings:
         # Do not report ready if a different process already owns this port.
         with socket.socket() as listen_check:
             listen_check.bind(('127.0.0.1', port))
-        child = start_core(record, self.directory / 'mihomo' / key)
+        child = start_core(record)
         try:
             deadline = time.monotonic() + CORE_START_SECONDS
             while child.poll() is None and time.monotonic() < deadline:
@@ -277,9 +279,13 @@ class ProxySettings:
                          'core_pid': child.pid, 'core_started': core_identity.get('started')})
             child.wait()
         finally:
+            child.stdin.close()
             if child.poll() is None:
-                child.terminate()
-                child.wait(timeout=5)
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
 
 
 if __name__ == '__main__':

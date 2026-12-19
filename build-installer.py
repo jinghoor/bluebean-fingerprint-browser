@@ -4,22 +4,25 @@ from __future__ import annotations
 
 import os
 import importlib.metadata
+import ctypes
+from ctypes import wintypes
 import hashlib
 import json
 import shutil
 import subprocess
 import sys
 import struct
+import tempfile
 import winreg
 from datetime import datetime
 from pathlib import Path
-from installer.windows_security import finalize_installer
-from installer.payload_policy import assert_clean_payload
+from installer.windows_security import file_integrity, finalize_installer
+from installer.payload_policy import APP_DIRECTORIES, APP_FILES, assert_clean_payload
 from bluebean_version import VERSION
 
 
 ROOT = Path(__file__).resolve().parent
-SOURCE = ROOT / "chromium"
+SOURCE = Path(os.environ.get("BLUEBEAN_CHROMIUM_SOURCE") or ROOT / "chromium").resolve()
 OUT = SOURCE / "out" / "Release-pgo"
 GN = SOURCE / "buildtools" / "win" / "gn.exe"
 DSH = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "DeepSeek Harness"
@@ -70,9 +73,24 @@ def copy_runtime_packages(destination: Path) -> None:
 
 
 def windows_sdk() -> Path:
+    if configured := os.environ.get("WINDOWSSDKDIR"):
+        return Path(configured)
     with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
                         r"SOFTWARE\Microsoft\Windows Kits\Installed Roots") as key:
         return Path(winreg.QueryValueEx(key, "KitsRoot10")[0])
+
+
+def msvc_include() -> Path:
+    configured = os.environ.get("VCToolsInstallDir")
+    candidates = [Path(configured) / "include"] if configured else []
+    visual_studio = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft Visual Studio"
+    if not visual_studio.exists():
+        visual_studio = Path(r"G:\Microsoft Visual Studio")
+    candidates.extend(sorted(visual_studio.glob("*/*/VC/Tools/MSVC/*/include"), reverse=True))
+    for candidate in candidates:
+        if (candidate / "excpt.h").is_file():
+            return candidate.resolve()
+    raise FileNotFoundError("Install the Visual C++ MSVC headers or set VCToolsInstallDir")
 
 
 def runtime_files() -> list[Path]:
@@ -143,62 +161,286 @@ def copy_python_runtime(destination: Path) -> None:
         raise RuntimeError("Bundled Python runtime failed its tkinter/websockets check: " + probe.stderr)
 
 
-def build_windows_installer(release: Path) -> Path:
-    release = release.resolve()
+def bundle_proxy_worker(app: Path) -> None:
+    go = os.environ.get("BLUEBEAN_GO") or shutil.which("go")
+    if not go:
+        raise FileNotFoundError("Install Go or set BLUEBEAN_GO to go.exe")
+    source = ROOT / "proxy-worker"
+    env = {**os.environ, "GOOS": "windows", "GOARCH": "amd64", "CGO_ENABLED": "0"}
+    tools = app / "tools"
+    tools.mkdir(exist_ok=True)
+    subprocess.run([go, "build", "-trimpath", "-o", str(tools / "BlueBeanProxy.exe"), "."],
+                   check=True, cwd=source, env=env)
+    licenses = app / "licenses"
+    licenses.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bluebean-proxy-source-") as folder:
+        archive = Path(folder)
+        for filename in ("main.go", "go.mod", "go.sum", "README.md", "LICENSE"):
+            shutil.copy2(source / filename, archive / filename)
+        subprocess.run([go, "mod", "vendor"], check=True, cwd=archive, env=env)
+        shutil.make_archive(str(licenses / "BlueBeanProxy-source"), "zip", archive)
+
+
+def update_windows_version(executable: Path, version: str) -> None:
+    """Update a copied native stub's version resources for a no-kernel rebuild."""
+    executable = executable.resolve(strict=True)
+    parts = tuple(int(value) for value in version.split('.'))
+    if len(parts) != 3 or any(value < 0 or value > 0xFFFF for value in parts):
+        raise ValueError(f"Invalid BlueBean version: {version}")
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    version_api = ctypes.WinDLL("version", use_last_error=True)
+    get_size = version_api.GetFileVersionInfoSizeW
+    get_size.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    get_size.restype = wintypes.DWORD
+    get_info = version_api.GetFileVersionInfoW
+    get_info.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+    get_info.restype = wintypes.BOOL
+    query = version_api.VerQueryValueW
+    query.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                      ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)]
+    query.restype = wintypes.BOOL
+
+    def read_product_version() -> str:
+        ignored = wintypes.DWORD()
+        size = get_size(str(executable), ctypes.byref(ignored))
+        if not size:
+            raise ctypes.WinError(ctypes.get_last_error())
+        buffer = ctypes.create_string_buffer(size)
+        if not get_info(str(executable), 0, size, buffer):
+            raise ctypes.WinError(ctypes.get_last_error())
+        value = ctypes.c_void_p()
+        length = wintypes.UINT()
+        if not query(buffer, r"\StringFileInfo\040904B0\ProductVersion",
+                     ctypes.byref(value), ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return ctypes.wstring_at(value.value, max(0, length.value - 1))
+
+    if read_product_version() == version:
+        return
+
+    load_library = kernel.LoadLibraryExW
+    load_library.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    load_library.restype = wintypes.HMODULE
+    free_library = kernel.FreeLibrary
+    free_library.argtypes = [wintypes.HMODULE]
+    free_library.restype = wintypes.BOOL
+    module = load_library(str(executable), None, 0x2 | 0x20)
+    if not module:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    resource_type = ctypes.cast(ctypes.c_void_p(16), wintypes.LPCWSTR)
+    resource_name = ctypes.cast(ctypes.c_void_p(1), wintypes.LPCWSTR)
+    find = kernel.FindResourceExW
+    find.argtypes = [wintypes.HMODULE, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.WORD]
+    find.restype = wintypes.HRSRC
+    language = next((candidate for candidate in (0x0409, 0)
+                     if find(module, resource_type, resource_name, candidate)), None)
+    if language is None:
+        free_library(module)
+        raise RuntimeError(f"Version resource not found in {executable.name}")
+    resource = find(module, resource_type, resource_name, language)
+    size_resource = kernel.SizeofResource
+    size_resource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+    size_resource.restype = wintypes.DWORD
+    resource_size = size_resource(module, resource)
+    load_resource = kernel.LoadResource
+    load_resource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+    load_resource.restype = wintypes.HGLOBAL
+    loaded = load_resource(module, resource)
+    lock_resource = kernel.LockResource
+    lock_resource.argtypes = [wintypes.HGLOBAL]
+    lock_resource.restype = ctypes.c_void_p
+    address = lock_resource(loaded)
+    if not resource_size or not address:
+        free_library(module)
+        raise ctypes.WinError(ctypes.get_last_error())
+    content = bytearray(ctypes.string_at(address, resource_size))
+    free_library(module)
+
+    old_version = read_product_version()
+    old_text = old_version.encode('utf-16le')
+    new_text = version.encode('utf-16le')
+    if len(old_text) != len(new_text):
+        raise RuntimeError("Native version text length changed; rebuild the resource instead")
+    replacements = content.count(old_text)
+    if replacements < 2:
+        raise RuntimeError(f"Expected file and product version strings in {executable.name}")
+    content = bytearray(bytes(content).replace(old_text, new_text))
+    signature = struct.pack('<I', 0xFEEF04BD)
+    offset = content.find(signature)
+    if offset < 0:
+        raise RuntimeError(f"Fixed version information not found in {executable.name}")
+    file_ms = (parts[0] << 16) | parts[1]
+    file_ls = parts[2] << 16
+    struct.pack_into('<IIII', content, offset + 8,
+                     file_ms, file_ls, file_ms, file_ls)
+
+    begin = kernel.BeginUpdateResourceW
+    begin.argtypes = [wintypes.LPCWSTR, wintypes.BOOL]
+    begin.restype = wintypes.HANDLE
+    update = begin(str(executable), False)
+    if not update:
+        raise ctypes.WinError(ctypes.get_last_error())
+    update_resource = kernel.UpdateResourceW
+    update_resource.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                wintypes.WORD, ctypes.c_void_p, wintypes.DWORD]
+    update_resource.restype = wintypes.BOOL
+    buffer = ctypes.create_string_buffer(bytes(content))
+    if not update_resource(update, resource_type, resource_name, language,
+                           buffer, len(content)):
+        error = ctypes.get_last_error()
+        kernel.EndUpdateResourceW(update, True)
+        raise ctypes.WinError(error)
+    end = kernel.EndUpdateResourceW
+    end.argtypes = [wintypes.HANDLE, wintypes.BOOL]
+    end.restype = wintypes.BOOL
+    if not end(update, False):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if read_product_version() != version:
+        raise RuntimeError(f"Could not verify updated version resource in {executable.name}")
+
+
+def copy_installed_app(source: Path, destination: Path) -> None:
+    source = source.resolve(strict=True)
+    source_app = source / "App" if (source / "App").is_dir() else source
+    for required in ("BlueBean.exe", "browser/chrome.exe", "dsh/DeepSeek Harness.exe",
+                    "runtime/python.exe", "tools/BlueBeanProxy.exe"):
+        if not (source_app / required).is_file():
+            raise FileNotFoundError(f"Installed baseline is missing {required}: {source_app}")
+    approved_directories = {name.casefold() for name in APP_DIRECTORIES}
+    approved_files = {name.casefold() for name in APP_FILES}
+
+    def native_path(path: Path) -> str:
+        absolute = os.path.abspath(path)
+        return "\\\\?\\" + absolute if os.name == "nt" and not absolute.startswith("\\\\?\\") else absolute
+
+    def ignore(directory: str, names: list[str]) -> set[str]:
+        ignored = {"__pycache__", "*.pyc", "*.log", "*.dmp", "uninstall.ps1"}
+        if Path(directory).name.casefold() == "browser":
+            ignored.update({"gen", "obj", "*.lib", "*.pdb", "*.pch"})
+        return ignored.intersection(names)
+
+    destination.mkdir(parents=True, exist_ok=True)
+    for child in source_app.iterdir():
+        if child.is_symlink() or child.is_junction():
+            continue
+        if child.is_dir():
+            if child.name.casefold() not in approved_directories:
+                continue
+            shutil.copytree(native_path(child), native_path(destination / child.name), ignore=ignore)
+        elif (child.is_file() and
+              (child.name.casefold() in approved_files or child.suffix.casefold() in {".py", ".pyw"}) and
+              ".bak" not in child.name.casefold()):
+            shutil.copy2(child, destination / child.name)
+
+
+def copy_updated_product_sources(app: Path) -> None:
+    shutil.copy2(ROOT / "bluebean_version.py", app / "bluebean_version.py")
+    for name in local_python_modules():
+        shutil.copy2(ROOT / name, app / name)
+    for name in ("env_check.html", "env_check.js"):
+        shutil.copy2(ROOT / name, app / name)
+    for name in ("lan_plugin", "lan_seats"):
+        target = app / name
+        if target.exists():
+            shutil.rmtree(target)
+        if name == "lan_plugin":
+            shutil.copytree(ROOT / name, target)
+        else:
+            shutil.copytree(ROOT / name, target,
+                             ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
+    shutil.copy2(ROOT / "assets" / "landou-browser-v2.ico", app / "landou-browser.ico")
+    logo = ROOT / "assets" / "startup-logo-transparent.png"
+    if logo.exists():
+        assets = app / "assets"
+        assets.mkdir(exist_ok=True)
+        shutil.copy2(logo, assets / logo.name)
+    shutil.copy2(ROOT / "LICENSE", app / "licenses" / "BlueBean-LICENSE")
+    readme = ROOT / "opensource" / "README.md"
+    shutil.copy2(readme if readme.is_file() else ROOT / "README.md",
+                 app / "licenses" / "README.md")
+    for name in ("THIRD_PARTY_NOTICES.md", "LICENSES/DEEPSEEK-HARNESS-MIT.txt",
+                 "LICENSES/CHROMIUM-BSD-3-CLAUSE.txt"):
+        source = ROOT / name
+        if not source.is_file():
+            source = ROOT / "opensource" / name
+        if source.is_file():
+            shutil.copy2(source, app / "licenses" / Path(name).name)
+    shutil.copy2(ROOT / "installer" / "pnpm.cmd", app / "tools" / "pnpm.cmd")
+
+
+def build_windows_installer(release: Path, *, installed_baseline: bool = False) -> Path:
+    release = Path(os.path.abspath(release))
     clean = assert_clean_payload(release / "App")
     print(f"Clean-user payload check passed ({clean['files_checked']} files).", flush=True)
     tools = release / "App" / "tools"
     tools.mkdir(exist_ok=True)
-    shutil.copy2(ROOT / "installer" / "pnpm.cmd", tools / "pnpm.cmd")
-    sdk = windows_sdk()
-    sdk_version = max((path.name for path in (sdk / "Lib").iterdir() if path.is_dir()),
-                      key=lambda value: tuple(int(part) for part in value.split(".")))
-    llvm = SOURCE / "third_party" / "llvm-build" / "Release+Asserts" / "bin"
     build_dir = ROOT / "build" / "windows-installer"
     build_dir.mkdir(parents=True, exist_ok=True)
-    obj = build_dir / "launcher.obj"
-    resource = build_dir / "launcher.res"
     launcher = release / "App" / "BlueBean.exe"
-    installer = release / "BlueBean-Setup-Windows-x64.exe"
+    installer = release / f"BlueBean-Setup-{VERSION}-Windows-x64.exe"
     # Keep each build isolated from previously opened installer executables.
     inno_output = release / "inno-payload"
     inno_output.mkdir(exist_ok=True)
     installer_payload = inno_output / installer.name
 
-    includes = sdk / "Include" / sdk_version
-    subprocess.run([
-        str(llvm / "clang-cl.exe"), "/nologo", "/c", "/O2", "/W0", "/GS-",
-        "/Zl", "/DUNICODE", "/D_UNICODE",
-        f"/I{includes / 'um'}", f"/I{includes / 'shared'}",
-        f"/Fo{obj}", str(ROOT / "installer" / "launcher.cpp"),
-    ], cwd=ROOT, check=True)
-    subprocess.run([
-        str(sdk / "bin" / sdk_version / "x64" / "rc.exe"), "/nologo",
-        f'/dBlueBeanVersionText="{VERSION}"', f'/dBlueBeanVersionNumber={VERSION.replace(".", ",")},0',
-        f"/fo{resource}", str(ROOT / "installer" / "launcher.rc"),
-    ], cwd=ROOT, check=True)
-    subprocess.run([
-        str(llvm / "lld-link.exe"), "/nologo", "/subsystem:windows",
-        "/entry:WinMainCRTStartup", "/nodefaultlib", "/machine:x64",
-        f"/out:{launcher}", str(obj), str(resource),
-        f"/libpath:{sdk / 'Lib' / sdk_version / 'um' / 'x64'}",
-        "kernel32.lib", "user32.lib",
-    ], cwd=ROOT, check=True)
-
-    permission_obj = build_dir / "configure-permissions.obj"
-    permission_helper = build_dir / "BlueBean-Permissions.exe"
-    subprocess.run([
-        str(llvm / "clang-cl.exe"), "/nologo", "/c", "/O2", "/W0", "/GS-", "/Zl",
-        "/DUNICODE", "/D_UNICODE", f"/I{includes / 'um'}", f"/I{includes / 'shared'}",
-        f"/Fo{permission_obj}", str(ROOT / "installer" / "configure_permissions.cpp"),
-    ], cwd=ROOT, check=True)
-    subprocess.run([
-        str(llvm / "lld-link.exe"), "/nologo", "/subsystem:windows",
-        "/entry:WinMainCRTStartup", "/nodefaultlib", "/machine:x64",
-        f"/out:{permission_helper}", str(permission_obj), str(resource),
-        f"/libpath:{sdk / 'Lib' / sdk_version / 'um' / 'x64'}",
-        "kernel32.lib", "shell32.lib", "advapi32.lib",
-    ], cwd=ROOT, check=True)
+    permission_helper = release / "BlueBean-Permissions.exe"
+    bootstrap = release / "setup-bootstrap.exe"
+    if installed_baseline:
+        for source, destination in (
+                (build_dir / "BlueBean-Permissions.exe", permission_helper),
+                (build_dir / "setup-bootstrap.exe", bootstrap)):
+            if not source.is_file():
+                raise FileNotFoundError(f"Cached native installer component is missing: {source}")
+            shutil.copy2(source, destination)
+        for executable in (launcher, permission_helper, bootstrap):
+            update_windows_version(executable, VERSION)
+    else:
+        bundle_proxy_worker(release / "App")
+        shutil.copy2(ROOT / "installer" / "pnpm.cmd", tools / "pnpm.cmd")
+        sdk = windows_sdk()
+        sdk_version = max((path.name for path in (sdk / "Lib").iterdir() if path.is_dir()),
+                          key=lambda value: tuple(int(part) for part in value.split(".")))
+        llvm = SOURCE / "third_party" / "llvm-build" / "Release+Asserts" / "bin"
+        obj = build_dir / "launcher.obj"
+        resource = build_dir / "launcher.res"
+        includes = sdk / "Include" / sdk_version
+        compiler_includes = msvc_include()
+        subprocess.run([
+            str(llvm / "clang-cl.exe"), "/nologo", "/c", "/O2", "/W0", "/GS-",
+            "/Zl", "/DUNICODE", "/D_UNICODE",
+            f"/I{compiler_includes}", f"/I{includes / 'ucrt'}",
+            f"/I{includes / 'um'}", f"/I{includes / 'shared'}",
+            f"/Fo{obj}", str(ROOT / "installer" / "launcher.cpp"),
+        ], cwd=ROOT, check=True)
+        subprocess.run([
+            str(sdk / "bin" / sdk_version / "x64" / "rc.exe"), "/nologo",
+            f'/dBlueBeanVersionText="{VERSION}"', f'/dBlueBeanVersionNumber={VERSION.replace(".", ",")},0',
+            f"/fo{resource}", str(ROOT / "installer" / "launcher.rc"),
+        ], cwd=ROOT, check=True)
+        llvm_link = llvm / "lld-link.exe"
+        subprocess.run([
+            str(llvm_link), "/nologo", "/subsystem:windows",
+            "/entry:WinMainCRTStartup", "/nodefaultlib", "/machine:x64",
+            f"/out:{launcher}", str(obj), str(resource),
+            f"/libpath:{sdk / 'Lib' / sdk_version / 'um' / 'x64'}",
+            "kernel32.lib", "user32.lib",
+        ], cwd=ROOT, check=True)
+        permission_obj = build_dir / "configure-permissions.obj"
+        subprocess.run([
+            str(llvm / "clang-cl.exe"), "/nologo", "/c", "/O2", "/W0", "/GS-", "/Zl",
+            "/DUNICODE", "/D_UNICODE", f"/I{compiler_includes}", f"/I{includes / 'ucrt'}",
+            f"/I{includes / 'um'}", f"/I{includes / 'shared'}",
+            f"/Fo{permission_obj}", str(ROOT / "installer" / "configure_permissions.cpp"),
+        ], cwd=ROOT, check=True)
+        subprocess.run([
+            str(llvm_link), "/nologo", "/subsystem:windows",
+            "/entry:WinMainCRTStartup", "/nodefaultlib", "/machine:x64",
+            f"/out:{permission_helper}", str(permission_obj), str(resource),
+            f"/libpath:{sdk / 'Lib' / sdk_version / 'um' / 'x64'}",
+            "kernel32.lib", "shell32.lib", "advapi32.lib",
+        ], cwd=ROOT, check=True)
 
     compiler = Path(os.environ.get("BLUEBEAN_ISCC") or
                     ROOT / "build" / "tools" / "InnoSetup" / "ISCC.exe")
@@ -212,27 +454,7 @@ def build_windows_installer(release: Path) -> Path:
                        cwd=ROOT, check=True, timeout=3600, stdout=log, stderr=subprocess.STDOUT)
     if installer_payload.stat().st_size < 1024 * 1024:
         raise RuntimeError("Windows setup executable is unexpectedly small")
-    # Inno's loader needs TEMP before any Pascal installer code runs. A native
-    # GUI bootstrap selects a private directory without changing global ACLs.
-    bootstrap_obj = build_dir / "setup-bootstrap.obj"
-    bootstrap_res = build_dir / "setup-bootstrap.res"
-    bootstrap = build_dir / "setup-bootstrap.exe"
-    subprocess.run([
-        str(llvm / "clang-cl.exe"), "/nologo", "/c", "/O2", "/W0", "/GS-", "/Zl",
-        "/DUNICODE", "/D_UNICODE", f"/I{includes / 'um'}", f"/I{includes / 'shared'}",
-        f"/Fo{bootstrap_obj}", str(ROOT / "installer" / "setup_bootstrap.cpp"),
-    ], cwd=ROOT, check=True)
-    subprocess.run([str(sdk / "bin" / sdk_version / "x64" / "rc.exe"), "/nologo",
-                    f'/dBlueBeanVersionText="{VERSION}"', f'/dBlueBeanVersionNumber={VERSION.replace(".", ",")},0',
-                    f"/fo{bootstrap_res}", str(ROOT / "installer" / "setup_bootstrap.rc")],
-                   cwd=ROOT, check=True)
-    subprocess.run([
-        str(llvm / "lld-link.exe"), "/nologo", "/subsystem:windows", "/entry:WinMainCRTStartup",
-        "/nodefaultlib", "/machine:x64", f"/out:{bootstrap}", str(bootstrap_obj),
-        str(bootstrap_res), f"/libpath:{sdk / 'Lib' / sdk_version / 'um' / 'x64'}",
-        "kernel32.lib", "user32.lib", "shell32.lib", "advapi32.lib", "bcrypt.lib",
-    ], cwd=ROOT, check=True)
-    wrapped = release / "BlueBean-Setup-Windows-x64.wrapped.exe"
+    wrapped = release / f"BlueBean-Setup-{VERSION}-Windows-x64.wrapped.exe"
     with bootstrap.open("rb") as stub, installer_payload.open("rb") as payload, wrapped.open("wb") as output:
         shutil.copyfileobj(stub, output)
         offset = output.tell()
@@ -243,12 +465,59 @@ def build_windows_installer(release: Path) -> Path:
         output.write(struct.pack("<16sQQ32s", b"BBSETUP_PAYLOAD1", offset,
                                  installer_payload.stat().st_size, digest.digest()))
     wrapped.replace(installer)
-    finalize_installer(installer)
+    if delivery := os.environ.get("BLUEBEAN_INSTALLER_DELIVERY"):
+        delivered = Path(delivery) / installer.name
+        delivered.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(installer, delivered)
+        with installer.open("rb") as source, delivered.open("rb") as target:
+            source_hash = hashlib.file_digest(source, "sha256").digest()
+            target_hash = hashlib.file_digest(target, "sha256").digest()
+        if delivered.stat().st_size != installer.stat().st_size or target_hash != source_hash:
+            raise RuntimeError("Delivered installer did not match the verified build output")
+        if file_integrity(delivered) != 0x2000:
+            finalize_installer(delivered)
+        installer = delivered
+    else:
+        finalize_installer(installer)
     print(f"Installer: {installer} ({installer.stat().st_size / (1024 ** 3):.2f} GiB)")
     return installer
 
 
+def build_from_installed_app(source: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    release_name = f"BlueBean-{VERSION}-{stamp}"
+    delivery_root = ROOT / "build" / "installers"
+    staging_root = Path(os.environ.get("BLUEBEAN_STAGING_ROOT") or delivery_root)
+    release_alias = staging_root.is_junction()
+    if release_alias:
+        release = Path(os.path.abspath(staging_root))
+        release_name = release.name
+    else:
+        staging_name = (release_name if staging_root.resolve() == delivery_root.resolve()
+                        else f"b113-{stamp[-6:]}")
+        release = staging_root / staging_name
+    app = release / "App"
+    app.parent.mkdir(parents=True, exist_ok=True)
+    copy_installed_app(source, app)
+    copy_updated_product_sources(app)
+    installer = build_windows_installer(release, installed_baseline=True)
+    if release_alias:
+        return Path(os.path.abspath(installer))
+    if (release_alias or os.environ.get("BLUEBEAN_INSTALLER_DELIVERY") or
+            release == delivery_root / release_name):
+        return installer
+    destination = delivery_root / release_name
+    destination.mkdir(parents=True, exist_ok=True)
+    published = destination / installer.name
+    shutil.move(str(installer), published)
+    finalize_installer(published)
+    print(f"Published installer: {published} ({published.stat().st_size / (1024 ** 3):.2f} GiB)")
+    return published
+
+
 def build() -> Path:
+    if baseline := os.environ.get("BLUEBEAN_BASE_INSTALL"):
+        return build_from_installed_app(Path(baseline))
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     release = ROOT / "build" / "installers" / f"BlueBean-{stamp}"
     app = release / "App"

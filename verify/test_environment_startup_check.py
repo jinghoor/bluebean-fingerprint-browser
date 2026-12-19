@@ -10,7 +10,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from env_startup_check import network_check, StartupChecks, make_server, SITES, EXIT_SOURCES, EXIT_FALLBACKS, exit_result
+from env_startup_check import network_check, StartupChecks, make_server, SITES, SITE_FALLBACKS, EXIT_SOURCES, EXIT_FALLBACKS, exit_result
 from env_management import definition, validate_definition, ManagementError
 
 KEY = 'a' * 32
@@ -206,6 +206,23 @@ class StartupTests(unittest.TestCase):
                 return failure if url==SITES[0][1] else self.probe(proxy,url)
             network_check(self.row,restricted)
             self.assertEqual(calls[SITES[0][1]],1)
+    def test_facebook_tls_failure_uses_mobile_endpoint_on_same_route(self):
+        primary = dict(SITES)['Facebook']
+        fallback = SITE_FALLBACKS['Facebook']
+
+        def probe(proxy, url):
+            if url in (primary, fallback):
+                self.assertEqual(proxy, self.row['proxy'])
+                if url == primary:
+                    return {'ok': False, 'reachable': False, 'status': 0, 'error': 'SSLError'}
+                return {'ok': True, 'reachable': True, 'status': 200}
+            return self.probe(proxy, url)
+
+        facebook = network_check(self.row, probe)['probes']['Facebook']
+        self.assertTrue(facebook['recovered'])
+        self.assertEqual(facebook['first_error'], 'SSLError')
+        self.assertEqual(facebook['probe_host'], 'm.facebook.com')
+
     def test_unreachable_route_does_not_double_every_website_request(self):
         calls=[]
         def offline(proxy,url):

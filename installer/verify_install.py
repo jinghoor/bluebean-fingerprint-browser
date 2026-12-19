@@ -14,8 +14,13 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import time
 import winreg
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from bluebean_version import VERSION
 
 from windows_security import file_integrity, sandbox_read_access
 from payload_policy import assert_clean_payload
@@ -109,9 +114,12 @@ def main() -> None:
     parser.add_argument("--payload", required=True, type=Path)
     parser.add_argument("--data", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--installer", type=Path)
     parser.add_argument("--require-uninstall-registration", action="store_true")
     args = parser.parse_args()
     app, payload, data = args.app.resolve(), args.payload.resolve(), args.data.resolve()
+    installer = args.installer.resolve() if args.installer else payload.parent / (
+        f"BlueBean-Setup-{VERSION}-Windows-x64.exe")
     assert app != data and not data.is_relative_to(app)
     assert_clean_payload(payload)
     assert_clean_payload(app)
@@ -150,8 +158,8 @@ def main() -> None:
             differences.append(str(source.relative_to(payload)))
     results["checks"]["payload_hashes"] = {"passed": not differences, "files": len(paths),
                                              "differences": differences}
-    logo_paths = [app / "BlueBean.exe", app / "browser/chrome.exe",
-                  payload.parent / "BlueBean-Setup-Windows-x64.exe"]
+    setup_name = f"BlueBean-Setup-{VERSION}-Windows-x64.exe"
+    logo_paths = [app / "BlueBean.exe", app / "browser/chrome.exe", installer]
     logos = {path.name: has_logo(path, payload / "landou-browser.ico") for path in logo_paths}
     results["checks"]["product_icons"] = {"passed": all(logos.values()), **logos}
     results["native_imports"] = {str(p.relative_to(app)): imports(p) for p in

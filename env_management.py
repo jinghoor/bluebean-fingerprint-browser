@@ -22,7 +22,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from local_account_vault import valid_env_id
-from environment_workspace import WorkspaceServices
+from environment_workspace import ACCOUNT_NETWORK_FIELDS, WorkspaceServices
 
 API_VERSION = 2
 SCHEMA_VERSION = 1
@@ -169,14 +169,30 @@ class EnvironmentManagement(WorkspaceServices):
         self.imports = EnvironmentImports(self)
 
     @staticmethod
-    def probe_proxy_health(proxy):
+    def _probe_exit_ip(proxy, timeout):
         import requests
         proxy = proxy.replace('socks5://', 'socks5h://').replace('socks4://', 'socks4a://')
+        services = (
+            ('https://api.ipify.org?format=json', True),
+            ('https://api64.ipify.org?format=json', True),
+            ('https://icanhazip.com/', False),
+        )
         with requests.Session() as session:
             session.trust_env = False
-            with session.get('https://api.ipify.org?format=json', proxies={'http': proxy, 'https': proxy}, timeout=(3, 5)) as response:
-                response.raise_for_status()
-                return {'ok': True, 'exit_ip': str(ipaddress.ip_address(response.json()['ip']))}
+            for url, is_json in services:
+                try:
+                    with session.get(url, proxies={'http': proxy, 'https': proxy}, timeout=timeout,
+                                     allow_redirects=False) as response:
+                        response.raise_for_status()
+                        value = response.json()['ip'] if is_json else response.text.strip()
+                        return str(ipaddress.ip_address(value))
+                except (requests.RequestException, KeyError, ValueError, TypeError) as error:
+                    last_error = error
+        raise last_error
+
+    @staticmethod
+    def probe_proxy_health(proxy):
+        return {'ok': True, 'exit_ip': EnvironmentManagement._probe_exit_ip(proxy, (3, 5))}
 
     def runtime_status(self, payload=None):
         from environment_status import project_status, aggregate_status
@@ -359,6 +375,8 @@ class EnvironmentManagement(WorkspaceServices):
             rows = []
             proxy_entries = self.proxy_settings.read()
             proxy_nodes, proxy_warning = self._proxy_node_status()
+            active_session = live.get('active', disk.get('active', ''))
+            active = self.session_parent(active_session)
             for entry in disk['envs']:
                 if entry['env_id'] in internal: continue
                 row = {**live_rows.get(entry['env_id'], {}), **definition(entry)}
@@ -370,8 +388,13 @@ class EnvironmentManagement(WorkspaceServices):
                 restart_fields = row.get('restart_pending_fields', RESTART_FIELDS)
                 restart_in_process = bool(row.get('restart_pending_pid') and
                                           row['restart_pending_pid'] == self._browser_pid())
-                row['proxy_restart_pending'] = bool(row.get('proxy_restart_required',
-                                                           restart_in_process and 'proxy' in restart_fields))
+                network_row = live_rows.get(active_session, row) if row['env_id'] == active else row
+                row['proxy_restarting'] = bool(network_row.get('proxy_restarting'))
+                account_route_mismatch = (network_row is not row and
+                                          network_row.get('proxy', '') != row['proxy'])
+                row['proxy_restart_pending'] = (row['proxy_restarting'] or account_route_mismatch or
+                    bool(network_row.get('proxy_restart_required',
+                                         restart_in_process and 'proxy' in restart_fields)))
                 row['restart_pending'] = row['proxy_restart_pending'] or bool(
                     restart_in_process and set(restart_fields) - {'proxy'})
                 row['revision'] = revision(entry)
@@ -382,7 +405,6 @@ class EnvironmentManagement(WorkspaceServices):
                              ip_key(test.get('expected_exit_ip', '')) != ip_key(row['expected_exit_ip'])):
                     row['proxy_test'] = {**test, 'stale': True}
                 rows.append(row)
-            active = self.session_parent(live.get('active', disk.get('active', '')))
             if not warning and active and active != self.last_active:
                 stamp = time.time()
                 meta['envs'].setdefault(active, {})['last_used_at'] = stamp
@@ -396,6 +418,7 @@ class EnvironmentManagement(WorkspaceServices):
                         row['last_used_at'] = stamp
             return {'ok': True, 'api_version': API_VERSION, 'schema_version': SCHEMA_VERSION,
                     'active': active, 'envs': rows,
+                    'environment_layout': meta.get('environment_layout', {}),
                     'warning': '；'.join(filter(None, (warning, proxy_warning))),
                     'account_warning': account_warning, 'live_status': live_status,
                     'workspace_version':3,'platforms': __import__('environment_accounts').catalog(),
@@ -425,6 +448,19 @@ class EnvironmentManagement(WorkspaceServices):
                 raise ManagementError('环境已被移除，请返回列表重新选择', 409)
             if current and payload.get('revision') != revision(current):
                 raise ManagementError('此环境已被其他页面修改，请重新载入后再保存', 409, conflict=True)
+            if not payload.get('relink_preserved') and (
+                    current is None or row['fingerprint_seed'] != definition(current)['fingerprint_seed']):
+                occupied = {entry.get('fingerprint_seed') or f"env:{entry['env_id']}"
+                            for entry in state['envs'] if entry['env_id'] != row['env_id']}
+                if current is None and not row['fingerprint_seed']:
+                    seed = secrets.token_hex(32)
+                    while seed in occupied:
+                        seed = secrets.token_hex(32)
+                    row['fingerprint_seed'] = seed
+                effective_seed = row['fingerprint_seed'] or f"env:{row['env_id']}"
+                if effective_seed in occupied:
+                    raise ManagementError('指纹种子已被其他环境使用', 409,
+                                          {'fingerprint_seed': '请使用独立种子，或在新建时留空自动生成'})
             account = payload.get('account')
             if account is not None:
                 validate_account(account)
@@ -488,10 +524,17 @@ class EnvironmentManagement(WorkspaceServices):
                     except OSError:
                         result['warning'] = ('配置与账号已保存，但维护记录写入失败；请检查本机磁盘空间与权限' if changed else
                                              '账号已保存，但维护记录写入失败；请检查本机磁盘空间与权限')
+            result['fingerprint_seed'] = row['fingerprint_seed']
             result['proxy'] = row['proxy']
             result['proxy_fields'] = self.proxy_settings.fields(row['proxy'])
             proxy_nodes, proxy_warning = self._proxy_node_status()
             result['proxy_route'] = self.proxy_settings.route_fields(row['proxy'], library=proxy_nodes)
+            if set(ACCOUNT_NETWORK_FIELDS).intersection(changed):
+                try:
+                    self._sync_account_routes(row)
+                except (OSError, ValueError):
+                    message = '环境设置已保存，部分账号会话将在重新打开时同步代理。'
+                    result['warning'] = '；'.join(filter(None, (result.get('warning'), message)))
             if proxy_warning:
                 result['warning'] = '；'.join(filter(None, (result.get('warning'), proxy_warning)))
             return result
@@ -895,16 +938,12 @@ class EnvironmentManagement(WorkspaceServices):
     def probe_proxy(proxy):
         try:
             import requests
-            proxy=proxy.replace('socks5://','socks5h://').replace('socks4://','socks4a://')
-            session=requests.Session();session.trust_env=False
             started=time.monotonic()
-            with session.get('https://api.ipify.org?format=json',proxies={'http':proxy,'https':proxy},timeout=8) as response:
-                response.raise_for_status();data=response.json()
+            exit_ip = EnvironmentManagement._probe_exit_ip(proxy, (5, 8))
             latency_ms=round((time.monotonic()-started)*1000)
-            ipaddress.ip_address(data.get('ip', ''))
-            result={'ok': True, 'exit_ip': data['ip'], 'latency_ms': latency_ms}
+            result={'ok': True, 'exit_ip': exit_ip, 'latency_ms': latency_ms}
             try:
-                with requests.get('https://ipapi.co/'+data['ip']+'/json/',timeout=5,
+                with requests.get('https://ipapi.co/'+exit_ip+'/json/',timeout=5,
                                   headers={'User-Agent':'BlueBean-Environment-Proxy-Test/1.0'}) as response:
                     response.raise_for_status();geo=response.json()
                 if geo.get('error'):
@@ -914,7 +953,7 @@ class EnvironmentManagement(WorkspaceServices):
                     ('timezone','timezone'),('asn','asn'),('org','org')) if geo.get(source)})
                 result['geo_source']='ipapi.co'
                 result['geo_ip']=geo.get('ip')
-                if result['geo_ip'] != data['ip']:
+                if result['geo_ip'] != exit_ip:
                     result.update({key:None for key in ('city','region','country','timezone','asn','org')})
                     result['geo_error']='地理信息服务返回的 IP 与代理出口不一致'
             except Exception:
@@ -1017,18 +1056,53 @@ class EnvironmentManagement(WorkspaceServices):
             raise ManagementError('本机节点库暂时不可用，请保留输入后重试', 503) from None
         raise ManagementError('节点库操作不存在', 404)
 
+    def _restart_environment_network(self, env_id, proxy):
+        self.proxy_settings.restore([proxy])
+        reply = self._send({'command': 'restart-environment', 'env_id': env_id})
+        if not reply.get('ok'):
+            raise ManagementError('环境网络重启请求未确认，请检查浏览器状态后重试。', 503)
+        self._invalidate_live()
+
     def restart_environment(self, payload):
         env_id = payload.get('env_id')
         with getattr(self.bridge, 'execution_lock', nullcontext()), self.lock:
-            row = next((row for row in self._state()['envs'] if row['env_id'] == env_id), None)
-            if not row:
+            rows = {row['env_id']: row for row in self._state()['envs']}
+            row = rows.get(env_id)
+            if row is None:
                 raise ManagementError('环境不存在', 404)
-            self.proxy_settings.restore([row.get('proxy', '')])
-            reply = self._send({'command': 'restart-environment', 'env_id': env_id})
-            if not reply.get('ok'):
-                raise ManagementError('当前内核暂不支持单独重启环境，请重启蓝豆浏览器。', 409)
-            self._invalidate_live()
+            accounts = self._workspace().list(env_id)
+            account_sessions = {account['session_env_id'] for account in accounts} - {env_id}
+            if account_sessions:
+                try:
+                    active = self.bridge.backend.runtime_state(max_age=0).get('active')
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise ManagementError('暂时无法确认当前账号会话，请稍后重试。', 503) from exc
+                if active in account_sessions:
+                    if active not in rows:
+                        raise ManagementError('当前账号会话正在更新，请稍后重试。', 409)
+                    proxy = self._sync_account_route(row, rows[active])
+                    self._restart_environment_network(active, proxy)
+                    return {'ok': True, 'session_env_id': active,
+                            'message': '正在重启当前账号会话，重启后会自动检测所属环境的出口。'}
+            self._restart_environment_network(env_id, row.get('proxy', ''))
             return {'ok': True, 'message': '正在重启此环境，重启后会自动重新检测。'}
+
+    def save_layout(self, payload):
+        limits = {'groups': 80, 'collapsed': 80, 'order': 64}
+        if not payload or not payload.keys() <= limits.keys():
+            raise ManagementError('环境布局参数无效')
+        for key, values in payload.items():
+            if (not isinstance(values, list) or len(values) > 20000 or
+                    any(not isinstance(value, str) or len(value) > limits[key] or
+                        value != value.strip() or (not value and key != 'collapsed')
+                        for value in values)):
+                raise ManagementError('环境布局参数无效')
+        with self.lock:
+            meta = self._meta()
+            layout = meta.setdefault('environment_layout', {})
+            layout.update({key: list(dict.fromkeys(values)) for key, values in payload.items()})
+            self._write_meta(meta)
+            return {'ok': True, 'environment_layout': layout}
 
     def dispatch(self, action, payload):
         methods = {'list': self.list, 'maintenance': self.maintenance,
@@ -1038,7 +1112,7 @@ class EnvironmentManagement(WorkspaceServices):
                    'bulk':self.bulk,'history':self.history,'portable':self.portable,'open':self.workspace_open,
                    'proxy-attach':self.attach_proxy_test,'status':self.runtime_status,
                    'proxy-library': self.proxy_library, 'restart-environment': self.restart_environment,
-                   'fingerprint': self.fingerprint,
+                   'fingerprint': self.fingerprint, 'layout': self.save_layout,
                    'import':self.imports.dispatch}
         method = methods.get(action)
         if method is None:

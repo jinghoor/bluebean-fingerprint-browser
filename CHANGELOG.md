@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.3 - 2026-12-13
+
+- Add an opt-in visual frame to page observations and deliver it as an image alongside the matching DOM result.
+- Drop visual evidence if the page navigates while the frame is being captured, preventing stale images from being used for coordinate actions.
+- Add optional accessibility-tree data to observations that request it.
+- Read back text and editable values after input, report whether the requested value was verified, and direct uncertain results to observation instead of replay.
+- Allow additional time for DSH's authenticated health check on workbenches with larger user data, avoiding a false startup failure.
+- Add isolated Chromium regression coverage for synchronized visual/accessibility observations and input read-back verification.
+
 ## 1.0.9 - 2026-12-08
 
 - Add a GitHub repository shortcut above the contact email in the DSH account menu through the BlueBean plugin.

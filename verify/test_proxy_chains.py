@@ -33,6 +33,29 @@ class ProxyNodeTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
+    def test_packaged_worker_is_selected(self):
+        from unittest.mock import patch
+
+        tools = self.root / 'tools'
+        tools.mkdir()
+        worker = tools / 'BlueBeanProxy.exe'
+        worker.touch()
+        with patch('bluebean_paths.APP_ROOT', self.root):
+            self.assertEqual(core_path(), worker)
+
+    def test_import_ssr_yaml_and_share_link(self):
+        def encoded(value):
+            return base64.urlsafe_b64encode(value.encode()).decode().rstrip('=')
+
+        yaml = ('proxies: [{name: Example, type: ssr, server: ssr.example, port: 443,'
+                ' cipher: aes-256-cfb, password: fixture, protocol: origin, obfs: plain}]\n'
+                'rules: [MATCH,DIRECT]\nproxy-groups: [{name: ignored, type: select}]')
+        share = 'ssr://' + encoded('ssr.example:443:origin:aes-256-cfb:plain:' + encoded('fixture'))
+        nodes, providers, rejected = parse_document(yaml)
+        shared, _, _ = parse_document(share)
+        self.assertEqual(nodes[0][1], shared[0][1])
+        self.assertFalse(providers or rejected)
+
     def test_import_share_links_and_names(self):
         uuid = 'b3878650-0eee-4a9f-901f-a7eed204c894'
         vmess = base64.b64encode(json.dumps({
@@ -167,7 +190,10 @@ def socks_server(bind_host, outbound_host, events, credentials=None):
                 self.wfile.write(bytes([1, 0 if accepted else 1]))
                 if not accepted:
                     return
-            request = self.rfile.read(4)
+            try:
+                request = self.rfile.read(4)
+            except ConnectionError:
+                return
             if len(request) < 4:
                 return
             kind = request[3]
@@ -264,7 +290,7 @@ def http_proxy_server(events, tls=None, authenticated=True):
     return server
 
 
-@unittest.skipUnless(core_path().is_file(), 'set BLUEBEAN_MIHOMO to the test core')
+@unittest.skipUnless(core_path().is_file(), 'build the BlueBean proxy worker first')
 class ProxyChainTests(unittest.TestCase):
     def setUp(self):
         import tempfile
@@ -398,9 +424,11 @@ class ProxyChainTests(unittest.TestCase):
                     return
             except OSError:
                 time.sleep(.05)
-        self.fail(f'Mihomo fixture did not bind port {port}, exit status {child.poll()}')
+        self.fail(f'Proxy fixture did not bind port {port}, exit status {child.poll()}')
 
-    def test_imported_share_links_connect_to_landing_through_transit(self):
+    @unittest.skipUnless(os.environ.get('BLUEBEAN_TEST_PROTOCOL_SERVER'),
+                         'set BLUEBEAN_TEST_PROTOCOL_SERVER to the protocol fixture server')
+    def test_imported_share_links_support_single_and_double_hop(self):
         from unittest.mock import patch
 
         from environment_proxy_core import core_config, start_core
@@ -431,7 +459,7 @@ class ProxyChainTests(unittest.TestCase):
         }
         config = self.root / 'gateway.json'
         config.write_text(json.dumps(gateway), encoding='utf-8')
-        child = subprocess.Popen([str(core_path()), '-d', str(self.root), '-f', str(config)],
+        child = subprocess.Popen([os.environ['BLUEBEAN_TEST_PROTOCOL_SERVER'], '-d', str(self.root), '-f', str(config)],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(child.wait, timeout=7)
         self.addCleanup(child.terminate)
@@ -455,26 +483,26 @@ class ProxyChainTests(unittest.TestCase):
 
         def trust_test_gateway(record):
             config = core_config(record)
-            config['proxies'][0]['fingerprint'] = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
+            config['transit']['fingerprint'] = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
             return config
 
         for protocol, node_id in nodes.items():
-            with self.subTest(protocol=protocol):
-                route = self.save_route(True, True, node_id=node_id)['proxy']
-                if protocol in ('vless', 'trojan'):
-                    record = next(row for row in self.manager.proxy_settings.read().values() if row['proxy'] == route)
-                    self.stop_relays(route)
-                    # Trust the temporary TLS certificate only in this disposable client.
-                    with patch('environment_proxy_core.core_config', side_effect=trust_test_gateway):
-                        client = start_core(record, self.root / protocol)
-                    self.addCleanup(client.wait, timeout=7)
-                    self.addCleanup(client.terminate)
-                    self.wait_for_core(client, int(route.rsplit(':', 1)[1]))
-                before = len(self.landing_hits)
-                self.assertEqual(self.get(route), '127.0.0.3')
-                self.assertEqual(self.landing_hits[before:], [
-                    ('127.0.0.2', 'browser-proxy-fixture.invalid', self.destination.server_port),
-                ])
+            for landing, exit_ip in ((False, '127.0.0.2'), (True, '127.0.0.3')):
+                with self.subTest(protocol=protocol, landing=landing):
+                    route = self.save_route(True, landing, node_id=node_id)['proxy']
+                    if protocol in ('vless', 'trojan'):
+                        record = next(row for row in self.manager.proxy_settings.read().values() if row['proxy'] == route)
+                        self.stop_relays(route)
+                        # Trust the temporary TLS certificate only in this disposable client.
+                        with patch('environment_proxy_core.core_config', side_effect=trust_test_gateway):
+                            client = start_core(record)
+                        self.addCleanup(client.wait, timeout=7)
+                        self.addCleanup(client.stdin.close)
+                        self.wait_for_core(client, int(route.rsplit(':', 1)[1]))
+                    before = len(self.landing_hits)
+                    self.assertEqual(self.get(route), exit_ip)
+                    expected = [('127.0.0.2', 'browser-proxy-fixture.invalid', self.destination.server_port)]
+                    self.assertEqual(self.landing_hits[before:], expected if landing else [])
 
     def test_single_hop_double_hop_off_and_restart(self):
         direct = self.save_route(False, False)
@@ -498,6 +526,65 @@ class ProxyChainTests(unittest.TestCase):
         with self.assertRaises(requests.RequestException):
             self.get(chained['proxy'])
         self.assertEqual(len(self.exits), previous)
+
+    def test_ssr_origin_plain_single_and_double_hop(self):
+        from cryptography.hazmat.decrepit.ciphers.modes import CFB
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+
+        password = b'fixture-ssr'
+        first = hashlib.md5(password).digest()
+        key = first + hashlib.md5(first + password).digest()
+        hits = []
+
+        class SSR(StreamRequestHandler):
+            def handle(self):
+                self.connection.settimeout(5)
+                iv = self.rfile.read(16)
+                if len(iv) != 16:
+                    return
+                decoder = Cipher(algorithms.AES(key), CFB(iv)).decryptor()
+
+                def read(size):
+                    return decoder.update(self.rfile.read(size))
+
+                if read(1) == b'\x01':
+                    host = socket.inet_ntoa(read(4))
+                else:
+                    host = read(read(1)[0]).decode('ascii')
+                port = int.from_bytes(read(2), 'big')
+                hits.append((host, port))
+                with socket.create_connection(('127.0.0.1', port), timeout=5,
+                                              source_address=('127.0.0.2', 0)) as target:
+                    def upload():
+                        try:
+                            while data := self.rfile.read1(65536):
+                                target.sendall(decoder.update(data))
+                        except OSError:
+                            pass
+                        finally:
+                            try:
+                                target.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                    threading.Thread(target=upload, daemon=True).start()
+                    response_iv = os.urandom(16)
+                    encoder = Cipher(algorithms.AES(key), CFB(response_iv)).encryptor()
+                    self.wfile.write(response_iv)
+                    while data := target.recv(65536):
+                        self.wfile.write(encoder.update(data))
+
+        transit = self.run_server(ThreadedServer(('127.0.0.1', 0), SSR))
+        node = {'name': 'SSR fixture', 'type': 'ssr', 'server': '127.0.0.1',
+                'port': transit.server_address[1], 'cipher': 'aes-256-cfb',
+                'password': password.decode(), 'protocol': 'origin', 'obfs': 'plain'}
+        imported = self.manager.proxy_library({'action': 'import', 'text': 'proxies: ' + json.dumps([node])})
+        node_id = next(row['id'] for row in imported['nodes'] if row['protocol'] == 'ssr')
+        standalone = self.save_route(True, False, node_id=node_id)['proxy']
+        self.assertEqual(self.get(standalone), '127.0.0.2')
+        chained = self.save_route(True, True, node_id=node_id)['proxy']
+        self.assertEqual(self.get(chained), '127.0.0.3')
+        self.assertEqual(hits, [('browser-proxy-fixture.invalid', self.destination.server_port),
+                                ('127.0.0.1', self.landing.server_address[1])])
 
     def test_environments_choose_different_nodes_and_recover_independently(self):
         import requests
@@ -661,14 +748,14 @@ class ProxyChainTests(unittest.TestCase):
 
         def trust_fixture(test_record):
             config = core_config(test_record)
-            config['proxies'][-1]['fingerprint'] = hashlib.sha256(
+            config['landing']['fingerprint'] = hashlib.sha256(
                 ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
             return config
 
         with patch('environment_proxy_core.core_config', side_effect=trust_fixture):
-            child = start_core(record, self.root / 'tls-fixture-core')
+            child = start_core(record)
         self.addCleanup(child.wait, timeout=7)
-        self.addCleanup(child.terminate)
+        self.addCleanup(child.stdin.close)
         self.wait_for_core(child, int(route['proxy'].rsplit(':', 1)[1]))
         self.assertEqual(self.get(route['proxy']), '127.0.0.6')
         self.assertEqual(events, [('127.0.0.2', 'browser-proxy-fixture.invalid', self.destination.server_port)])
@@ -936,15 +1023,26 @@ class ProxyChainTests(unittest.TestCase):
                 self.assertGreaterEqual(http_events.count(expected_http_hit), 2)
             finally:
                 if browser.alive():
+                    from contextlib import suppress
                     from _env_driver import Cdp
-                    try:
+                    with suppress(OSError, TimeoutError, RuntimeError):
                         with Cdp(browser.browser_ws()) as cdp:
                             cdp.send('Browser.close', timeout=3)
-                        browser.proc.wait(timeout=8)
-                    except (OSError, TimeoutError, RuntimeError, subprocess.TimeoutExpired):
+                    try:
+                        browser.proc.wait(timeout=20)
+                    except subprocess.TimeoutExpired:
                         browser.stop()
             if relay_only:
-                network = json.loads(net_log.read_text(encoding='utf-8'))
+                network = None
+                deadline = monotonic() + 3
+                while monotonic() < deadline:
+                    try:
+                        network = json.loads(net_log.read_text(encoding='utf-8'))
+                        break
+                    except (OSError, json.JSONDecodeError):
+                        sleep(.1)
+                if network is None:
+                    self.fail('Chromium did not finish writing its network log')
                 resolver_job = network['constants']['logEventTypes']['HOST_RESOLVER_MANAGER_JOB']
                 self.assertFalse(any(event['type'] == resolver_job
                                      and prefetch_host in event.get('params', {}).get('host', '')

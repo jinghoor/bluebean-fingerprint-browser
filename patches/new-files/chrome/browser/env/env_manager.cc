@@ -622,7 +622,8 @@ bool EnvManager::NewTab(const std::string& env_id,
                         const std::string& url,
                         std::string* error,
                         bool background,
-                        std::string* target_id) {
+                        std::string* target_id,
+                        BrowserWindowInterface* target_window) {
   const EnvProfile* existing = FindEnv(env_id);
   if (!existing) {
     *error = "unknown environment: " + env_id;
@@ -635,7 +636,10 @@ bool EnvManager::NewTab(const std::string& env_id,
     *error = "environment_startup_check_required";
     return false;
   }
-  BrowserWindowInterface* window = background ? EnsureMainWindow(false) : nullptr;
+  BrowserWindowInterface* window = target_window;
+  if (!window && background) {
+    window = EnsureMainWindow(false);
+  }
   if (background && (!window || !window->GetTabStripModel() ||
                      !window->GetTabStripModel()->GetActiveWebContents())) {
     *error = "no window for " + env_id;

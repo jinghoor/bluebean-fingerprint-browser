@@ -23,8 +23,8 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/task/single_thread_task_runner.h"
-#include "base/task/bind_post_task.h"
 #include "base/time/time.h"
+#include "base/values.h"
 #include "base/timer/timer.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/no_destructor.h"
@@ -35,17 +35,23 @@
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
-#include "components/viz/common/frame_sinks/copy_output_result.h"
+#include "components/viz/host/client_frame_sink_video_capturer.h"
 #include "components/tabs/public/tab_interface.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "url/origin.h"
+#include "media/capture/mojom/video_capture_buffer.mojom.h"
+#include "mojo/public/cpp/bindings/remote.h"
+#include "third_party/skia/include/core/SkBitmap.h"
+#include "third_party/skia/include/core/SkColorSpace.h"
 #include "third_party/skia/include/core/SkPath.h"
+#include "third_party/skia/include/core/SkPixmap.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
 #include "ui/aura/window.h"
 #include "ui/base/metadata/metadata_header_macros.h"
@@ -57,6 +63,7 @@
 #include "ui/events/event.h"
 #include "ui/events/event_handler.h"
 #include "ui/gfx/canvas.h"
+#include "ui/gfx/scoped_canvas.h"
 #include "ui/gfx/font_list.h"
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/geometry/rect.h"
@@ -90,7 +97,8 @@ constexpr SkScalar kCornerRadius = 16;
 class EnvOverlayHost;
 class EnvOverlayClickAway;
 
-class AgentPreviewView : public views::View {
+class AgentPreviewView : public views::View,
+                         private viz::mojom::FrameSinkVideoConsumer {
   METADATA_HEADER(AgentPreviewView, views::View)
 
  public:
@@ -100,9 +108,11 @@ class AgentPreviewView : public views::View {
     layer()->SetFillsBoundsOpaquely(false);
     SetVisible(false);
     SetTooltipText(u"Agent preview: drag header, resize at corner, click image to open");
-    timer_.Start(FROM_HERE, base::Milliseconds(350), this,
+    timer_.Start(FROM_HERE, base::Milliseconds(120), this,
                  &AgentPreviewView::Refresh);
   }
+
+  ~AgentPreviewView() override { StopCapture(); }
 
   void SetPageBounds(const gfx::Rect& bounds) {
     if (page_bounds_ != bounds) {
@@ -117,7 +127,8 @@ class AgentPreviewView : public views::View {
   std::string Describe() const {
     return " preview=" + bounds().ToString() +
            " preview_visible=" + (GetVisible() ? "1" : "0") +
-           " preview_frame=" + (frame_.isNull() ? "0" : "1");
+           " preview_frame=" + (frame_.isNull() ? "0" : "1") +
+           " preview_frames=" + base::NumberToString(frames_captured_);
   }
 
   bool ContainsRootPoint(const gfx::Point& root_point) const {
@@ -207,7 +218,6 @@ class AgentPreviewView : public views::View {
 
  private:
   static constexpr int kHeader = 26;
-
   void Place() {
     const int max_width = std::min(page_bounds_.width() - 16,
                                   (page_bounds_.height() - kHeader - 16) * 16 / 9);
@@ -227,10 +237,7 @@ class AgentPreviewView : public views::View {
   void SetTarget(const std::string& target) {
     if (target_ != target) {
       target_ = target;
-      frame_ = gfx::ImageSkia();
-      capture_callbacks_.InvalidateWeakPtrs();
-      capture_.RunAndReset();
-      in_flight_ = false;
+      StopCapture();
       SchedulePaint();
     }
   }
@@ -260,49 +267,101 @@ class AgentPreviewView : public views::View {
           return;
         }
         shown = true;
-        if (!capture_) {
-          capture_ = contents->IncrementCapturerCount(gfx::Size(), true, false, false);
-        }
-        if (in_flight_) {
-          return;
-        }
-        in_flight_ = true;
-        const auto source = view->GetViewBounds().size();
-        if (source.IsEmpty()) {
-          in_flight_ = false;
-          return;
-        }
-        const double scale = std::min(1.0, std::min(
-            static_cast<double>(width() - 2) / source.width(),
-            static_cast<double>(height() - kHeader - 1) / source.height()));
-        view->CopyFromSurface(
-            gfx::Rect(), gfx::Size(std::max(1, static_cast<int>(source.width() * scale)),
-                                  std::max(1, static_cast<int>(source.height() * scale))),
-            base::Milliseconds(250),
-            base::BindPostTaskToCurrentDefault(base::BindOnce(
-                &AgentPreviewView::OnFrame, capture_callbacks_.GetWeakPtr())));
+        UpdateCapture(contents, view);
       });
     }
     SetVisible(shown);
     if (!shown) {
-      capture_callbacks_.InvalidateWeakPtrs();
-      capture_.RunAndReset();
-      in_flight_ = false;
-      frame_ = gfx::ImageSkia();
+      StopCapture();
     }
   }
 
-  void OnFrame(const content::CopyFromSurfaceResult& result) {
-    in_flight_ = false;
-    if (result.has_value() && !result->bitmap.drawsNothing()) {
-      frame_ = gfx::ImageSkia::CreateFrom1xBitmap(result->bitmap);
-      SchedulePaint();
+  void UpdateCapture(content::WebContents* contents,
+                     content::RenderWidgetHostView* view) {
+    const auto& sink = view->GetRenderWidgetHost()->GetFrameSinkId();
+    const gfx::Size max_size(width() - 2, height() - kHeader - 1);
+    if (!capturer_ || stopped_ || frame_sink_ != sink) {
+      StopCapture();
+      frame_sink_ = sink;
+      // Keep the hidden renderer painting without changing its visibility or
+      // forcing the widget to take focus.
+      capture_ = contents->IncrementCapturerCount(gfx::Size(), true, false, false);
+      capturer_ = view->CreateVideoCapturer();
+      capturer_->SetIsSecure(true);
+      capturer_->SetFormat(media::PIXEL_FORMAT_ARGB);
+      capturer_->SetMinCapturePeriod(base::Milliseconds(66));
+      capturer_->SetMinSizeChangePeriod(base::Milliseconds(120));
+      capturer_->SetResolutionConstraints(gfx::Size(1, 1), max_size, false);
+      capture_size_ = max_size;
+      capturer_->Start(this, viz::mojom::BufferFormatPreference::kDefault);
+    } else if (capture_size_ != max_size) {
+      capturer_->SetResolutionConstraints(gfx::Size(1, 1), max_size, false);
+      capture_size_ = max_size;
     }
   }
+
+  void StopCapture() {
+    if (capturer_) {
+      capturer_->StopAndResetConsumer();
+      capturer_.reset();
+    }
+    capture_.RunAndReset();
+    frame_ = gfx::ImageSkia();
+    stopped_ = false;
+  }
+
+  void OnFrameCaptured(
+      media::mojom::VideoBufferHandlePtr data,
+      media::mojom::VideoFrameInfoPtr info,
+      const gfx::Rect& content_rect,
+      mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+          callbacks) override {
+    mojo::Remote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks> release(
+        std::move(callbacks));
+    if (!data->is_read_only_shmem_region() ||
+        info->pixel_format != media::PIXEL_FORMAT_ARGB ||
+        content_rect.IsEmpty() ||
+        !gfx::Rect(info->coded_size).Contains(content_rect)) {
+      return;
+    }
+    auto mapping = data->get_read_only_shmem_region().Map();
+    const SkImageInfo layout = SkImageInfo::MakeN32(
+        info->coded_size.width(), info->coded_size.height(), kPremul_SkAlphaType,
+        info->color_space.ToSkColorSpace());
+    const size_t row_bytes = media::VideoFrame::RowBytes(
+        media::VideoFrame::Plane::kARGB, info->pixel_format,
+        info->coded_size.width());
+    if (!mapping.IsValid() || mapping.size() < layout.computeByteSize(row_bytes)) {
+      return;
+    }
+    const SkPixmap pixels(layout, mapping.data(), row_bytes);
+    SkPixmap cropped;
+    SkBitmap bitmap;
+    if (!pixels.extractSubset(&cropped, gfx::RectToSkIRect(content_rect)) ||
+        !bitmap.tryAllocPixels(cropped.info()) ||
+        !cropped.readPixels(bitmap.pixmap())) {
+      return;
+    }
+    if (release.is_bound()) {
+      release->Done();
+    }
+    bitmap.setImmutable();
+    frame_ = gfx::ImageSkia::CreateFrom1xBitmap(bitmap);
+    ++frames_captured_;
+    SchedulePaint();
+  }
+
+  void OnNewCaptureVersion(const media::CaptureVersion&) override {}
+  void OnFrameWithEmptyRegionCapture() override {}
+  void OnStopped() override { stopped_ = true; }
+  void OnLog(const std::string&) override {}
 
   raw_ptr<BrowserView> browser_;
   raw_ptr<EnvManager> manager_;
   base::RepeatingTimer timer_;
+  size_t frames_captured_ = 0;
+  viz::FrameSinkId frame_sink_;
+  gfx::Size capture_size_;
   gfx::Rect page_bounds_;
   gfx::Rect initial_bounds_;
   gfx::Point press_;
@@ -311,12 +370,12 @@ class AgentPreviewView : public views::View {
   bool moved_ = false;
   bool move_ = false;
   bool resize_ = false;
-  bool in_flight_ = false;
+  bool stopped_ = false;
   std::string target_;
   std::string manual_target_;
   gfx::ImageSkia frame_;
   base::ScopedClosureRunner capture_;
-  base::WeakPtrFactory<AgentPreviewView> capture_callbacks_{this};
+  std::unique_ptr<viz::ClientFrameSinkVideoCapturer> capturer_;
   base::WeakPtrFactory<AgentPreviewView> weak_factory_{this};
 };
 
@@ -341,6 +400,10 @@ class EnvAutomationCursorView : public views::View {
   EnvAutomationCursorView(const EnvAutomationCursorView&) = delete;
   EnvAutomationCursorView& operator=(const EnvAutomationCursorView&) = delete;
   ~EnvAutomationCursorView() override = default;
+
+  base::WeakPtr<EnvAutomationCursorView> GetWeakPtr() {
+    return weak_factory_.GetWeakPtr();
+  }
 
   int ShowAt(const gfx::PointF& target, std::string action) {
     const base::TimeTicks now = base::TimeTicks::Now();
@@ -401,97 +464,96 @@ class EnvAutomationCursorView : public views::View {
     const base::TimeDelta age = base::TimeTicks::Now() - started_;
     const gfx::PointF p = position_;
 
-    const float speed = std::sqrt(velocity_.x() * velocity_.x() +
-                                  velocity_.y() * velocity_.y());
-    if (speed > 0.15f) {
-      const gfx::PointF direction(velocity_.x() / speed,
-                                  velocity_.y() / speed);
-      for (int index = 1; index <= 3; ++index) {
-        const float fade = 1.0f - static_cast<float>(index) * 0.27f;
-        cc::PaintFlags trail;
-        trail.setAntiAlias(true);
-        trail.setStyle(cc::PaintFlags::kFill_Style);
-        trail.setColor(SkColorSetARGB(static_cast<int>(42.0f * fade),
-                                      59, 130, 246));
-        canvas->DrawCircle(
-            gfx::PointF(p.x() - direction.x() * index * 5.0f,
-                        p.y() - direction.y() * index * 5.0f),
-            2.8f - index * 0.55f, trail);
+    const auto feedback_age = age - duration_;
+    if (action_ == "click" && !feedback_age.is_negative() &&
+        feedback_age < kClickFeedbackDuration) {
+      const float progress = static_cast<float>(
+          feedback_age / kClickFeedbackDuration);
+      const float remaining = 1.0f - progress;
+      const float fade = remaining * remaining;
+      const float radius = 6.0f + 18.0f * (1.0f - fade);
+      cc::PaintFlags feedback;
+      feedback.setAntiAlias(true);
+      feedback.setColor(SkColorSetARGB(
+          static_cast<int>(15.0f * fade), 59, 130, 246));
+      for (int band = 6; band > 0; --band) {
+        canvas->DrawCircle(p, radius * (0.40f + 0.13f * band), feedback);
       }
+      const float flash = std::max(0.0f, 1.0f - progress * 3.0f);
+      feedback.setColor(SkColorSetARGB(
+          static_cast<int>(220.0f * flash), 147, 197, 253));
+      canvas->DrawCircle(p, 2.6f, feedback);
+      feedback.setStyle(cc::PaintFlags::kStroke_Style);
+      feedback.setStrokeWidth(0.8f + remaining);
+      feedback.setColor(SkColorSetARGB(
+          static_cast<int>(205.0f * fade), 37, 99, 235));
+      canvas->DrawCircle(p, radius, feedback);
     }
 
-    if (action_ == "click") {
-      const float click_progress = std::clamp(
-          static_cast<float>(age.InMillisecondsF() / 320.0), 0.0f, 1.0f);
-      if (click_progress < 1.0f) {
-        cc::PaintFlags ripple;
-        ripple.setAntiAlias(true);
-        ripple.setStyle(cc::PaintFlags::kStroke_Style);
-        ripple.setStrokeWidth(2.0f);
-        ripple.setColor(SkColorSetARGB(
-            static_cast<int>(180.0f * (1.0f - click_progress)),
-            59, 130, 246));
-        canvas->DrawCircle(p, 8.0f + click_progress * 19.0f, ripple);
-      }
+    const auto settle_age = age - duration_ - SettleDelay();
+    float angle = 0.0f;
+    if (!settle_age.is_negative() && settle_age < kSettleDuration) {
+      const float progress = static_cast<float>(settle_age / kSettleDuration);
+      const float remaining = 1.0f - progress;
+      // A small overshoot and a softer return, pivoting at the click point.
+      angle = 12.0f * remaining * remaining * std::sin(7.2f * progress);
     }
 
-    auto pointer_path = [](const gfx::PointF& origin, float dx,
-                           float dy) {
+    auto pointer_path = [](const gfx::PointF& origin, float dy) {
+      const float x = origin.x();
+      const float y = origin.y() + dy;
       SkPathBuilder path;
-      path.moveTo(origin.x() + dx, origin.y() + dy);
-      path.lineTo(origin.x() + dx + 23.0f, origin.y() + dy + 13.0f);
-      path.lineTo(origin.x() + dx + 12.0f, origin.y() + dy + 15.0f);
-      path.lineTo(origin.x() + dx + 18.0f, origin.y() + dy + 29.0f);
-      path.lineTo(origin.x() + dx + 10.0f, origin.y() + dy + 33.0f);
-      path.lineTo(origin.x() + dx + 4.0f, origin.y() + dy + 19.0f);
-      path.lineTo(origin.x() + dx - 4.0f, origin.y() + dy + 26.0f);
+      path.moveTo(x, y + 3.0f);
+      path.cubicTo(x, y + 0.3f, x + 1.5f, y - 0.7f, x + 3.8f, y + 0.9f);
+      path.lineTo(x + 18.4f, y + 11.2f);
+      path.cubicTo(x + 21.2f, y + 13.2f, x + 20.6f, y + 15.7f,
+                   x + 17.2f, y + 16.1f);
+      path.lineTo(x + 14.7f, y + 16.4f);
+      path.quadTo(x + 12.8f, y + 16.6f, x + 13.6f, y + 18.3f);
+      path.lineTo(x + 15.6f, y + 22.7f);
+      path.cubicTo(x + 17.4f, y + 26.6f, x + 11.9f, y + 29.1f,
+                   x + 10.0f, y + 25.3f);
+      path.lineTo(x + 7.6f, y + 20.2f);
+      path.quadTo(x + 6.9f, y + 18.8f, x + 5.8f, y + 20.0f);
+      path.lineTo(x + 4.8f, y + 21.1f);
+      path.cubicTo(x + 2.9f, y + 23.3f, x + 0.3f, y + 22.3f,
+                   x + 0.3f, y + 19.2f);
       path.close();
       return path.detach();
     };
 
-    cc::PaintFlags pointer_shadow;
-    pointer_shadow.setAntiAlias(true);
-    pointer_shadow.setStyle(cc::PaintFlags::kFill_Style);
-    pointer_shadow.setColor(SkColorSetARGB(90, 15, 23, 42));
-    canvas->DrawPath(pointer_path(p, 2.0f, 3.0f), pointer_shadow);
-
-    cc::PaintFlags pointer_fill;
-    pointer_fill.setAntiAlias(true);
-    pointer_fill.setStyle(cc::PaintFlags::kFill_Style);
-    pointer_fill.setColor(SK_ColorWHITE);
-    canvas->DrawPath(pointer_path(p, 0.0f, 0.0f), pointer_fill);
-
-    cc::PaintFlags pointer_outline;
-    pointer_outline.setAntiAlias(true);
-    pointer_outline.setStyle(cc::PaintFlags::kStroke_Style);
-    pointer_outline.setStrokeWidth(1.7f);
-    pointer_outline.setColor(SkColorSetARGB(245, 15, 23, 42));
-    canvas->DrawPath(pointer_path(p, 0.0f, 0.0f), pointer_outline);
-
-    cc::PaintFlags pointer_highlight;
-    pointer_highlight.setAntiAlias(true);
-    pointer_highlight.setStyle(cc::PaintFlags::kStroke_Style);
-    pointer_highlight.setStrokeWidth(1.0f);
-    pointer_highlight.setColor(SkColorSetARGB(190, 59, 130, 246));
-    canvas->DrawLine(gfx::PointF(p.x() + 3.0f, p.y() + 5.0f),
-                     gfx::PointF(p.x() + 15.0f, p.y() + 12.0f),
-                     pointer_highlight);
-
-    if (action_ == "scroll") {
-      cc::PaintFlags scroll;
-      scroll.setAntiAlias(true);
-      scroll.setStyle(cc::PaintFlags::kStroke_Style);
-      scroll.setStrokeWidth(2.0f);
-      scroll.setColor(SkColorSetARGB(190, 37, 116, 219));
-      canvas->DrawLine(gfx::PointF(p.x(), p.y() + 16.0f),
-                       gfx::PointF(p.x(), p.y() + 28.0f), scroll);
+    gfx::ScopedCanvas cursor_canvas(canvas);
+    if (angle != 0.0f) {
+      canvas->sk_canvas()->translate(p.x(), p.y());
+      canvas->sk_canvas()->rotate(angle);
+      canvas->sk_canvas()->translate(-p.x(), -p.y());
     }
+    const SkPath pointer = pointer_path(p, 0.0f);
+    cc::PaintFlags paint;
+    paint.setAntiAlias(true);
+    paint.setColor(SkColorSetARGB(65, 15, 23, 42));
+    canvas->DrawPath(pointer_path(p, 2.0f), paint);
+    paint.setColor(SkColorSetRGB(37, 99, 235));
+    canvas->DrawPath(pointer, paint);
+    paint.setStyle(cc::PaintFlags::kStroke_Style);
+    paint.setStrokeJoin(cc::PaintFlags::kRound_Join);
+    paint.setStrokeWidth(1.6f);
+    paint.setColor(SK_ColorWHITE);
+    canvas->DrawPath(pointer, paint);
   }
 
  private:
+  static constexpr auto kClickFeedbackDuration = base::Milliseconds(360);
+  static constexpr auto kSettleDuration = base::Milliseconds(390);
+
+  base::TimeDelta SettleDelay() const {
+    return action_ == "click" ? kClickFeedbackDuration : base::TimeDelta();
+  }
+
   void Animate() {
+    const auto age = base::TimeTicks::Now() - started_;
     const float raw = std::clamp(
-        static_cast<float>((base::TimeTicks::Now() - started_).InMicroseconds()) /
+        static_cast<float>(age.InMicroseconds()) /
             static_cast<float>(duration_.InMicroseconds()),
         0.0f, 1.0f);
     // Smoothstep gives the pointer acceleration at launch and deceleration at
@@ -504,12 +566,12 @@ class EnvAutomationCursorView : public views::View {
             eased * eased * target_.x(),
         inverse * inverse * from_.y() + 2.0f * inverse * eased * control_.y() +
             eased * eased * target_.y());
-    velocity_ = gfx::Vector2dF(next_position.x() - position_.x(),
-                               next_position.y() - position_.y());
     position_ = next_position;
     if (raw >= 1.0f) {
-      timer_.Stop();
       position_ = target_;
+      if (age >= duration_ + SettleDelay() + kSettleDuration) {
+        timer_.Stop();
+      }
     }
     SchedulePaint();
   }
@@ -518,7 +580,6 @@ class EnvAutomationCursorView : public views::View {
   gfx::PointF control_;
   gfx::PointF target_;
   gfx::PointF position_;
-  gfx::Vector2dF velocity_;
   std::string action_ = "move";
   base::TimeTicks started_;
   base::TimeDelta duration_ = base::Milliseconds(90);
@@ -564,6 +625,32 @@ class AssistantWebView : public views::WebView {
       if (was_blocked) {
         *was_blocked = true;
       }
+      return nullptr;
+    }
+    // Conversation links suppress the opener. Start their navigation directly
+    // in the hosting window and use the selected environment from the start.
+    if (user_gesture && target_url.is_valid() &&
+        target_url.SchemeIsHTTPOrHTTPS() && !new_contents->HasOpener()) {
+      auto* manager = EnvManager::GetForProfile(browser_->GetProfile());
+      const std::string env_id =
+          manager ? manager->active_env_id() : std::string();
+      bool opened = false;
+      if (!env_id.empty()) {
+        std::string error;
+        opened = manager->NewTab(env_id, target_url.spec(), &error,
+                                 /*background=*/false, /*target_id=*/nullptr,
+                                 browser_);
+      } else if (browser_->GetTabStripModel()) {
+        opened = chrome::AddSelectedTabWithURL(
+                     browser_, target_url, ui::PAGE_TRANSITION_LINK) != nullptr;
+      }
+      if (was_blocked) {
+        *was_blocked = !opened;
+      }
+      if (opened) {
+        on_open_.Run();
+      }
+      // The new tab has already started its own navigation.
       return nullptr;
     }
     new_contents->SetUserData(&kAssistantAuxiliaryContentsKey,
@@ -692,7 +779,7 @@ class EnvOverlayHost : public views::View,
     // the marker above both the page surface and the DSH WebContents while
     // leaving hit testing disabled.
     if (browser_view_) {
-      browser_view_->ReorderChildView(cursor_view_,
+      browser_view_->ReorderChildView(cursor_view_.get(),
                                       browser_view_->children().size());
     }
     return cursor_view_->ShowAt(PagePointToViewPoint(gfx::PointF(x, y)), action);
@@ -783,7 +870,7 @@ class EnvOverlayHost : public views::View,
     if (views::WebView* contents = browser_view_->GetActiveContentsWebView()) {
       if (content::WebContents* web_contents = contents->GetWebContents()) {
         gfx::Point origin = web_contents->GetViewBounds().origin();
-        views::View::ConvertPointFromScreen(cursor_view_, &origin);
+        views::View::ConvertPointFromScreen(cursor_view_.get(), &origin);
         return gfx::PointF(origin.x() + point.x(), origin.y() + point.y());
       }
     }
@@ -794,6 +881,15 @@ class EnvOverlayHost : public views::View,
   gfx::Rect VisibleCardBounds() const;
   gfx::Rect DockedSidebarBounds() const;
   gfx::Rect DockedConversationBounds() const;
+  gfx::Rect DockedFilePreviewBounds() const;
+  gfx::Rect MapDockRegion(const gfx::Rect& region) const;
+  struct DockRegions {
+    gfx::Size viewport;
+    gfx::Rect conversation;
+    gfx::Rect preview;
+    bool operator==(const DockRegions&) const = default;
+  };
+  void ApplyDockRegions(DockRegions regions);
   int EffectiveConversationWidth(int viewport_width) const;
   bool IsInteractivePoint(const gfx::Point& point) const;
   bool IntersectsInteractiveRegion(const gfx::Rect& rect) const;
@@ -829,7 +925,9 @@ class EnvOverlayHost : public views::View,
   raw_ptr<BrowserView> browser_view_ = nullptr;
   raw_ptr<views::View> content_area_ = nullptr;
   raw_ptr<views::WebView> web_view_ = nullptr;
-  raw_ptr<EnvAutomationCursorView> cursor_view_ = nullptr;
+  // BrowserView owns both siblings. Raising the cursor changes their deletion
+  // order, so the cursor may already be gone when this host tears down.
+  base::WeakPtr<EnvAutomationCursorView> cursor_view_;
   base::WeakPtr<AgentPreviewView> preview_view_;
   // The layer owns its environment switcher: a plain view hierarchy above the WebView, so the DSH sidebar is not
   // involved and the old native panel stays retired.
@@ -853,8 +951,10 @@ class EnvOverlayHost : public views::View,
   bool docked_left_ = false;
   bool resizing_conversation_ = false;
   int conversation_width_ = 360;
+  DockRegions dock_regions_;
   GURL url_;
   base::WeakPtrFactory<EnvOverlayHost> weak_factory_{this};
+  base::WeakPtrFactory<EnvOverlayHost> dock_regions_weak_factory_{this};
 };
 
 // A mouse press outside the layer, on the page, hides it. Registered as a pre-target handler on the browser
@@ -905,7 +1005,7 @@ EnvOverlayHost::EnvOverlayHost(content::BrowserContext* context,
     // Add the pointer before the DSH host. BrowserView paints later children
     // above earlier children, so the DSH shell remains above the marker.
     cursor_view_ = browser_view_->AddChildView(
-        std::make_unique<EnvAutomationCursorView>());
+        std::make_unique<EnvAutomationCursorView>())->GetWeakPtr();
     if (manager_) {
       preview_view_ = browser_view_->AddChildView(
           std::make_unique<AgentPreviewView>(browser_view_, manager_))->GetWeakPtr();
@@ -947,7 +1047,9 @@ EnvOverlayHost::~EnvOverlayHost() {
   if (preview_view_ && browser_view_) {
     browser_view_->RemoveChildViewT(preview_view_.get());
   }
-  HideAutomationCursor();
+  if (cursor_view_ && browser_view_) {
+    browser_view_->RemoveChildViewT(cursor_view_.get());
+  }
   Observe(nullptr);
   if (event_window_ && click_away_) {
     event_window_->RemovePreTargetHandler(click_away_.get());
@@ -994,6 +1096,10 @@ void EnvOverlayHost::DidFinishNavigation(
   if (!navigation_handle || !navigation_handle->IsInPrimaryMainFrame()) {
     return;
   }
+  if (navigation_handle->HasCommitted() && !navigation_handle->IsSameDocument()) {
+    dock_regions_weak_factory_.InvalidateWeakPtrs();
+    ApplyDockRegions({});
+  }
   SetPageBackground(docked_right_);
   resizing_conversation_ = false;
   LayoutContents();
@@ -1022,13 +1128,15 @@ gfx::Rect EnvOverlayHost::ReserveContentBounds(const gfx::Rect& bounds) {
   reserved_width_ = IsLayerShown()
       ? std::min(sidebar_width_ + kMargin * 2, std::max(0, bounds.width() - 200))
       : 0;
-  const int right_reserved =
-      IsLayerShown() && docked_right_ && fixed_right_ && FullViewportVisible()
-          ? EffectiveConversationWidth(std::max(0, bounds.width() - kMargin * 2))
-          : 0;
   if (area_changed) {
     LayoutContents();
   }
+  const int right_reserved =
+      IsLayerShown() && docked_right_ && fixed_right_ && FullViewportVisible()
+          ? std::min(DockedConversationBounds().width() +
+                         DockedFilePreviewBounds().width(),
+                     std::max(0, bounds.width() - reserved_width_ - 200))
+          : 0;
   gfx::Rect page = bounds;
   page.Inset(gfx::Insets::TLBR(0, reserved_width_, 0, right_reserved));
   if (preview_view_) {
@@ -1066,7 +1174,28 @@ int EnvOverlayHost::EffectiveConversationWidth(int viewport_width) const {
                   std::max(0, viewport_width - sidebar_width_ - 200));
 }
 
+gfx::Rect EnvOverlayHost::MapDockRegion(const gfx::Rect& region) const {
+  if (!web_view_ || region.IsEmpty() || dock_regions_.viewport.IsEmpty()) {
+    return {};
+  }
+  // Renderer measurements are in CSS pixels. The View targeter uses DIP.
+  const gfx::Rect bounds = web_view_->bounds();
+  gfx::Rect rect = gfx::ScaleToRoundedRect(
+      region, static_cast<float>(bounds.width()) / dock_regions_.viewport.width(),
+      static_cast<float>(bounds.height()) / dock_regions_.viewport.height());
+  rect.Offset(bounds.OffsetFromOrigin());
+  rect.Intersect(bounds);
+  return rect;
+}
+
+gfx::Rect EnvOverlayHost::DockedFilePreviewBounds() const {
+  return MapDockRegion(dock_regions_.preview);
+}
+
 gfx::Rect EnvOverlayHost::DockedConversationBounds() const {
+  if (!dock_regions_.viewport.IsEmpty()) {
+    return MapDockRegion(dock_regions_.conversation);
+  }
   if (!web_view_) {
     return gfx::Rect();
   }
@@ -1077,29 +1206,20 @@ gfx::Rect EnvOverlayHost::DockedConversationBounds() const {
 }
 
 bool EnvOverlayHost::IsInteractivePoint(const gfx::Point& point) const {
-  // First-run and permission dialogs are rendered by the same DSH
-  // WebContents, including in the middle column. Keep the whole surface
-  // interactive while either modal state is visible so the native event
-  // filter cannot send checkbox or approval clicks to the page underneath.
-  if ((bootstrap_visible_ || modal_visible_ || resizing_conversation_) &&
-      web_view_) {
-    return web_view_->bounds().Contains(point);
-  }
-  if (docked_right_ && FullViewportVisible()) {
-    return DockedSidebarBounds().Contains(point) ||
-           DockedConversationBounds().Contains(point);
-  }
-  return VisibleCardBounds().Contains(point);
+  return IntersectsInteractiveRegion(gfx::Rect(point, gfx::Size(1, 1)));
 }
 
 bool EnvOverlayHost::IntersectsInteractiveRegion(const gfx::Rect& rect) const {
+  // Login and permission dialogs can cover the transparent middle. The
+  // conversation divider also needs input across it during a live drag.
   if ((bootstrap_visible_ || modal_visible_ || resizing_conversation_) &&
       web_view_) {
     return web_view_->bounds().Intersects(rect);
   }
   if (docked_right_ && FullViewportVisible()) {
     return DockedSidebarBounds().Intersects(rect) ||
-           DockedConversationBounds().Intersects(rect);
+           DockedConversationBounds().Intersects(rect) ||
+           DockedFilePreviewBounds().Intersects(rect);
   }
   return VisibleCardBounds().Intersects(rect);
 }
@@ -1199,6 +1319,7 @@ void EnvOverlayHost::OnPaint(gfx::Canvas* canvas) {
     // surfaces and shadow inside these two native regions.
     canvas->DrawRect(gfx::RectF(DockedSidebarBounds()), flags);
     canvas->DrawRect(gfx::RectF(DockedConversationBounds()), flags);
+    canvas->DrawRect(gfx::RectF(DockedFilePreviewBounds()), flags);
     return;
   }
   SkPathBuilder builder;
@@ -1253,6 +1374,36 @@ void EnvOverlayHost::OnDidAddMessageToConsole(
   }
   const auto& value = parsed->GetDict();
   const std::string* action = value.FindString("action");
+  if (action && *action == "dock-regions") {
+    const int width = value.FindInt("viewport_width").value_or(0);
+    const int height = value.FindInt("viewport_height").value_or(0);
+    DockRegions regions;
+    if (width > 0 && height > 0) {
+      regions.viewport = gfx::Size(width, height);
+      const auto read_rect = [&value, width, height](const char* key) {
+        const auto* list = value.FindList(key);
+        if (!list || list->size() != 4) {
+          return gfx::Rect();
+        }
+        const int x = (*list)[0].GetIfInt().value_or(-1);
+        const int y = (*list)[1].GetIfInt().value_or(-1);
+        const int right = (*list)[2].GetIfInt().value_or(-1);
+        const int bottom = (*list)[3].GetIfInt().value_or(-1);
+        if (x < 0 || y < 0 || right <= x || bottom <= y ||
+            right > width || bottom > height) {
+          return gfx::Rect();
+        }
+        return gfx::Rect(x, y, right - x, bottom - y);
+      };
+      regions.conversation = read_rect("conversation");
+      regions.preview = read_rect("preview");
+    }
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&EnvOverlayHost::ApplyDockRegions,
+                                  dock_regions_weak_factory_.GetWeakPtr(),
+                                  regions));
+    return;
+  }
   if (!action || (*action != "ready" && *action != "collapse" &&
                   *action != "expand" && *action != "dock" &&
                   *action != "undock" && *action != "dock-mode" &&
@@ -1272,6 +1423,21 @@ void EnvOverlayHost::OnDidAddMessageToConsole(
                                fixed_right, docked_left,
                                value.FindBool("shell_ready").value_or(false),
                                value.FindBool("modal_visible").value_or(false)));
+}
+
+void EnvOverlayHost::ApplyDockRegions(DockRegions regions) {
+  if (regions == dock_regions_) {
+    return;
+  }
+  const int old_width = DockedConversationBounds().width() +
+                        DockedFilePreviewBounds().width();
+  dock_regions_ = regions;
+  const int new_width = DockedConversationBounds().width() +
+                        DockedFilePreviewBounds().width();
+  if (fixed_right_ && browser_view_ && old_width != new_width) {
+    browser_view_->InvalidateLayout();
+  }
+  SchedulePaint();
 }
 
 void EnvOverlayHost::ApplyPageAction(std::string action, int sidebar_width,
