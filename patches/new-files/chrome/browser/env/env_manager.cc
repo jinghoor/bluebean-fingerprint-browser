@@ -1257,9 +1257,7 @@ void EnvManager::AttachToStrip(TabStripModel* strip) {
   if (!strip || observed_strip_ == strip) {
     return;
   }
-  // Browser::OnTabInsertedAt also runs for the assistant's authorization
-  // popup. Do not replace the main window's observation with a short-lived
-  // login strip (it is destroyed on cancel and would leave a dangling pointer).
+  // Keep the main window's observation during assistant authorization.
   for (int i = 0; i < strip->count(); ++i) {
     if (IsAssistantAuxiliaryWebContents(strip->GetWebContentsAt(i))) {
       return;
@@ -1267,10 +1265,27 @@ void EnvManager::AttachToStrip(TabStripModel* strip) {
   }
   if (observed_strip_) {
     observed_strip_->RemoveObserver(this);
+    ClearObservedStrip();
   }
   observed_strip_ = strip;
   observed_strip_->AddObserver(this);
   LOG(ERROR) << "ENVMGR: observing the tab strip for new tabs";
+}
+
+void EnvManager::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
+  // The profile outlives individual windows. ModelDestroyed has already
+  // unregistered us, so never call RemoveObserver on the dying model.
+  if (observed_strip_ == tab_strip_model) {
+    ClearObservedStrip();
+  }
+}
+
+void EnvManager::ClearObservedStrip() {
+  observed_strip_ = nullptr;
+  // A posted AdoptTabs task can run after the window closes or changes.
+  // Its WebContents pointers only belonged to the previous strip.
+  pending_adopt_env_.clear();
+  pending_adopt_active_.clear();
 }
 
 void EnvManager::OnTabStripModelChanged(
@@ -1282,7 +1297,8 @@ void EnvManager::OnTabStripModelChanged(
   if (change.type() != TabStripModelChange::kSelectionOnly) {
     observers_.Notify(&Observer::OnTabsChanged);
   }
-  if (change.type() != TabStripModelChange::kInserted ||
+  if (tab_strip_model != observed_strip_ ||
+      change.type() != TabStripModelChange::kInserted ||
       active_env_id_.empty()) {
     return;
   }
@@ -1322,6 +1338,9 @@ void EnvManager::AdoptTabs() {
     return;
   }
   for (const auto& [tab, env_at_insert] : pending) {
+    if (strip != observed_strip_) {
+      return;
+    }
     content::WebContents* contents = tab;
     const std::string env_id = env_at_insert;
     const EnvProfile* spec = env_id.empty() ? nullptr : FindEnv(env_id);

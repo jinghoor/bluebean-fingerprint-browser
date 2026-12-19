@@ -182,6 +182,7 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
       TabStripModel* tab_strip_model,
       const TabStripModelChange& change,
       const TabStripSelectionChange& selection) override;
+  void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
 
   // Snapshot for the command channel / CLI, as JSON.
   base::ListValue LiveTabsJson(const std::string& env_id) const;
@@ -274,6 +275,9 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   void RefreshAgentPageActivity();
   void HandleCommand(const std::string& json, std::string* result);
 
+  // Called after the observer has been unregistered, on switch or destruction.
+  void ClearObservedStrip();
+
   // Moves tabs that landed in the default partition into the active
   // environment. Runs as a posted task: it replaces tabs, which cannot be done
   // from inside the insertion notification.
@@ -323,7 +327,7 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   base::RepeatingClosure panel_request_handler_;
   PanelVisibilityHandler panel_visibility_handler_;
   SessionRequestHandler session_request_handler_;
-  raw_ptr<TabStripModel> observed_strip_;
+  raw_ptr<TabStripModel> observed_strip_ = nullptr;
   // The environment each pending tab should be adopted into, captured when the tab
   // was inserted: reading active_env_id_ later let a quick environment switch
   // relabel a page into the wrong environment.

@@ -1,9 +1,9 @@
-"""Exercise the native Agent cursor through the real browser automation socket.
+"""Exercise the native Agent cursor and window lifecycle in the real browser.
 
-The browser is created on a disposable private Windows desktop.  The assertion is
-deliberately compositor-side: a cursor request must be accepted by the native
-overlay and produce an ENVCURSOR trace without changing the page or requiring a
-renderer script.
+Use a disposable private Windows desktop. Set BLUEBEAN_TEST_CHROME to the
+compiled browser. BLUEBEAN_TEST_WINDOW_CYCLES=N runs only the window regression
+N times. The full test also covers closing a temporary window and continuing
+Agent work in the original one.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 import env_cli
 from browser_backend import BrowserBackend
 from _browser_launch import compatible_browser_argv
+from _env_driver import Cdp
 
 OUT = Path(os.environ.get("BLUEBEAN_TEST_OUT", ROOT / ".work" / "cursor-native")) / (
     "native-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6])
@@ -187,6 +189,55 @@ def close_browser():
     report["checks"].append("clean_browser_shutdown")
 
 
+def exercise_window_lifecycle(primary, cycles):
+    """Close the last observed strip, then insert tabs from the Agent and UI."""
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with direct.open(f"http://127.0.0.1:{cdp_port}/json/version", timeout=5) as response:
+        endpoint = json.load(response)["webSocketDebuggerUrl"]
+    with Cdp(endpoint) as browser:
+        def call(method, **params):
+            reply = browser.send(method, params, timeout=5)
+            assert "result" in reply, (method, reply)
+            return reply["result"]
+
+        def window(target):
+            return call("Browser.getWindowForTarget", targetId=target)["windowId"]
+
+        def close(target):
+            assert call("Target.closeTarget", targetId=target)["success"]
+            wait(lambda: all(t["targetId"] != target for t in
+                             call("Target.getTargets")["targetInfos"]), timeout=5)
+
+        def open_and_close_window():
+            child = call("Target.createTarget", url="about:blank", newWindow=True)["targetId"]
+            child_window = window(child)
+            assert child_window != original
+            close(child)
+            # The target can disappear before its window and strip are destroyed.
+            def destroyed():
+                reply = browser.send("Browser.getWindowBounds", {"windowId": child_window})
+                return reply.get("error", {}).get("message") == "Browser window not found"
+
+            wait(destroyed, timeout=5)
+            report["windows_closed"] += 1
+
+        original = window(primary)
+        report["window_cycles"] = report["windows_closed"] = 0
+        for i in range(cycles):
+            open_and_close_window()
+            if i % 2:
+                open_and_close_window()
+            added = command({"command": "newtab", "env_id": "cursor-env",
+                             "url": workbench_url, "background": True})["target_id"]
+            assert window(added) == window(primary) == original
+            close(added)
+            assert window(primary) == original
+            report["window_cycles"] += 1
+        assert not list(PROFILE.rglob("*.dmp")), "unexpected Crashpad report"
+        assert send_cursor("move", 260, 180).get("ok"), "agent stopped responding"
+        report["checks"].append("reopen_window_and_agent_tab_after_strip_destruction")
+
+
 report = {"passed": False, "checks": [], "scope": "private desktop, disposable profile"}
 try:
     assert kernel.CreateProcessW(
@@ -199,6 +250,12 @@ try:
     command({"command": "panel"})
     wait(lambda: "layer=1" in command({"command": "overlay", "query": True}).get("geometry", ""))
     report["checks"].append("native_overlay_mounted")
+    cycles = int(os.environ.get("BLUEBEAN_TEST_WINDOW_CYCLES", "0"))
+    if cycles > 0:
+        exercise_window_lifecycle(selected, cycles)
+        close_browser()
+        report["passed"] = True
+        sys.exit(0)
     scenario = os.environ.get("BLUEBEAN_TEST_CLOSE")
     if scenario:
         assert scenario in ("unused", "moving", "idle", "hidden")
@@ -373,9 +430,17 @@ try:
     activity_file.unlink()
     wait(lambda: "preview_visible=0" in preview_geometry(), timeout=4)
     report["checks"].append("background_preview_refreshes_while_scrolling_and_hides_when_idle")
+    exercise_window_lifecycle(selected, 2)
     close_browser()
     report["passed"] = True
 finally:
+    if not report["passed"] and pi.hProcess:
+        report["crash_dumps"] = len(list(PROFILE.rglob("*.dmp")))
+        if kernel.WaitForSingleObject(pi.hProcess, 0) == 0:
+            kernel.GetExitCodeProcess.argtypes = [w.HANDLE, c.POINTER(w.DWORD)]
+            exit_code = w.DWORD()
+            if kernel.GetExitCodeProcess(pi.hProcess, c.byref(exit_code)):
+                report["exit_code"] = hex(exit_code.value)
     (OUT / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({"report": str(OUT / "report.json"), **report}, ensure_ascii=True), flush=True)
     if pi.hProcess:

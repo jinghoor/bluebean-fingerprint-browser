@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.3 window crash fix - 2026-12-19
+
+- Fix a browser crash when opening another window or adding a tab after closing a secondary window, including during an Agent task.
+- Discard pending tab adoption work when its source window closes or the environment manager starts observing a different window.
+- Exercise both paths on a private desktop and verify that the original browser window still accepts Agent commands.
+
 ## 1.1.3 - 2026-12-13
 
 - Add an opt-in visual frame to page observations and deliver it as an image alongside the matching DOM result.
