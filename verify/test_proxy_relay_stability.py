@@ -1,6 +1,7 @@
 """Loopback-only relay regressions; never use real profiles or proxy credentials."""
 import asyncio
 import contextlib
+import gc
 import time
 import unittest
 
@@ -166,6 +167,49 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 await writer.wait_closed()
         await asyncio.gather(*(transfer(i) for i in range(16)))
 
+    async def test_live_handlers_survive_collection_and_release_after_close(self):
+        async def echo(reader, writer):
+            await self.socks_handshake(reader, writer)
+            while chunk := await reader.read(65536):
+                writer.write(chunk)
+                await writer.drain()
+
+        relay = await self.upstream(echo)
+        clients = []
+        errors = []
+        relay._loop.call_soon_threadsafe(relay._loop.set_exception_handler,
+                                         lambda loop, context: errors.append(context["message"]))
+
+        async def exchange(index, reader, writer):
+            block = bytes([index]) * (512 * 1024 + index)
+            writer.write(block)
+            await writer.drain()
+            writer.write_eof()
+            self.assertEqual(await reader.read(), block)
+
+        async def collect():
+            for _ in range(4):
+                await asyncio.sleep(0)
+                await asyncio.to_thread(gc.collect)
+
+        try:
+            for _ in range(12):
+                reader, writer, reply = await self.socks_client(relay)
+                self.assertEqual(reply[1], 0)
+                clients.append((reader, writer))
+            self.assertEqual(len(relay._handlers), len(clients))
+            await asyncio.wait_for(asyncio.gather(
+                collect(), *(exchange(i, *pair) for i, pair in enumerate(clients))), 10)
+        finally:
+            for _, writer in clients:
+                writer.close()
+            await asyncio.gather(*(writer.wait_closed() for _, writer in clients), return_exceptions=True)
+        deadline = time.monotonic() + 2
+        while relay._handlers and time.monotonic() < deadline:
+            await asyncio.sleep(.01)
+        self.assertFalse(relay._handlers, "finished connections must not accumulate")
+        self.assertEqual(errors, [])
+
     async def test_shutdown_closes_active_tunnels_and_incomplete_handshakes(self):
         async def proxy(reader, writer):
             await self.socks_handshake(reader, writer)
@@ -182,6 +226,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.perf_counter() - started, 3)
         self.assertFalse(relay._thread.is_alive())
         self.assertTrue(relay._loop.is_closed())
+        self.assertFalse(relay._handlers)
         self.assertEqual(relay._port, 0)
         for r, w in [(reader, writer), (idle_r, idle_w)]:
             self.assertEqual(await asyncio.wait_for(r.read(), 1), b'')

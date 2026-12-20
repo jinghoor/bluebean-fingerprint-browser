@@ -15,25 +15,42 @@ function resolveContext(item) {
   let root = document;
   const parents = [];
   for (const [kind, selector, token] of contextSteps(item)) {
-    const host = root.querySelector(selector);
+    const hosts = root.querySelectorAll(selector);
+    if (hosts.length > 1) return {reason:'ambiguous_context', stale_target:true};
+    const host = hosts[0];
     if (!host) return {reason:'context_missing'};
     parents.push({root, host, kind});
     root = kind === 'frame' ? host.contentDocument : host.shadowRoot;
     if (!root) return {reason:kind === 'frame' ? 'frame_unavailable' : 'shadow_root_unavailable'};
-    if (kind === 'frame' && token && String(root.defaultView.performance.timeOrigin) !== token)
+    if (kind === 'frame' && (!root.defaultView || (token && String(root.defaultView.performance.timeOrigin) !== token)))
       return {reason:'frame_document_changed', stale_document:true};
   }
   return {root, parents};
 }
 """
 
-NAME_JS = r"""
-function clean(value) { return String(value || '').trim().replace(/\s+/g,' '); }
+SENSITIVE_JS = r"""
 function sensitiveControl(el) {
   return el.matches('input[type=password],input[type=file]') ||
     /(?:^|\s)(?:one-time-code|current-password|new-password|cc-number|cc-csc)(?:\s|$)/i
       .test(el.getAttribute('autocomplete') || '');
 }
+// A grouped card may include an editable OTP element whose text is visible
+// in its parent's innerText. Never include it via a wider selector.
+function sensitiveText(el) {
+  if (sensitiveControl(el)) return true;
+  const parent = el.parentElement?.closest('[autocomplete]');
+  if (parent && sensitiveControl(parent)) return true;
+  if (el.childElementCount) {
+    for (const item of el.querySelectorAll('[autocomplete]:not(input)'))
+      if (sensitiveControl(item)) return true;
+  }
+  return false;
+}
+"""
+
+NAME_JS = SENSITIVE_JS + r"""
+function clean(value) { return String(value || '').trim().replace(/\s+/g,' '); }
 function labelControl(el) {
   const field = el.localName === 'label' ? el.control : null;
   return field && field.matches('input[type=radio],input[type=checkbox]') ? field : null;
@@ -87,10 +104,34 @@ function accessibleName(el) {
   }
   return clean(el.getAttribute('title') || el.getAttribute('name') || el.id);
 }
+function actionIdentity(el) {
+  // Display strings in tool output are abbreviated. Compare the complete
+  // destination (including <base> changes) and the actual submit operation.
+  const href = el.getAttribute('href');
+  const submit = !!el.form && el.matches('button,input') && ['submit','image'].includes(el.type);
+  const id = el.getAttribute('data-id'), key = el.getAttribute('data-key');
+  const test = el.getAttribute('data-testid'), action = el.getAttribute('data-action');
+  if (href === null && !submit && id === null && key === null && test === null && action === null) return '';
+  const form = submit && el.form;
+  return JSON.stringify([id,key,test,action,href,href !== null && (typeof el.href === 'string' ? el.href : el.baseURI),
+    href !== null && el.getAttribute('target'), href !== null && el.getAttribute('download'),form && form.getAttribute('id'),
+    submit && (el.formNoValidate || form.hasAttribute('novalidate')),
+    ...['action','method','target','enctype'].map(attr=>submit &&
+      (el.getAttribute('form'+attr) ?? (form && form.getAttribute(attr)))),
+    submit && el.baseURI,submit && el.value]);
+}
 function matchesIdentity(el, identity) {
   if (!identity) return true;
-  if (!el || el.localName !== identity.tag || accessibleName(labelControl(el) || el).slice(0,60) !== identity.name ||
-      (el.getAttribute('href') || '').slice(0,80) !== identity.href) return false;
+  if (!el || el.localName !== identity.tag || identity.oversize) return false;
+  if (identity.page_url && location.href !== identity.page_url) return false;
+  if (identity.frame_url && el.ownerDocument.URL !== identity.frame_url) return false;
+  if ('original_value' in identity && el.value !== identity.original_value) return false;
+  const label = accessibleName(labelControl(el) || el);
+  if ('destination' in identity) {
+    if (label !== (identity.full_name ?? identity.name) ||
+        actionIdentity(el) !== identity.destination) return false;
+  } else if (label.slice(0,60) !== identity.name ||
+             (el.getAttribute('href') || '').slice(0,80) !== identity.href) return false;
   if ('input_type' in identity && el.getAttribute('type') !== identity.input_type) return false;
   if ('field_name' in identity && el.getAttribute('name') !== identity.field_name) return false;
   if ('aria_role' in identity && el.getAttribute('role') !== identity.aria_role) return false;
@@ -103,14 +144,31 @@ function matchesIdentity(el, identity) {
 function rowInfo(el) {
   // Repeated action names in tables/lists need both a human-readable hint and
   // a guard against virtualizers recycling the same DOM slot for a new record.
-  const row = el.closest('tr,[role=row],[data-row-key],[data-row-id],li,[role=listitem]');
+  const row = el.closest('tr,[role=row],[data-row-key],[data-row-id],li,[role=listitem],'+
+    'article[data-id],[role=article][data-id],[data-record-id],[data-item-id]') ||
+    el.parentElement?.closest('[data-id],[data-key],article');
   if (!row) return {key:null, hint:''};
-  const cell = row.querySelector('[role=rowheader],th,td,[role=gridcell],[role=cell],h2,h3,h4');
+  // A leading checkbox or actions column is not the record label.
+  let cell = row.querySelector('[role=rowheader],th[scope=row]');
+  if (!cell) {
+    for (const candidate of row.querySelectorAll('th,td,[role=gridcell],[role=cell],h2,h3,h4')) {
+      if (!candidate.contains(el) && candidate.getClientRects().length && clean(candidate.innerText)) {
+        cell = candidate;
+        break;
+      }
+    }
+  }
   const hint = clean(row.getAttribute('aria-label') || cell?.innerText ||
-    Array.from(row.childNodes).find(n => n.nodeType === 3 && clean(n.nodeValue))?.nodeValue);
+    Array.from(row.childNodes).find(n => n.nodeType === 3 && clean(n.nodeValue))?.nodeValue ||
+    Array.from(row.querySelectorAll('span,strong,b,p,h1,h5,h6,[data-title],[role=heading]')).find(n =>
+      !n.contains(el) && !el.contains(n) &&
+      !n.closest('button,[role=button],[role=link],[aria-hidden=true],[hidden],[contenteditable=true]') &&
+      n.getClientRects().length && clean(n.innerText))?.innerText);
   const key = row.getAttribute('data-row-key') || row.getAttribute('data-row-id') ||
+    row.getAttribute('data-record-id') || row.getAttribute('data-item-id') ||
+    row.getAttribute('data-id') || row.getAttribute('data-key') ||
     row.getAttribute('aria-rowindex') || row.id || '';
-  return {key:JSON.stringify([key,hint.slice(0,160)]),hint:(hint || key).slice(0,80)};
+  return {key:JSON.stringify([key,hint]),hint:(hint || key).slice(0,80)};
 }
 function checkState(el) {
   if (!el) return null;
@@ -165,10 +223,14 @@ function pickPoint(el, root, ctx, rect, alternatives) {
     const hit = container.elementFromPoint(x,y);
     if (hit === target) return true;
     if (!hit || !target.contains(hit)) return false;
-    // A label may also contain terms/help links. A hit inside that link
-    // activates it instead of the associated form control.
-    if (target.localName === 'label' && hit !== target.control &&
-        hit.closest('a[href],button,[role=button],[role=link],input,select,textarea')) return false;
+    // A clickable card can contain a different button or link. Try another
+    // point on the card. A label's own checkbox/radio is the same action.
+    if (target.localName === 'label' && hit === target.control) return true;
+    for (let n = hit; n && n !== target; n = n.parentElement) {
+      if (n.matches('a[href],button,input,select,textarea,summary,[role=button],[role=link],'+
+          '[role=checkbox],[role=radio],[role=switch],[role=menuitem],[role=option],'+
+          '[contenteditable=true],[contenteditable=""],[onclick],label[for]')) return false;
+    }
     return true;
   }
   function hits(x, y) {
@@ -191,7 +253,10 @@ function pickPoint(el, root, ctx, rect, alternatives) {
 
 def element_expression(selector: str, item: dict, body: str) -> str:
     scope = {key: item[key] for key in ('context_path', 'frame_path', 'shadow_path') if item.get(key)}
+    lookup = ("const bbLocatorMatches=root.querySelectorAll(" + json.dumps(selector) + ");"
+              "if(bbLocatorMatches.length!==1) return null; const el=bbLocatorMatches[0];"
+              if item.get('selector') else "const el=root.querySelector(" + json.dumps(selector) + ");")
     return ("(() => {" + CONTEXT_JS +
             "const {root, parents} = resolveContext(" + json.dumps(scope) + ");"
-            "if(!root) return null; const el=root.querySelector(" + json.dumps(selector) + ");"
+            "if(!root) return null; " + lookup +
             "if(!el) return null; " + body + " })()")

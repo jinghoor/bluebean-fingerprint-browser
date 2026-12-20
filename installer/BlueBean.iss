@@ -8,7 +8,7 @@
   #error PermissionHelper must point to the native sandbox ACL helper.
 #endif
 #ifndef ProductVersion
-  #define ProductVersion "1.1.3"
+  #define ProductVersion "1.1.4"
 #endif
 
 [Setup]

@@ -8,6 +8,7 @@
 #include "chrome/browser/env/env_overlay.h"
 
 #include <optional>
+#include <set>
 #include <utility>
 
 #include "base/json/json_reader.h"
@@ -241,6 +242,60 @@ void AutomationServer::HandleLine(const std::string& line) {
   const std::string* token = request.FindString("token");
   if (!token || *token != token_) {
     LOG(ERROR) << "ENVAUTO: rejected a request with a bad token";
+    return;
+  }
+  if (request.contains("tab_catalog")) {
+    // Never accept a mixed command or let an empty filter enumerate all
+    // environments. This path only reads the current browser tab strips.
+    const auto* requested = request.FindList("tab_catalog");
+    std::set<std::string> owners;
+    base::DictValue reply;
+    auto* manager = EnvManager::GetForProfile(profile_);
+    if (manager && request.size() == 2 && requested && !requested->empty() &&
+        requested->size() <= 32) {
+      for (const auto& value : *requested) {
+        const auto* owner = value.GetIfString();
+        if (!owner || owner->empty() || owner->size() > 512 ||
+            !owners.insert(*owner).second) {
+          owners.clear();
+          break;
+        }
+      }
+    }
+    if (owners.empty()) {
+      reply.Set("ok", false);
+      reply.Set("error", "invalid tab catalog request");
+    } else {
+      auto live = manager->CollectTabsForOwners(owners);
+      base::ListValue rows;
+      size_t size = 0;
+      for (const auto& owner : owners) {
+        base::DictValue row;
+        row.Set("env_id", owner);
+        auto& tabs = live[owner];
+        if (!manager->FindEnv(owner)) {
+          tabs.clear();
+        }
+        for (const auto& tab : tabs) {
+          const auto& item = tab.GetDict();
+          size += item.FindString("url")->size() +
+                  item.FindString("title")->size() + 192;
+        }
+        row.Set("tabs", std::move(tabs));
+        rows.Append(std::move(row));
+      }
+      // Do not truncate URLs or lists. Partial results could turn a real
+      // selection ambiguity into an unintended write to the wrong page.
+      if (size > 512 * 1024) {
+        reply.Set("ok", false);
+        reply.Set("error", "tab catalog too large");
+      } else {
+        reply.Set("ok", true);
+        reply.Set("tab_catalog_version", 1);
+        reply.Set("envs", std::move(rows));
+      }
+    }
+    SendReply(reply);
     return;
   }
   if (const auto* control = request.FindDict("extensions")) {

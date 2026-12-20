@@ -48,6 +48,46 @@ def run(backend, selected, background, out, source, samples, report):
         assert invalid['ok'] is False
         report['checks'].extend(['concurrent_exact_status', 'reject_mixed_request'])
 
+    catalog_ready = state.get('tab_catalog_version') == 1 and hasattr(backend, 'tab_catalog')
+    report['native_catalog'] = catalog_ready
+    if catalog_ready:
+        for query in ([], [ENV, ENV], [ENV, ''], [ENV] * 33, 'invalid'):
+            assert not backend._kernel_request(
+                {'tab_catalog': query}, timeout=2, expected_port=backend.tab_status_port)['ok']
+        reply = backend._kernel_request(
+            {'tab_catalog': [ENV], 'ops': []}, timeout=2, expected_port=backend.tab_status_port)
+        assert reply['ok'] is False
+        scoped = backend.tab_catalog(['not-open', ENV])
+        assert scoped['not-open'] == [] and set(scoped) == {ENV, 'not-open'}
+        report['checks'].append('bounded_read_only_native_catalog')
+        burst = int(os.environ.get('BLUEBEAN_TEST_STATUS_BURST', '0'))
+        if burst:
+            assert 1 <= burst <= 4000
+            latencies = []
+            started = time.perf_counter()
+            for i in range(burst):
+                before = time.perf_counter()
+                if i % 7:
+                    status(i)
+                else:
+                    rows = backend.tab_catalog([ENV])[ENV]
+                    assert [t['target_id'] for t in rows if t['selected']] == [selected]
+                    assert any(t['target_id'] == background for t in rows)
+                latencies.append(1000 * (time.perf_counter() - before))
+            assert backend.tab_status_port and time.monotonic() >= backend._catalog_retry_after
+            report['status_burst'] = {'requests': burst, 'seconds': round(time.perf_counter()-started, 3),
+                                      'median_ms': round(statistics.median(latencies), 3),
+                                      'max_ms': round(max(latencies), 3)}
+            report['checks'].append('sustained_ownership_and_selection')
+
+    def check_pages(active, closed=False):
+        owner, tabs = bridge._session_pages('fixture-chat', [ENV])[ENV]
+        assert owner == ENV
+        current = {t['target_id']: t['selected'] for t in tabs}
+        assert current[active] and sum(current.values()) == 1
+        assert (background in current) != closed
+        assert selected in current
+
     timing = {'list': [], 'ownership': []}
 
     def trace(fn, key):
@@ -76,12 +116,35 @@ def run(backend, selected, background, out, source, samples, report):
             cmd = [os.environ.get('BLUEBEAN_TEST_NODE', 'node'),
                    Path(__file__).with_suffix('.cjs'), source / 'lan_plugin/index.js',
                    selected, background, mode]
-            proc = subprocess.run(cmd, capture_output=True, timeout=120,
+            # One process runs the warmup and all repetitions. Legacy bridges
+            # send every grid cell separately, which can take minutes in total.
+            deadline = 120
+            if mode.startswith('cells_'):
+                deadline = max(deadline, 30 * (1 + cells))
+            proc = subprocess.run(cmd, capture_output=True, timeout=deadline,
                                   creationflags=subprocess.CREATE_NO_WINDOW)
             if proc.returncode:
                 raise AssertionError(proc.stderr.decode(errors='replace')[-1200:])
             return json.loads(proc.stdout)
 
+        count = int(os.environ.get('BLUEBEAN_TEST_CONTROL_BENCH', '0'))
+        if count:
+            assert 0 < count <= 150
+            check_pages(selected)
+            elapsed = []
+            for _ in range(count):
+                then = time.perf_counter()
+                check_pages(selected)
+                elapsed.append(round(1000 * (time.perf_counter() - then), 3))
+            report['catalog_ms'] = elapsed
+            report['ping_ms'] = invoke('ping_bench')['samples']
+            assert len(report['ping_ms']) == count
+            report['checks'].append('scoped_ping_includes_exact_tabs')
+            report['implicit_ms'] = invoke('implicit_bench')['samples']
+            assert len(report['implicit_ms']) == count
+            if catalog_ready:
+                assert not timing['list'], 'catalog fell back to the file channel'
+            report['checks'].append('repeated_implicit_target_accuracy')
         measurements = []
         for i in range(samples + 1):
             clients[background].evaluate("reset('form')")
@@ -114,6 +177,38 @@ def run(backend, selected, background, out, source, samples, report):
             assert clients[selected].evaluate('eventsSeen') == [[TEXT, True, True]]
             report['checks'].append('selected_form_with_cursor')
             assert not bridge.page_activity('fixture-chat')
+            if hasattr(lan_bridge, 'BrowserJobs'):
+                clients[background].evaluate("reset('form')")
+                stopped = invoke('lifecycle')
+                report['checks'].extend(stopped['checks'])
+                report['cancel_ms'] = round(stopped['stop_ms'], 3)
+                assert clients[background].evaluate('eventsSeen') == [['', False, True]]
+                assert clients[selected].evaluate('eventsSeen') == [[TEXT, True, True]]
+                assert not bridge.page_activity('fixture-chat')
+            cells = int(os.environ.get('BLUEBEAN_TEST_CONTROL_FIELDS', 0))
+            if cells:
+                assert 0 < cells <= 40
+                grids = [(60, 6)]
+                if os.environ.get('BLUEBEAN_TEST_CONTROL_GRID') == '1':
+                    grids.append((100, 16))
+                for rows, columns in grids:
+                    clients[background].evaluate("""
+                      root.innerHTML = Array.from({length:ROWS},(_,i)=>
+                        '<article id=r'+i+'>'+Array.from({length:COLS},(_,j)=>
+                          '<span class=c'+j+'>'+i+'-'+j+'</span>').join('')+'</article>').join('');
+                      void root.offsetHeight
+                    """.replace('ROWS', str(rows)).replace('COLS', str(columns)))
+                    modes = ['batch'] if hasattr(backend, '_READ_FIELDS_JS') else ['classic']
+                    if modes == ['batch'] and os.environ.get('BLUEBEAN_TEST_CONTROL_WINDOWS') == '1':
+                        modes.append('classic')
+                    for mode in modes:
+                        metric = invoke(f'cells_{mode}_{rows}_{columns}')
+                        assert len(metric['samples']) == cells and metric['cells'] == rows * columns
+                        name = 'extract' if columns == 6 else 'grid'
+                        if mode == 'classic' and len(modes) > 1:
+                            name += '_windows'
+                        report[name] = metric
+                        report['checks'].append(f'{mode}_read_{rows * columns}_cells')
         if fast:
             def confirm(tab, selected_state):
                 until = time.monotonic() + 4
@@ -130,12 +225,14 @@ def run(backend, selected, background, out, source, samples, report):
                 browser.send('Target.activateTarget', {'targetId': background})
                 confirm(background, True)
                 confirm(selected, False)
+                check_pages(background)
                 browser.send('Target.activateTarget', {'targetId': selected})
                 confirm(background, False)
                 clients.pop(background).close()
                 assert browser.send('Target.closeTarget', {'targetId': background})['result']['success']
                 confirm(background, None)
                 confirm(selected, True)
+                check_pages(selected, closed=True)
             report['checks'].append('native_activation_and_close')
     finally:
         server.shutdown()

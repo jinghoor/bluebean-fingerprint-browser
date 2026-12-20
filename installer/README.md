@@ -47,9 +47,14 @@ Cookie、浏览器配置、DSH 用户 profile、开发凭据，以及仍会自�
 在开发机准备当前 Chromium 构建、Python 运行时和上文所列依赖以及 Inno Setup。
 运行 `python build-installer.py`。通过 `BLUEBEAN_ISCC` 可以指定 `ISCC.exe`，默认位置为
 `build/tools/InnoSetup/ISCC.exe`。构建结果保存在带时间戳的 `build/installers` 目录。
-已有完整安装但 Chromium 源码暂不可用时，可以把 `BLUEBEAN_BASE_INSTALL` 指向现有安装目录，
-只更新蓝豆应用和 DSH 插件文件并复用当前 Chromium、DSH 与运行时。该路径要求工作区已有
-经过验证的原生安装引导程序和权限配置组件，不会更改或打包用户数据。
+已有完整安装时，可以把 `BLUEBEAN_BASE_INSTALL` 指向经过核验的安装目录，复用其中的
+Chromium、DSH、Python、代理程序和对应的源代码与许可。请先确认这些运行时与本次发布匹配。
+构建脚本从当前仓库收集蓝豆应用脚本、两个插件和界面资源。每次构建使用空的 App 目录。
+
+设置 `BLUEBEAN_REBUILD_NATIVE=1` 可以在复用运行时的同时重新编译启动器、权限配置组件
+和安装引导程序。该选项需要 `BLUEBEAN_CHROMIUM_SOURCE` 下的 LLVM 工具、Windows SDK 和
+MSVC 头文件。未设置此选项时，复用模式要求工作区已有经验证的原生引导程序和权限配置组件。
+从源码完整构建时始终编译这三个原生程序。
 
 当前有效的安装器实现为 `BlueBean.iss`；不使用旧的 IExpress/PowerShell 安装草案。
 
@@ -59,11 +64,14 @@ Cookie、浏览器配置、DSH 用户 profile、开发凭据，以及仍会自�
 因此最后一次复制完成后必须执行，并按 SID 验证，不能只检查构建目录中的原件：
 
 ```powershell
-python installer/windows_security.py "X:/delivery/BlueBean-Setup-1.1.3-Windows-x64.exe"
+python installer/windows_security.py "X:/delivery/BlueBean-Setup-1.1.4-Windows-x64.exe"
 ```
 
 该操作只纠正指定安装 EXE 的完整性标签，不修改系统目录权限、不要求产品安装提权，
 也不改变 EXE 内容或 SHA-256。NTFS 安全标签不包含在上传的 EXE 字节中。
+若构建目录默认继承 Low 标签且系统拒绝更改，可在构建前将 `BLUEBEAN_INSTALLER_DELIVERY`
+指定为当前用户可以正常写入的独立目录，例如“下载”下的新目录。构建脚本会在复制后对比哈希，
+再检查最终文件的完整性级别。请从该目录进行安装测试。
 启动层若发现自己仍在 Low Integrity 下运行，会在解压之前退出并给出明确提示
 （静默模式退出码 13），避免继续弹出误导性的 TEMP 或安装目录错误。
 
@@ -88,6 +96,11 @@ python installer/verify_install.py --app "X:/test/App" --payload "X:/release/App
 隔离测试可使用 `/ACCEPTANCETEST=1`，避免改动使用者的桌面和系统应用登记。
 此参数仅跳过快捷方式、卸载注册表项创建，安装文件和沙箱权限流程照常执行。
 因此自动测试不等同于在全新电脑上完成完整安装向导、系统登记和 UI 验收。
+
+覆盖升级测试使用单独的 `BlueBeanAcceptance-*` 目录，在其下并排创建旧版的 `App` 和一次性
+`Data`。用 `test_product_desktop.py --medium --leave-services` 启动旧版，退出界面后保留测试服务。
+以普通用户权限运行 `test_hot_upgrade.py --app <App> --data <Data> --installer <新版安装包> --report <报告路径>`。
+此步骤会覆盖指定测试目录内的旧版程序。升级后再用 `verify_install.py` 逐个核对安装文件。
 
 正常安装回归应另外在可恢复的测试条件下，不传入此参数，以默认安装目录运行，
 并传入 `--require-uninstall-registration` 验证安装登记和两个快捷方式的真实目标及图标。

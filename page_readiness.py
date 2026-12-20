@@ -37,7 +37,13 @@ PROBE_JS = r"""
   try {
     context = resolveContext(condition);
     if (!context.root) return {...result, ...context};
-    el = context.root.querySelector(condition.selector || 'body');
+    if (condition.identity && condition.selector) {
+      const matches = context.root.querySelectorAll(condition.selector);
+      if (matches.length > 1) return {...result, stale_target:true, reason:'ambiguous_target'};
+      el = matches[0];
+    } else {
+      el = context.root.querySelector(condition.selector || 'body');
+    }
   } catch { return {...result, invalid_selector: true, reason:'invalid_selector'}; }
   if (!matchesIdentity(el, condition.identity)) {
     if (condition.identity && !el && state === 'hidden')
@@ -60,6 +66,18 @@ PROBE_JS = r"""
     hit = !!point;
     box = [r.x,r.y,r.width,r.height].map(v => Math.round(v*2)/2);
   }
+  if (hit && condition.check_motion) {
+    for (const start of [el, ...context.parents.map(p => p.host)]) {
+      for (let node = start; node; node = node.parentElement) {
+        if (node.getAnimations().some(a => (a.pending || a.playState === 'running') &&
+            a.effect?.getKeyframes().some(k => Object.keys(k).some(name =>
+              /^(transform|translate|rotate|scale|left|top|right|bottom|width|height|inset|margin|padding|fontSize|offsetPath)/.test(name))))) {
+          result.moving = true;
+          break;
+        }
+      }
+    }
+  }
   const content = el && (condition.text || condition.text_absent) &&
     (!el.checkVisibility || el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}))
       ? el.innerText || '' : null;
@@ -68,10 +86,10 @@ PROBE_JS = r"""
   const valueMatched = condition.value === undefined || !!el && String(el.value ?? '') === String(condition.value);
   const checked = checkState(el);
   const checkedMatched = condition.checked === undefined || checked === condition.checked;
-  const selectedValues = el && el.tagName === 'SELECT' ? Array.from(el.selectedOptions).map(option => option.value) : [];
   const selectedMatched = condition.selected === undefined || !!el && el.tagName === 'SELECT' &&
-    (condition.selected.length ? condition.selected.every(value => selectedValues.includes(String(value))) :
-      selectedValues.length === 0);
+    condition.selected.length === el.selectedOptions.length &&
+    JSON.stringify(condition.selected.map(String).sort()) ===
+    JSON.stringify(Array.from(el.selectedOptions, option => option.value).sort());
   const expandedMatched = condition.expanded === undefined || !!el &&
     el.getAttribute('aria-expanded') === String(condition.expanded);
   const matched = textMatched && valueMatched && checkedMatched && selectedMatched && expandedMatched && (state === 'hidden' || !condition.selector || !!el) && (state === 'hidden' ? !visible :
@@ -85,7 +103,7 @@ PROBE_JS = r"""
 """
 
 
-def wait_for(cdp, condition: dict, *, scroll_target=None) -> dict:
+def wait_for(cdp, condition: dict, *, scroll_target=None, previous=None) -> dict:
     allowed = {'selector', 'text', 'text_absent', 'url', 'url_contains', 'state', 'timeout_ms', 'stable_ms',
                'document_token', 'identity', 'editable', 'frame_path', 'shadow_path', 'context_path',
                'value', 'checked', 'selected', 'expanded'}
@@ -132,12 +150,16 @@ def wait_for(cdp, condition: dict, *, scroll_target=None) -> dict:
         condition[key] = value
     start = time.monotonic()
     deadline = start + condition['timeout_ms']/1000
+    observed = default_stability and scroll_target is not None and bool(condition.get('identity'))
+    if observed:
+        condition['check_motion'] = True
     script = '(' + PROBE_JS + ')(' + json.dumps(condition,separators=(',',':')) + ')'
     stable_since, signature, last = None, None, {}
-    # Internal actions on observed, stationary targets need two matching samples.
-    # A moving, disabled or previously concealed target gets the full 100 ms.
-    observed = default_stability and scroll_target is not None and bool(condition.get('identity'))
-    settling = .04 if observed and condition['stable_ms'] == 100 else condition['stable_ms'] / 1000
+    # Two matching geometry samples. Only an internal, recent full observation
+    # may supply the first. Explicit stability and final input checks are unchanged.
+    if observed and previous and 0 <= start - previous[0] <= .65:
+        stable_since, signature = previous
+    settling = .018 if observed and condition['stable_ms'] == 100 else condition['stable_ms'] / 1000
     while True:
         try:
             last = cdp.evaluate(script,
@@ -157,6 +179,8 @@ def wait_for(cdp, condition: dict, *, scroll_target=None) -> dict:
                 return {'ok':False,'action_sent':False,'error_code':'STALE_OBSERVATION',
                         'error':'Page or target changed; observe again before acting.',
                         'next_action':'observe','state':last}
+            if observed and last.get('moving'):
+                last.update(matched=False, reason='target_moving')
             if last.get('matched'):
                 current = (last.get('document_token'), last.get('url'), last.get('box'),
                            last.get('point'), last.get('checked'))
@@ -179,6 +203,7 @@ def wait_for(cdp, condition: dict, *, scroll_target=None) -> dict:
             if not any(word in str(exc).lower() for word in ('context', 'navigat')):
                 raise
             signature, stable_since, last = None, None, {'reason':'navigation_in_progress'}
+            settling = condition['stable_ms'] / 1000
         remaining = deadline-time.monotonic()
         if remaining <= 0:
             return {'ok':False,'action_sent':False,'error_code':'PAGE_CONDITION_TIMEOUT',
@@ -186,6 +211,13 @@ def wait_for(cdp, condition: dict, *, scroll_target=None) -> dict:
                     'waited_ms':round((time.monotonic()-start)*1000,2),'state':last,
                     'next_action':'observe'}
         interval = .05
+        if (stable_since is None and state == 'dom' and not observed
+                and ('text' in condition or 'checked' in condition or 'value' in condition
+                     or 'text_absent' in condition)):
+            # Fast first feedback for a local form commit. Back off on slower
+            # sites instead of spending the entire timeout polling every frame.
+            elapsed = time.monotonic() - start
+            interval = .016 if elapsed < .12 else .04 if elapsed < .45 else .08
         if stable_since is not None:
             interval = min(interval, max(.001, settling - (time.monotonic() - stable_since)))
         time.sleep(min(interval, remaining))

@@ -11,6 +11,7 @@ import json
 import math
 import re
 import secrets
+import struct
 import time
 import urllib.request
 import threading
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from _nowindow import no_window
-from page_dom import GEOMETRY_JS, NAME_JS, element_expression
+from page_dom import CONTEXT_JS, GEOMETRY_JS, NAME_JS, SENSITIVE_JS, element_expression
 from page_readiness import readiness, wait_for as wait_for_page
 
 import sys
@@ -40,13 +41,36 @@ class BrowserCdp(Cdp):
         self.background = before_input is not None
         self.before_input = before_input
         self.stop = stop
+        self._unbuffered_requested = False
+
+    def _request_unbuffered_moves(self):
+        # Hidden tabs can wait hundreds of milliseconds for the next renderer
+        # frame before delivering hover. Chrome's Overlay agent requests
+        # unbuffered input on enable. No highlight or inspect mode is set.
+        # Detaching the per-task CDP session disposes both agents.
+        self._unbuffered_requested = True
+        try:
+            self.send("DOM.enable", timeout=2)
+            self.send("Overlay.enable", timeout=2)
+        except RuntimeError as exc:
+            # Older engines can lack these optional domains. A broken
+            # connection or a timeout is still a failure, never replay input.
+            if not any(s in str(exc).lower() for s in ("wasn't found", "not supported", "method not found")):
+                raise
 
     def send(self, method, params=None, timeout=10.0):
         stop = getattr(self, "stop", None)
         if stop is not None and stop.is_set():
             raise InterruptedError("已停止该标签页的任务")
         if self.background and (method.startswith("Input.") or method == "Page.navigate"):
-            self.before_input()
+            owned = self.before_input()
+            if (method == "Input.dispatchMouseEvent" and (params or {}).get("type") == "mouseMoved"
+                    and isinstance(owned, dict) and owned.get("selected") is False
+                    and not getattr(self, "_unbuffered_requested", False)):
+                self._request_unbuffered_moves()
+                self.before_input()
+            if stop is not None and stop.is_set():
+                raise InterruptedError("已停止该标签页的任务")
         reply = super().send(method, params, timeout)
         if not reply or 'result' not in reply:
             error = (reply.get('error') or {}).get('message', 'connection closed or response timed out')
@@ -96,6 +120,8 @@ class Observation:
     items: list[dict] = field(default_factory=list)
     document_token: str = ""
     summary: dict | None = None
+    sampled_at: float = 0.0
+    page_url: str = ""
 
     def by_id(self, element_id: str) -> dict:
         for item in self.items:
@@ -118,6 +144,7 @@ class BrowserBackend:
         self._runtime_lock = threading.RLock()
         self._status_lock = threading.Lock()
         self._status_retry_after = 0.0
+        self._catalog_retry_after = 0.0
         self._step_local = threading.local()
 
     @contextmanager
@@ -298,6 +325,8 @@ class BrowserBackend:
                     self._target_cache[env] = (time.time(), page["id"])
                     return page
                 raise BrowserControlUnavailable("当前标签页暂不可用")
+            if len(selected) > 1 and getattr(self, 'strict_resolution', False):
+                raise BrowserControlUnavailable("该环境有多个选中页，请指定标签页")
             owned_ids = {tab.get("target_id") for tab in native_tabs} if not any(
                 "selected" in tab for tab in native_tabs) else set()
             visible_pages = [page for page in pages
@@ -352,12 +381,39 @@ class BrowserBackend:
         return getattr(getattr(self, "_step_local", None), "background_key", None)
 
     @contextmanager
-    def background_page(self, session_id: str, env: str, tab_id: str, authorize, on_wait=None, *, stop=None):
+    def foreground_task(self, stop):
+        # Sequential mode holds the exclusive window lock. Disconnect the stop
+        # event from any reused sockets before the next conversation can run.
+        self._step_local.task_stop = stop
+        self._step_local.task_connections = set()
+        self._step_local.verified_fields = {}
+        try:
+            yield
+        finally:
+            for cdp in self._step_local.task_connections:
+                cdp.stop = None
+            self._step_local.task_connections = None
+            self._step_local.task_stop = None
+            self._step_local.verified_fields = None
+
+    def _attach_task(self, cdp):
+        stop = getattr(self._step_local, "task_stop", None)
+        if stop is not None:
+            if stop.is_set():
+                raise InterruptedError("DSH 已停止本次浏览器任务")
+            cdp.stop = stop
+            self._step_local.task_connections.add(cdp)
+
+    @contextmanager
+    def background_page(self, session_id: str, env: str, tab_id: str, authorize, on_wait=None, *,
+                        stop=None, endpoint=None):
         key = (session_id, env, tab_id)
         self._step_local.background_key = key
         self._step_local.background_authorize = authorize
         self._step_local.background_on_wait = on_wait
+        self._step_local.background_endpoint = endpoint
         self._step_local.background_stop = stop
+        self._step_local.verified_fields = {}
         try:
             yield
         finally:
@@ -366,6 +422,8 @@ class BrowserBackend:
             self._step_local.background_authorize = None
             self._step_local.background_on_wait = None
             self._step_local.background_stop = None
+            self._step_local.background_endpoint = None
+            self._step_local.verified_fields = None
 
     @property
     def tab_status_port(self) -> int | None:
@@ -380,6 +438,55 @@ class BrowserBackend:
                 type(state.get("tab_status_version")) is int and state["tab_status_version"] == 1):
             return port
         return None
+
+    @staticmethod
+    def _checked_catalog(result: dict, owners: list[str]) -> dict[str, list[dict]]:
+        # Missing or duplicate rows must never turn two possible targets into
+        # a single match, or a malformed response into permission to open a tab.
+        error = "无法确认标签页列表，请重新查看标签页"
+        rows = result.get("envs")
+        if (result.get("ok") is not True or type(result.get("tab_catalog_version")) is not int
+                or result["tab_catalog_version"] != 1 or not isinstance(rows, list)
+                or len(rows) != len(owners)):
+            raise BrowserControlUnavailable(error)
+        tabs, seen = {}, set()
+        for row in rows:
+            if (not isinstance(row, dict) or row.get("env_id") not in owners
+                    or row["env_id"] in tabs or not isinstance(row.get("tabs"), list)):
+                raise BrowserControlUnavailable(error)
+            tabs[row["env_id"]] = row["tabs"]
+            for tab in row["tabs"]:
+                if (not isinstance(tab, dict) or not isinstance(tab.get("target_id"), str)
+                        or not 0 < len(tab["target_id"].encode()) <= 128 or tab["target_id"] in seen
+                        or type(tab.get("selected")) is not bool
+                        or not isinstance(tab.get("title"), str) or not isinstance(tab.get("url"), str)):
+                    raise BrowserControlUnavailable(error)
+                seen.add(tab["target_id"])
+        return tabs
+
+    def tab_catalog(self, owners) -> dict[str, list[dict]]:
+        """Fresh selection snapshot. Never replaces the per-event ownership check."""
+        owners = list(dict.fromkeys(owners))
+        if not owners:
+            return {}
+        cached = self._live_cache
+        version = cached[1].get("tab_catalog_version") if cached else None
+        port = self.tab_status_port
+        if (port and type(version) is int and version == 1 and len(owners) <= 32
+                and all(0 < len(owner.encode()) <= 512 for owner in owners)):
+            with self._status_lock:
+                if self.tab_status_port == port and time.monotonic() >= self._catalog_retry_after:
+                    try:
+                        result = self._kernel_request({"tab_catalog": owners},
+                                                      timeout=0.65, expected_port=port)
+                    except OSError:
+                        self._catalog_retry_after = time.monotonic() + 1.0
+                    else:
+                        if not (result.get("ok") is False and result.get("error") == "tab catalog too large"):
+                            return self._checked_catalog(result, owners)
+        # Discover new capabilities, or fall back to the complete legacy list.
+        rows = self.live_state(max_age=0).get("envs", [])
+        return {row["env_id"]: row.get("tabs", []) for row in rows if row.get("env_id") in owners}
 
     def _owned_background_tab(self, env: str, tab_id: str):
         port = self.tab_status_port
@@ -433,6 +540,14 @@ class BrowserBackend:
     def _background_target(self, env: str, tab_id: str):
         owned = self._owned_background_tab(env, tab_id)
         if owned:
+            # The job already fetched /json/list for its title. Reuse that
+            # exact websocket address once, never a cached grant or selection.
+            hint = getattr(self._step_local, "background_endpoint", None)
+            self._step_local.background_endpoint = None
+            if (hint and 0 <= time.monotonic() - hint[0] <= .5
+                    and hint[1].get("id") == tab_id and hint[1].get("webSocketDebuggerUrl") ==
+                    f"ws://127.0.0.1:{self.port()}/devtools/page/{tab_id}"):
+                return hint[1]
             for target in self.targets():
                 if target.get("id") == tab_id:
                     return target
@@ -485,6 +600,7 @@ class BrowserBackend:
                 else:
                     exact = any(page['id'] == target_id for page in self.targets())
                 if exact:
+                    self._attach_task(cdp)
                     if validated is not None:
                         validated[key] = cdp
                     return cdp
@@ -494,9 +610,16 @@ class BrowserBackend:
                 self._drop_session(key)
                 raise
             self._drop_session(key)
+            if strict:
+                self.observations.pop(key, None)
         target = target or self.target_for_env(env)
         cdp = BrowserCdp(target["webSocketDebuggerUrl"], open_timeout=8)
-        cdp.send('Page.enable', timeout=5)
+        try:
+            self._attach_task(cdp)
+            cdp.send('Page.enable', timeout=5)
+        except Exception:
+            cdp.close()
+            raise
         self._sessions[key] = (target["id"], cdp)
         if validated is not None:
             validated[key] = cdp
@@ -594,7 +717,7 @@ function pageSummary() {
         (el.matches('input,select,textarea') ? el.name : el.innerText) || '').trim().replace(/\s+/g,' ');
       if (name) names.push(name.slice(0,40));
     }
-    const value = el.matches('input[type=password],input[type=file]') ? !!el.value :
+    const value = sensitiveControl(el) ? !!el.value :
       'value' in el ? String(el.value ?? '').slice(0,256) : null;
     states.push([el.id, value, 'checked' in el ? el.checked : el.getAttribute('aria-checked'),
       el.multiple && el.selectedOptions ? Array.from(el.selectedOptions,o=>o.index) : el.getAttribute('aria-selected'),
@@ -603,7 +726,7 @@ function pageSummary() {
   return {url:location.href, title:document.title, count:nodes.length, names, states, ready:document.readyState};
 }
 """
-    SNAPSHOT_JS = "(() => {" + _SUMMARY_JS + "return JSON.stringify(pageSummary());})()"
+    SNAPSHOT_JS = "(() => {" + SENSITIVE_JS + _SUMMARY_JS + "return JSON.stringify(pageSummary());})()"
 
     def snapshot(self, env: str | None = None) -> dict:
         """Cheap page fingerprint used to tell the agent what changed after an action."""
@@ -794,6 +917,10 @@ function pageSummary() {
       if (inferred && !pointerRegion(el)) continue;
       const role = inferred ? 'button' : proxy ? proxy.type : roleOf(el,customControl);
       if (opts.role && role !== opts.role) continue;
+      // Exact private lookups usually discard almost every candidate. Avoid
+      // layout/hit testing for names that cannot match, but still scan for ties.
+      const exactLabel = opts.target ? accessibleName(proxy || el) : null;
+      if (opts.target && exactLabel.normalize('NFC') !== exact) continue;
       const r = targetBox(el,ctx);
       const fileControl = el.localName === 'input' && el.type === 'file' && el.isConnected;
       if ((!fileControl && (r.width < 2 || r.height < 2)) || (opts.viewport_only && !r.inView)) continue;
@@ -802,8 +929,7 @@ function pageSummary() {
           el.labels?.length && Array.from(el.labels).some(l=>l.getClientRects().length)) continue;
       if (!fileControl && (cs.visibility !== 'visible' || cs.display === 'none' || Number(cs.opacity) === 0 ||
           (el.checkVisibility && !el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})))) continue;
-      const label = accessibleName(proxy || el);
-      if (opts.target && label.normalize('NFC') !== exact) continue;
+      const label = exactLabel ?? accessibleName(proxy || el);
       const row = rowInfo(el);
       if (exactRow && row.hint.normalize('NFC') !== exactRow) continue;
       if (query && ![label,row.hint,el.id,el.getAttribute('name'),el.getAttribute('placeholder'),el.title,el.innerText]
@@ -811,10 +937,13 @@ function pageSummary() {
       if (matched++ < offset) continue;
       if (out.length >= limit) { more = true; break; }
       const point = pickPoint(el,root,ctx,r,true);
+      const destination = actionIdentity(el);
+      const oversize = label.length > 4096 || destination.length > 8192 || row.key?.length > 4096;
       const item = {
         id:'e'+out.length, tag:el.localName, role, name:label.slice(0,60),
         href:el.getAttribute('href')?.slice(0,80),
         bbox:[r.x,r.y,r.width,r.height].map(Math.round), point:point || [r.x+r.width/2,r.y+r.height/2],
+        _sample_box:point ? [r.x,r.y,r.width,r.height].map(v=>Math.round(v*2)/2) : undefined,
         in_viewport:r.inView, clickable:cs.pointerEvents === 'none' ? false : undefined,
         occluded:(r.inView && !point) || undefined,
         disabled:ctx.disabled || disabledControl(el) || undefined,
@@ -827,10 +956,12 @@ function pageSummary() {
         menu_role:el.closest('[role=menu],[role=listbox],[role=tree]')?.getAttribute('role'),
         custom_control:customControl || undefined, control_kind:customControl ? customKind(el) : undefined,
         _identity:{field_name:el.getAttribute('name') ?? undefined,aria_role:el.getAttribute('role') ?? undefined,
-                   row_key:row.key ?? undefined}
+                   ...(oversize ? {oversize:true} : {destination, row_key:row.key ?? undefined,
+                     full_name:label.length > 60 ? label : undefined})}
       };
       if (row.hint && row.hint !== label) item.row = row.hint;
       if (path.length) item.context_path = path;
+      if (el.ownerDocument !== document) item._identity.frame_url = el.ownerDocument.URL;
       if (el.placeholder && el.placeholder !== label) item.placeholder = el.placeholder.slice(0,80);
       if (el.readOnly || el.getAttribute('aria-readonly') === 'true') item.readonly = true;
       if (el.required || el.getAttribute('aria-required') === 'true') item.required = true;
@@ -838,11 +969,18 @@ function pageSummary() {
       if (el.maxLength >= 0) item.max_length = el.maxLength;
       if (el.matches('input[type=radio],input[type=checkbox]')) item._identity.choice_value = el.value;
       if (proxy) item._identity.label_control = controlIdentity(el);
+      const field = proxy || el;
+      if (field.matches('input[type=radio]') && field.name) {
+        item._radio_group = [field.name, field.form ? locator(field.form,root) : null];
+      }
       if (inferred) {
         item.control_kind = 'pointer';
         item._identity.pointer = true;
       }
-      if (sensitiveControl(el)) item._sensitive = true;
+      if (sensitiveControl(el)) {
+        item._sensitive = true;
+        delete item.value;
+      }
       const checked = checkState(el);
       if (checked !== null) item.checked = checked;
       if (fileControl) Object.assign(item,{file_accept:el.accept, multiple:el.multiple});
@@ -862,7 +1000,7 @@ function pageSummary() {
       if (more) break;
       const frame = host.localName === 'iframe' || host.localName === 'frame';
       const child = frame ? host.contentDocument : host.shadowRoot;
-      if (!child) continue;
+      if (!child || (frame && !child.defaultView)) continue;
       const kind = frame ? 'frame' : 'shadow';
       const step = [kind,locator(host,root)];
       if (frame) step.push(String(child.defaultView.performance.timeOrigin));
@@ -873,8 +1011,8 @@ function pageSummary() {
   return JSON.stringify({url:location.href,title:document.title,ready:document.readyState,
     document_token:String(performance.timeOrigin),viewport:[innerWidth,innerHeight],dpr:devicePixelRatio,
     elements:out,_sparse:true,...(more ? {next_offset:offset+out.length} : {}),
-    _initial:!document.body || (performance.now()<450 && !document.body.innerText.trim() && !out.length),
-    _snapshot:pageSummary()});
+    _initial:!document.body || (!opts.target && !out.length && performance.now()<450 && !document.body.innerText.trim()),
+    _snapshot:opts.target ? undefined : pageSummary()});
 })(/*bb-options*/)
 """
 
@@ -930,8 +1068,10 @@ function pageSummary() {
                 path = item.get("context_path", ())
                 item["frame_path"] = [part[1] for part in path if part[0] == 'frame']
                 item["shadow_path"] = [part[1] for part in path if part[0] == 'shadow']
+                # SPA navigation reuses the document and often the same button.
+                # Keep one shared URL string per observation, outside tool output.
                 item["_identity"] = {"field_name": None, "aria_role": None, "row_key": None,
-                                     **item.get("_identity", {})}
+                                     "page_url": data.get("url"), **item.get("_identity", {})}
         for item in items:
             item['id'] = observation_id + ':' + item['id']
         summary = data.pop('_snapshot',None)
@@ -939,7 +1079,7 @@ function pageSummary() {
             summary['readiness'] = readiness(summary['ready'])
         observation = Observation(env=resolved_env, epoch=epoch,
                                   items=items, document_token=data.get('document_token',''),
-                                  summary=summary)
+                                  summary=summary, sampled_at=time.monotonic(), page_url=data.get('url', ''))
         self.observations[self.observation_key(env)] = observation
         # Private identity and field values stay in the bridge, outside the model context.
         data["elements"] = [
@@ -1021,6 +1161,7 @@ function pageSummary() {
 
     def wait_for(self, env: str | None, **condition) -> dict:
         auto_scroll = condition.pop('auto_scroll', False)
+        previous = condition.pop('_previous', None)
         if 'id' in condition:
             if any(k in condition for k in ('selector', 'frame_path', 'context_path', 'shadow_path')):
                 raise ValueError('wait_for accepts id or a selector, not both')
@@ -1054,20 +1195,29 @@ function pageSummary() {
                 self._wait_for_render(cdp)
 
         return wait_for_page(cdp, condition, scroll_target=scroll_target if auto_scroll and
-                             condition.get('selector') else None)
+                             condition.get('selector') else None, previous=previous)
 
     @staticmethod
-    def _identity(item):
+    def _identity(item, *, editing=False):
         identity = {key: item.get(key, '') for key in ('tag', 'name', 'href')}
         identity.update(item.get('_identity', {}))
         if 'input_type' in item:
             identity['input_type'] = item['input_type']
+        # Compare only before writing. A successful edit updates the observation.
+        if (editing and item.get('tag') in ('input', 'textarea') and
+                not item.get('_sensitive') and isinstance(item.get('value'), str)):
+            identity['original_value'] = item['value']
         return identity
 
     def _target_ready(self, env, observation, item, *, editable=False, recheck=False):
         scope = {k: item[k] for k in ('frame_path', 'shadow_path', 'context_path') if item.get(k)}
+        if (not recheck and observation.sampled_at and item.get('_sample_box')
+                and item.get('clickable') and not item.get('disabled') and not item.get('occluded')
+                and not (editable and item.get('readonly'))):
+            scope['_previous'] = (observation.sampled_at, (observation.document_token, observation.page_url,
+                                   item['_sample_box'], item['point'], item.get('checked')))
         return self.wait_for(env, selector=item['selector'], document_token=observation.document_token,
-                             identity=self._identity(item), state='actionable', editable=editable,
+                             identity=self._identity(item, editing=editable), state='actionable', editable=editable,
                              timeout_ms=250 if recheck else 2000, auto_scroll=not recheck,
                              **({'stable_ms': 0} if recheck else {}), **scope)
 
@@ -1328,6 +1478,9 @@ new Promise(resolve => {
         payload = json.dumps({**request, "token": token})
         started = time.perf_counter()
         buffer = bytearray()
+        # A catalog carries up to 512 KiB before JSON escaping. A one-tab
+        # ownership response remains limited to 8 KiB.
+        reply_limit = 4 * 1024 * 1024 if "tab_catalog" in request else 8192
         with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
             conn.sendall((payload + "\n").encode())
             while not buffer.endswith(b"\n"):
@@ -1339,8 +1492,19 @@ new Promise(resolve => {
                 if not chunk:
                     raise ConnectionError("Browser control closed before a complete response")
                 buffer.extend(chunk)
-                if expected_port is not None and len(buffer) > 8192:
+                if expected_port is not None and len(buffer) > reply_limit:
                     raise BrowserControlUnavailable("标签页归属响应过长")
+            if (sys.platform == "win32" and expected_port is not None and
+                    request.keys() in ({"env", "tab_status"}, {"tab_catalog"})):
+                # The local status server sends exactly one newline-terminated
+                # reply and closes. Only after receiving the complete reply,
+                # release this one-use read socket without holding a Windows
+                # ephemeral port in TIME_WAIT. Never apply this to input or
+                # other operations, CDP, or any web/proxy traffic.
+                try:
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH", 1, 0))
+                except OSError:
+                    pass  # Ordinary close is still correct on older stacks.
         try:
             reply = json.loads(buffer)
         except ValueError as exc:
@@ -1459,6 +1623,8 @@ new Promise(resolve => {
         cdp = self._cdp(env)
         started = time.monotonic()
         self.observations.pop(self.observation_key(env), None)
+        if getattr(self._step_local, 'verified_fields', None):
+            self._step_local.verified_fields.clear()
         # Navigation is a browser-control action even when the Agent chooses a
         # direct URL instead of clicking a page link. Move the native pointer
         # to a stable viewport anchor before dispatching the real navigation.
@@ -1580,6 +1746,76 @@ new Promise(resolve => {
             item = {**item, 'bbox':check['state']['box'], 'point':check['state'].get('point')}
         return self._act_at(env, observation, item, action)
 
+    def _remember_field(self, item, token, kind, expected):
+        # A later blur, hover or framework render can undo an earlier verified
+        # edit. Retain only task-local non-sensitive evidence, never audit it.
+        fields = getattr(self._step_local, 'verified_fields', None)
+        if fields is None or not token or item.get('_sensitive') or not item.get('selector'):
+            return
+        path = item.get('context_path', [])
+        # Selecting the next radio within the same form and group legitimately
+        # supersedes the previous selection. Other groups remain independent.
+        group = item.get('_radio_group') if kind == 'checked' and expected else None
+        key = (json.dumps(path), ('radio', *group) if group else item['selector'])
+        if len(fields) >= 64 and key not in fields:
+            fields[None] = None
+            return
+        entry = {'context_path': path, 'token': token, 'selector': item['selector'],
+                 'identity': self._identity(item), 'kind': kind, 'expected': expected}
+        if len(json.dumps(entry, ensure_ascii=False)) > 32768:
+            fields[key] = None
+            return
+        fields[key] = entry
+
+    def _verify_fields(self, cdp, *, submit=None):
+        fields = getattr(self._step_local, 'verified_fields', None)
+        if not fields:
+            return None
+        entries = list(fields.values())
+        script = """((checks,submit) => {
+        """ + CONTEXT_JS + NAME_JS + """
+          const token = String(performance.timeOrigin);
+          // A blur handler can revert the last edit. Move focus only from
+          // our own verified field to the intended, still-identical button,
+          // then recheck the entire form and the button before mouse-down.
+          if (submit) {
+            const {root} = resolveContext(submit);
+            const buttons = root?.querySelectorAll(submit.selector);
+            if (buttons?.length !== 1) return false;
+            const button = buttons[0];
+            if (!matchesIdentity(button, submit.identity) || disabledControl(button)) return false;
+            const source = checks.find(check => check.kind === 'value' && check.token === token &&
+              resolveContext(check).root === root && root.activeElement?.matches(check.selector) &&
+              matchesIdentity(root.activeElement, check.identity));
+            if (source && button.matches('button,input[type=submit],input[type=image],input[type=button]')) {
+              button.focus({preventScroll:true});
+              if (root.activeElement !== button) return false;
+            }
+          }
+          return checks.every(check => {
+            if (check.token !== token) return false;
+            const {root} = resolveContext(check);
+            const candidates = root?.querySelectorAll(check.selector);
+            if (candidates?.length !== 1) return false;
+            const el = candidates[0];
+            if (sensitiveControl(el) || !matchesIdentity(el, check.identity)) return false;
+            if (check.kind === 'checked') return checkState(el) === check.expected;
+            if (check.kind === 'selected') return el.localName === 'select' &&
+              JSON.stringify(Array.from(el.selectedOptions,o=>o.value)) === JSON.stringify(check.expected);
+            const value = 'value' in el ? String(el.value) : String(el.innerText ?? el.textContent ?? '');
+            return value === check.expected || (!check.expected && el.isContentEditable && el.textContent === '');
+          });
+        })"""
+        button = None
+        if submit and submit.get('selector') and submit.get('tag') in ('button', 'input'):
+            button = {'context_path': submit.get('context_path', []), 'selector': submit['selector'],
+                      'identity': self._identity(submit)}
+        if None in entries or cdp.evaluate(script + "(..." + json.dumps([entries, button]) + ")", timeout=3) is not True:
+            return {'ok': False, 'action_sent': False, 'error_code': 'FORM_STATE_CHANGED',
+                    'error': '此前填写的控件或内容发生变化，已停止后续操作。请重新观察并核对。',
+                    'next_action': 'observe'}
+        return None
+
     def _act_at(self, env, observation, item, action, *, desired=None):
         element_id = item['id']
         x, y, w, h = item["bbox"]
@@ -1605,12 +1841,27 @@ new Promise(resolve => {
                         return {'ok': False, 'action_sent': False, 'error_code': 'TARGET_MOVED',
                                 'error': 'Target moved after hover. Observe again before clicking.',
                                 'next_action': 'observe'}
+                if desired is None and getattr(self._step_local, 'verified_fields', None):
+                    key = self.background_key()
+                    if key:
+                        self.require_background_input(key[1], key[2])
+                    failure = self._verify_fields(cdp, submit=item)
+                    if failure:
+                        return failure
+                    verified = self._target_ready(env, observation, item, recheck=True)
+                    if not verified.get('ok'):
+                        return verified
+                    if verified['state'].get('point') != [cx, cy]:
+                        return {'ok': False, 'action_sent': False, 'error_code': 'TARGET_MOVED',
+                                'error': 'Target moved during validation.', 'next_action': 'observe'}
                 cdp.send("Input.dispatchMouseEvent", {
                     "type": "mousePressed", "x": cx, "y": cy,
                     "button": "left", "clickCount": 1})
                 cdp.send("Input.dispatchMouseEvent", {
                     "type": "mouseReleased", "x": cx, "y": cy,
                     "button": "left", "clickCount": 1})
+                if desired is None and getattr(self._step_local, 'verified_fields', None):
+                    self._step_local.verified_fields.clear()
         elif action == "focus":
             self.cursor_event(env, cx, cy, "focus")
             if not self._focus_target(cdp, item, observation.document_token):
@@ -1722,7 +1973,11 @@ new Promise(resolve => {
             if on_wait:
                 on_wait(True)
             try:
-                time.sleep(.3)
+                stop = self._step_local.background_stop
+                if stop is None:
+                    time.sleep(.3)
+                elif stop.wait(.3):
+                    raise InterruptedError("已停止该标签页的任务")
                 self.require_background_input(owner, tab_id)
             finally:
                 if on_wait:
@@ -1794,7 +2049,7 @@ new Promise(resolve => {
                   return {before:value, end:true};
                 }
                 return {before:value};
-            """.replace('OPTIONS', json.dumps([token, replace, self._identity(item)])))
+            """.replace('OPTIONS', json.dumps([token, replace, self._identity(item, editing=True)])))
             selected = cdp.evaluate(selection, timeout=3)
             if not isinstance(selected, dict):
                 return {'ok': False, 'action_sent': True, 'error_code': 'EDIT_FOCUS_CHANGED',
@@ -1854,7 +2109,9 @@ new Promise(resolve => {
                 result = json.loads(cdp.evaluate(expression, timeout=3) or 'null')
                 verified = result.get('verified') if isinstance(result, dict) else None
                 if not token or (verified and previous):
-                    if verified and token and item.get('tag') in ('input', 'textarea'):
+                    if verified:
+                        self._remember_field(item, token, 'value', expected)
+                    if verified and token and not item.get('_sensitive') and item.get('tag') in ('input', 'textarea'):
                         observation = self.observations.get(self.observation_key(env))
                         if observation and observation.document_token == token:
                             observation.by_id(item['id'])['value'] = expected
@@ -1895,7 +2152,7 @@ new Promise(resolve => {
             const [documentToken, expected, text, replace, identity] = OPTIONS;
             if (!matchesIdentity(el,identity)) return 'changed';
             if (String(performance.timeOrigin) !== documentToken) return 'changed';
-            if (!(el.localName === 'textarea' || el.matches(
+            if (sensitiveControl(el) || !(el.localName === 'textarea' || el.matches(
                 'input:is(:not([type]),[type=text],[type=search],[type=email],[type=url],[type=tel])'))) {
               return 'busy';
             }
@@ -1972,7 +2229,14 @@ new Promise(resolve => {
             if not self._focus_target(cdp, item, item.get('_document_token')):
                 return {'ok': False, 'action_sent': False, 'error_code': 'KEY_FOCUS_CHANGED',
                         'error': 'Could not focus the exact target. No key sent.', 'next_action': 'observe'}
+        submits = any(k.upper().split('+')[-1] in ('ENTER', 'RETURN') for k in keys)
+        if submits:
+            failure = self._verify_fields(cdp)
+            if failure:
+                return failure
         self._dispatch_keys(cdp, keys)
+        if submits and getattr(self._step_local, 'verified_fields', None):
+            self._step_local.verified_fields.clear()
         return {'ok': True, 'element': element_id, 'keys': keys, 'trusted': True}
 
     def set_checked(self, env: str | None, element_id: str, checked: bool) -> dict:
@@ -1999,6 +2263,7 @@ new Promise(resolve => {
         state = check['state']
         current = state.get('checked')
         if current is checked:
+            self._remember_field(item, observation.document_token, 'checked', checked)
             return {'ok': True, 'element': element_id, 'checked': current, 'verified': True,
                     'action_sent': False, 'changed': False}
         if current is None or (not checked and (item.get('input_type') == 'radio' or
@@ -2010,6 +2275,7 @@ new Promise(resolve => {
         if result.get('ok') is False:
             return result
         if result.get('action_sent') is False:
+            self._remember_field(item, observation.document_token, 'checked', checked)
             return {**result, 'element': element_id, 'verified': True}
         # Controlled components can commit asynchronously. Only poll the readback.
         scope = {k: item[k] for k in ('frame_path', 'shadow_path', 'context_path') if item.get(k)}
@@ -2021,6 +2287,7 @@ new Promise(resolve => {
                     'error': 'The control did not reach the requested state.',
                     'checked': applied.get('state', {}).get('checked'), 'expected': checked,
                     'outcome_unknown': True, 'next_action': 'observe'}
+        self._remember_field(item, observation.document_token, 'checked', checked)
         return {'ok': True, 'element': element_id, 'checked': checked, 'verified': True,
                 'changed': True, 'trusted': True}
     def set_range(self, env: str | None, element_id: str, value: float) -> dict:
@@ -2440,6 +2707,7 @@ new Promise(resolve => {
                     'option_count': len(options), 'next_action': 'read'}
         wanted = sorted(set(wanted))
         if wanted == state.get('selected'):
+            self._remember_field(item, observation.document_token, 'selected', [options[i]['value'] for i in wanted])
             return {'ok': True, 'action_sent': False, 'element': element_id,
                     'selected': [options[i] for i in wanted], 'verified': True, 'multiple': multiple}
         # Hundreds of ArrowDown events are costly and can trigger intermediate
@@ -2474,6 +2742,7 @@ new Promise(resolve => {
             if selected != payload[-1]:
                 return {'ok': False, 'action_sent': True, 'error_code': 'SELECT_NOT_APPLIED',
                         'outcome_unknown': True, 'next_action': 'observe'}
+            self._remember_field(item, observation.document_token, 'selected', [options[i]['value'] for i in wanted])
             return {'ok': True, 'element': element_id, 'multiple': multiple, 'trusted': False,
                     'mode': 'dom-events', 'verified': True, 'selected': [options[i] for i in wanted]}
         x, y, w, h = item['bbox']
@@ -2533,6 +2802,7 @@ new Promise(resolve => {
                     'expected': expected_values,
                     'outcome_unknown': True,
                     'retry_hint': 'Observe the select again before retrying.'}
+        self._remember_field(item, observation.document_token, 'selected', expected_values)
         return {'ok': True, 'element': element_id, 'multiple': multiple,
                 'selected': selected, 'trusted': True, 'mode': 'keyboard', 'verified': True}
 
@@ -2942,31 +3212,193 @@ new Promise(resolve => {
                     'error': '滚动后无法读取新画面，请重新观察页面。', 'next_action': 'observe'}
         return {**result, 'ok': True}
 
+    _READ_TEXT_JS = r"""
+    function readText(el, offset, limit, query) {
+      if (!el) return {found:false};
+      if (sensitiveText(el)) return {found:true,redacted:true};
+      const text = el.matches('input,textarea') ? el.value : (el.innerText ?? el.textContent ?? '');
+      const match = query ? text.indexOf(query,offset) : offset;
+      if (match < 0) return {found:false};
+      let start = query ? Math.max(offset, match-Math.min(120,Math.floor(limit/4))) : offset;
+      if (start && /[\uDC00-\uDFFF]/.test(text[start])) start--;
+      let end = Math.min(text.length,start+limit);
+      if (end < text.length && /[\uD800-\uDBFF]/.test(text[end-1])) end++;
+      return {found:true,text:text.slice(start,end),...(query ? {match_offset:match} : {}),
+              ...(end < text.length ? {next_offset:end} : {})};
+    }
+    """
+
+    @staticmethod
+    def simple_read(args) -> bool:
+        # Only bounded, selector-only text windows can share a DOM snapshot.
+        # Other requests retain the original validation and per-step semantics.
+        return (isinstance(args, dict) and not set(args) - {'selector','limit','offset','query'}
+                and isinstance(args.get('selector'), str) and 0 < len(args['selector']) <= 2048
+                and type(args.get('limit', 2000)) is int and 1 <= args.get('limit', 2000) <= 2000
+                and type(args.get('offset', 0)) is int and 0 <= args.get('offset', 0) <= 100_000_000
+                and isinstance(args.get('query', ''), str) and len(args.get('query', '')) <= 512)
+
+    def read_windows(self, env: str, windows: list[dict]) -> list[dict]:
+        if not 2 <= len(windows) <= 128 or not all(map(self.simple_read, windows)):
+            raise ValueError('invalid read windows')
+        script = """(windows => {
+        """ + SENSITIVE_JS + self._READ_TEXT_JS + """
+          const results = [];
+          for (const {selector,offset=0,limit=2000,query=''} of windows) {
+            let el;
+            try { el = document.querySelector(selector); }
+            catch {
+              results.push({ok:false,action_sent:false,error_code:'INVALID_SELECTOR',
+                            error:'请检查读取步骤的 CSS 选择器。'});
+              break;
+            }
+            results.push(readText(el,offset,limit,query));
+          }
+          return results;
+        })(""" + json.dumps(windows, separators=(',', ':')) + ")"
+        result = self._cdp(env).evaluate(script, timeout=20)
+        if (not isinstance(result, list) or not 1 <= len(result) <= len(windows)
+                or any(not isinstance(row, dict) for row in result)
+                or len(result) < len(windows) and result[-1].get('ok') is not False):
+            raise BrowserControlUnavailable("未获取到完整的读取结果")
+        return result
+
+    # Resolve and validate an observed anchor in the same evaluation as the
+    # read. A stale frame or replaced control must not fall back to the page.
+    _READ_SCOPE_JS = CONTEXT_JS + NAME_JS + r"""
+    function readScope(anchor) {
+      if (!anchor) return {root:document};
+      if (anchor.token && anchor.token !== String(performance.timeOrigin)) return null;
+      const {root} = resolveContext(anchor);
+      if (!root) return null;
+      const controls = root.querySelectorAll(anchor.selector);
+      if (controls.length !== 1 || !matchesIdentity(controls[0],anchor.identity)) return null;
+      return {root,control:controls[0]};
+    }
+    """
+
+    # A single read-only renderer evaluation keeps columns from the same DOM
+    # revision, including pages that update/reorder the list while it is read.
+    _READ_FIELDS_JS = r"""
+    ((selector, fields, offset, limit, query, anchor) => {
+    """ + _READ_SCOPE_JS + r"""
+      const context = readScope(anchor);
+      if (!context) return null;
+      let records;
+      try {
+        records = context.root.querySelectorAll(selector);
+        const validate = document.createDocumentFragment();
+        for (const [,css] of fields) validate.querySelector(css);
+      } catch {
+        return {ok:false, action_sent:false, error_code:'INVALID_SELECTOR',
+                error:'请检查行选择器和各列 CSS 选择器。'};
+      }
+      const result = {found:false, headers:fields.map(([label])=>label), rows:[]};
+      const needle = clean(query).normalize('NFKC').toLowerCase();
+      const visible = el => el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) &&
+                            el.getClientRects().length;
+      let matches = 0, chars = 0;
+      for (const record of records) {
+        if (!visible(record)) continue;
+        if (!needle && matches < offset) { matches++; continue; }
+        const issues = [];
+        const row = fields.map(([,css], column) => {
+          let node = record;
+          if (css !== ':scope') {
+            const nodes = record.querySelectorAll(css);
+            if (!nodes.length) return null;
+            if (nodes.length !== 1) {
+              issues.push([column,'ambiguous']);
+              return null;
+            }
+            node = nodes[0];
+          }
+          if (sensitiveText(node) || node.matches('input[type=hidden]')) {
+            issues.push([column,'redacted']);
+            return null;
+          }
+          if (!visible(node)) return null;
+          return node.matches('input,textarea') ? node.value : clean(node.innerText);
+        });
+        if (needle && !row.some(value => value?.normalize('NFKC').toLowerCase().includes(needle))) continue;
+        if (matches++ < offset) continue;
+        const size = row.reduce((sum, v)=>sum+Math.min(400, v?.length || 0), 0);
+        if (result.rows.length >= limit || chars + size > 8000) {
+          result.next_offset = offset + result.rows.length;
+          break;
+        }
+        for (const [column,reason] of issues) {
+          (result.issues ??= {});
+          result.issues[reason] = (result.issues[reason] || 0) + 1;
+          if ((result.issue_cells?.length || 0) < 12)
+            (result.issue_cells ??= []).push([result.rows.length,column,reason]);
+        }
+        result.found = true;
+        result.rows.push(row.map(value=>{
+          if (!value || value.length <= 400) return value;
+          result.truncated_cells = true;
+          return value.slice(0, /[\uD800-\uDBFF]/.test(value[399]) ? 399 : 400);
+        }));
+        chars += size;
+      }
+      return result;
+    })
+    """
+
     def read(self, env: str | None, selector: str = "body", limit: int = 2000, *,
              offset: int = 0, query: str = "", element_id: str | None = None,
-             options: bool = False, rows: bool = False, links: bool = False) -> dict:
+             options: bool = False, rows: bool = False, links: bool = False,
+             fields: dict[str, str] | None = None, context_id: str | None = None) -> dict:
         if (not isinstance(selector, str) or not selector or len(selector) > 2048 or
                 type(offset) is not int or not 0 <= offset <= 100_000_000 or
                 not isinstance(query, str) or len(query) > 512 or not 1 <= limit <= 100_000 or
                 any(type(flag) is not bool for flag in (options, rows, links)) or
                 sum((options, rows, links)) > 1):
             raise ValueError('invalid read selector, offset, limit or query')
-        item = {}
-        token = None
-        if element_id is not None:
+        if context_id is not None and (element_id is not None or
+                not isinstance(context_id, str) or not context_id):
+            raise ValueError("read.context_id requires one observed control and cannot be combined with id")
+        if fields is not None:
+            if (element_id is not None or options or rows or links or not isinstance(fields, dict)
+                    or not 1 <= len(fields) <= 16 or any(
+                        not isinstance(k, str) or not k.strip() or len(k) > 64 or
+                        not isinstance(v, str) or not v.strip() or len(v) > 512
+                        for k, v in fields.items())):
+                raise ValueError('read.fields requires 1–16 named CSS columns and a row selector')
+        anchor = None
+        handle = context_id if context_id is not None else element_id
+        stale = {'ok': False, 'action_sent': False, 'error_code': 'STALE_OBSERVATION',
+                 'next_action': 'observe'}
+        if handle is not None:
             observation = self.observations.get(self.observation_key(env))
+            if not observation:
+                return stale
             try:
-                if not observation:
-                    raise KeyError(element_id)
-                item = observation.by_id(element_id)
+                item = observation.by_id(handle)
             except KeyError:
-                return {'ok': False, 'action_sent': False, 'error_code': 'STALE_OBSERVATION',
-                        'next_action': 'observe'}
-            selector, token = item["selector"], observation.document_token
-        script = element_expression(selector, item, NAME_JS + r"""
-            const [token,offset,limit,query,options,asRows,links,identity] = OPTIONS;
-            if (token && (token !== String(performance.timeOrigin) || !matchesIdentity(el,identity))) return null;
-        if (sensitiveControl(el))
+                return stale
+            anchor = {key: item[key] for key in ('context_path', 'frame_path', 'shadow_path') if item.get(key)}
+            anchor.update(token=observation.document_token, selector=item["selector"], identity=self._identity(item))
+        if fields is not None:
+            args = [selector, list(fields.items()), offset, min(limit, 100), query, anchor]
+            script = self._READ_FIELDS_JS + "(..." + json.dumps(args) + ")"
+            result = self._cdp(env).evaluate(script, timeout=20)
+            if result is None and anchor:
+                return stale
+            if not isinstance(result, dict):
+                raise BrowserControlUnavailable("未获取到完整的分列读取结果")
+            return result
+        script = """(() => {
+        """ + self._READ_SCOPE_JS + self._READ_TEXT_JS + r"""
+            const [anchor,direct,selector,offset,limit,query,options,asRows,links] = OPTIONS;
+            const context = readScope(anchor);
+            if (!context) return null;
+            let el;
+            try { el = direct ? context.control : context.root.querySelector(selector); }
+            catch { return {ok:false, action_sent:false, error_code:'INVALID_SELECTOR',
+                            error:'请检查读取步骤的 CSS 选择器。'}; }
+            if (!el) return {found:false};
+            if (sensitiveControl(el))
               return {found:true,redacted:true};
             if (links) {
               const result = {found:true,links:[]}, needle = query.toLowerCase();
@@ -3008,7 +3440,7 @@ new Promise(resolve => {
                   'th,td,[role=cell],[role=rowheader],[role=columnheader],[role=gridcell]'
                 )).filter(cell=>cell.closest('tr,[role=row]') === row && cell.getClientRects().length);
                 if (!columns.length) continue;
-                const cells = columns.slice(0,60).map(cell=>clean(cell.innerText));
+                const cells = columns.slice(0,60).map(cell=>sensitiveText(cell) ? '' : clean(cell.innerText));
                 if (columns.length > 60 || cells.some(s=>s.length > 400)) result.truncated_cells = true;
                 if (!result.headers && columns.every(c=>c.matches('th,[role=columnheader]'))) {
                   result.headers = cells.map(s=>s.slice(0,400));
@@ -3039,21 +3471,13 @@ new Promise(resolve => {
               }
               return {found:true,options:rows};
             }
-            const text = el.matches('input,textarea') ? el.value : (el.innerText ?? el.textContent ?? '');
-        const match = query ? text.indexOf(query,offset) : offset;
-            if (match < 0) return {found:false};
-        let start = query ? Math.max(offset, match-Math.min(120,Math.floor(limit/4))) : offset;
-        if (start && /[\uDC00-\uDFFF]/.test(text[start])) start--;
-            let end = Math.min(text.length,start+limit);
-            if (end < text.length && /[\uD800-\uDBFF]/.test(text[end-1])) end++;
-            return {found:true,text:text.slice(start,end),...(query ? {match_offset:match} : {}),
-              ...(end < text.length ? {next_offset:end} : {})};
-        """.replace("OPTIONS", json.dumps([token, offset, limit, query, options, rows, links,
-                                            self._identity(item) if item else None])))
+            return readText(el,offset,limit,query);
+        })()
+        """.replace("OPTIONS", json.dumps([anchor, element_id is not None, selector, offset, limit,
+                                          query, options, rows, links]))
         result = self._cdp(env).evaluate(script, timeout=20)
-        if result is None and element_id is not None:
-            return {'ok': False, 'action_sent': False, 'error_code': 'STALE_OBSERVATION',
-                    'next_action': 'observe'}
+        if result is None and anchor:
+            return stale
         return result or {"found": False}
 
     def screenshot(self, env: str | None, element_id: str | None = None,

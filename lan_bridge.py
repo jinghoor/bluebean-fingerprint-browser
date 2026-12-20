@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from bluebean_paths import APP_ROOT, DATA_ROOT, PROFILE_DIR
 from browser_backend import BackgroundTabInUse, BrowserBackend, BrowserControlUnavailable  # noqa: E402
 from browser_results import compact_defaults, compact_result
+from browser_task_control import BrowserJobs, task_lock
 from dsh_sessions import SessionManager                              # noqa: E402
 from session_browser_scope import SessionBrowserScopes               # noqa: E402
 from bridge_runtime import source_revision
@@ -121,17 +122,50 @@ def page_url(value):
     return parsed.scheme, parsed.hostname, port, parsed.path or "/", parsed.query, parsed.fragment
 
 
-def audit(record: dict) -> None:
+def _open_audit():
+    # Windows log readers can briefly deny shared write access. Only retry
+    # obtaining a handle, never a partial write or the browser action itself.
+    for delay in (.005, .015, .04, .08):
+        try:
+            return AUDIT_FILE.open("a", encoding="utf-8")
+        except PermissionError:
+            time.sleep(delay)
+    return AUDIT_FILE.open("a", encoding="utf-8")
+
+
+def audit(record: dict | list[dict]) -> None:
     AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **record}
-    if record.get("step") in {"type", "clipboard", "canvas", "dialog"}:
-        args = dict(record.get("args") or {})
-        for key in ("text", "prompt_text"):
-            if key in args:
-                args[key + "_length"] = len(str(args.pop(key)))
-        record["args"] = args
-    with _AUDIT_LOCK, AUDIT_FILE.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    timestamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    lines = []
+    for entry in record if isinstance(record, list) else [record]:
+        entry = {"ts": timestamp, **entry}
+        if entry.get("step") in {"type", "clipboard", "canvas", "dialog", "wait_for"}:
+            args = dict(entry.get("args") or {})
+            for key in ("text", "prompt_text", "value"):
+                if key in args:
+                    args[key + "_length"] = len(str(args.pop(key)))
+            entry["args"] = args
+        lines.append(json.dumps(entry, ensure_ascii=False) + "\n")
+    with _AUDIT_LOCK, _open_audit() as fh:
+        fh.writelines(lines)
+
+
+def page_steps(steps):
+    """Coalesce adjacent plain reads. Never cross an action, wait or special read."""
+    windows = []
+    for step in steps:
+        if BrowserBackend.simple_read(step.get("read")):
+            windows.append(step["read"])
+            if len(windows) == 128:
+                yield "read", windows
+                windows = []
+            continue
+        if windows:
+            yield "read", windows if len(windows) > 1 else windows[0]
+            windows = []
+        yield next(iter(step.items()))
+    if windows:
+        yield "read", windows if len(windows) > 1 else windows[0]
 
 
 def validate_proxy_config(value: str) -> str:
@@ -170,9 +204,12 @@ class BrowserExecutionLock:
         self._active_tabs = set()
         self._queued_tabs = {}
 
-    def acquire(self, blocking=True):
+    def acquire(self, blocking=True, *, job=None):
         condition = self._condition
-        if not condition.acquire(blocking):
+        if job is not None and blocking:
+            while not condition.acquire(timeout=.05):
+                job.check()
+        elif not condition.acquire(blocking):
             return False
         if not blocking and self._background_requests:
             condition.release()
@@ -180,7 +217,7 @@ class BrowserExecutionLock:
         self._exclusive_waiters += 1
         try:
             try:
-                condition.wait_for(lambda: not self._background_requests)
+                self._wait(lambda: not self._background_requests, job)
             finally:
                 self._exclusive_waiters -= 1
         except BaseException:
@@ -200,10 +237,27 @@ class BrowserExecutionLock:
         self.release()
 
     @contextmanager
-    def background(self):
+    def foreground(self, job):
+        self.acquire(job=job)
+        try:
+            yield
+        finally:
+            self.release()
+
+    def _wait(self, predicate, job):
+        if job is None:
+            self._condition.wait_for(predicate)
+            return
+        while not predicate():
+            job.check()
+            self._condition.wait(.05)
+        job.check()
+
+    @contextmanager
+    def background(self, job=None):
         condition = self._condition
-        with condition:
-            condition.wait_for(lambda: not self._exclusive_waiters)
+        with task_lock(condition, job):
+            self._wait(lambda: not self._exclusive_waiters, job)
             self._background_requests += 1
         try:
             yield
@@ -213,16 +267,15 @@ class BrowserExecutionLock:
                 condition.notify_all()
 
     @contextmanager
-    def tab(self, tab_id, limit):
+    def tab(self, tab_id, limit, job=None):
         condition = self._condition
         ticket = object()
         with condition:
             queue = self._queued_tabs.setdefault(tab_id, [])
             queue.append(ticket)
             try:
-                condition.wait_for(lambda: queue[0] is ticket
-                                   and tab_id not in self._active_tabs
-                                   and len(self._active_tabs) < limit)
+                self._wait(lambda: queue[0] is ticket and tab_id not in self._active_tabs
+                           and len(self._active_tabs) < limit, job)
                 self._active_tabs.add(tab_id)
             finally:
                 queue.remove(ticket)
@@ -419,7 +472,8 @@ class Bridge:
                 allowed, decision = self.ask_approval(env, name, args)
             else:
                 with approval_lock:
-                    allowed, decision = self.ask_approval(env, name, args)
+                    stop = getattr(getattr(self.backend, '_step_local', None), 'task_stop', None)
+                    allowed, decision = self.ask_approval(env, name, args, **({'stop': stop} if stop else {}))
             if not allowed:
                 audit({"step": name, "env": env, "args": args, "ms": 0,
                        "preset": preset, "decision": decision})
@@ -561,19 +615,32 @@ class Bridge:
                 **{k: args[k] for k in ("limit", "viewport_only") if k in args},
             )
         elif name == "read":
+            if "fields" in args and (not isinstance(args["fields"], dict) or "selector" not in args):
+                raise ValueError("read.fields requires a row selector and named CSS columns")
+            if "context_id" in args and ("selector" not in args or not isinstance(args["context_id"], str)
+                                         or not args["context_id"] or "id" in args):
+                raise ValueError("read.context_id requires an observed control and a separate selector")
             result = self.backend.read(env, args.get("selector", "body"),
                                        int(args.get("limit", 20 if any(args.get(k) for k in
-                                           ('rows', 'options', 'links')) else 2000)),
+                                           ('rows', 'options', 'links', 'fields')) else 2000)),
                                        element_id=args.get('id'), offset=args.get('offset', 0),
                                        query=args.get('query', ''), options=args.get('options', False),
-                                       rows=args.get('rows', False), links=args.get('links', False))
+                                       rows=args.get('rows', False), links=args.get('links', False),
+                                       **{k: args[k] for k in ("fields", "context_id") if k in args})
         elif name == "shot":
             result = self.backend.screenshot(env, args.get("id"))
         elif name == "wait":
-            time.sleep(float(args.get("ms", 200)) / 1000)
+            duration = float(args.get("ms", 200)) / 1000
+            if not 0 <= duration <= 30:
+                raise ValueError("wait.ms must be between 0 and 30000")
+            stop = getattr(getattr(self.backend, '_step_local', None), 'task_stop', None)
+            if stop is None:
+                time.sleep(duration)
+            elif stop.wait(duration):
+                raise InterruptedError("DSH 已停止本次浏览器任务")
             result = {"waited_ms": args.get("ms", 200)}
         elif name == 'wait_for':
-            if any(key in args for key in ("identity", "auto_scroll", "editable", "document_token")):
+            if any(key in args for key in ("identity", "auto_scroll", "editable", "document_token", "_previous")):
                 raise ValueError("unsupported page wait condition")
             result = self.backend.wait_for(env, **args)
         elif name == "env":
@@ -593,23 +660,29 @@ class Bridge:
         lock.release()
         return False
 
-    def run_task(self, payload: dict, *, session_id: str | None = None) -> dict:
+    def run_task(self, payload: dict, *, session_id: str | None = None, job=None) -> dict:
         if not isinstance(payload, dict) or payload.get("response_format", "full") not in ("full", "compact"):
             return {"ok": False, "error": "invalid task or response_format"}
         compact = payload.get("response_format") == "compact"
         if compact:
             payload = compact_defaults(payload)
-        result = self._dispatch_task(payload, session_id)
+        if job is not None:
+            job.check()
+            result = self._dispatch_task(payload, session_id, job)
+        else:
+            result = self._dispatch_task(payload, session_id)
         return compact_result(result) if compact else result
 
-    def _dispatch_task(self, payload: dict, session_id: str | None) -> dict:
+    def _dispatch_task(self, payload: dict, session_id: str | None, job=None) -> dict:
         if session_id is not None and ("pages" in payload or payload.get("mode") == "parallel"):
-            with self.execution_lock.background():
-                return self._run_background_task(payload, session_id)
-        with self.execution_lock:
+            with self.execution_lock.background(job):
+                return self._run_background_task(payload, session_id, job)
+        with self.execution_lock.foreground(job) if job else self.execution_lock:
+            if job:
+                job.check()
             self.backend.strict_resolution = session_id is not None
             try:
-                return self._run_task(payload, session_id=session_id)
+                return self._run_task(payload, session_id=session_id, job=job)
             finally:
                 self.backend.strict_resolution = False
 
@@ -622,14 +695,17 @@ class Bridge:
 
     def _session_pages(self, session_id: str, environments: list[str]) -> dict:
         owners = {env: self._session_environment(session_id, env) for env in environments}
-        live = self.backend.live_state(max_age=0).get("envs", []) if owners else []
-        tabs = {row["env_id"]: row.get("tabs", []) for row in live}
+        if isinstance(self.backend, BrowserBackend):
+            tabs = self.backend.tab_catalog(owners.values())
+        else:
+            live = self.backend.live_state(max_age=0).get("envs", []) if owners else []
+            tabs = {row["env_id"]: row.get("tabs", []) for row in live}
         return {env: (owner, tabs.get(owner, [])) for env, owner in owners.items()}
 
     def _task_pages(self, session_id: str, environments: list[str], pages) -> dict:
         # A URL or an implicit selection needs the complete, current catalog.
         # For explicitly pinned tasks ask the native browser about each exact
-        # target instead. CDP titles are only for the activity display.
+        # target instead. CDP metadata is never proof of tab ownership.
         if (not pages or not all(page.get("tab_id") for page in pages) or
                 not isinstance(self.backend, BrowserBackend) or not self.backend.tab_status_port):
             return self._session_pages(session_id, environments)
@@ -641,12 +717,16 @@ class Bridge:
                 raise BrowserControlUnavailable("标签页已关闭或不属于所选环境")
             tabs.append(tab)
         try:
-            titles = {target["id"]: target.get("title", "") for target in self.backend.targets()}
-        except (OSError, ValueError, RuntimeError):
-            titles = {}
+            endpoints = {target["id"]: target for target in self.backend.targets()}
+        except (OSError, ValueError, RuntimeError, KeyError):
+            endpoints = {}
+        sampled = time.monotonic()
         for _, tabs in catalog.values():
             for tab in tabs:
-                tab["title"] = titles.get(tab["target_id"], "")
+                target = endpoints.get(tab["target_id"], {})
+                tab["title"] = target.get("title", "")
+                if target.get("webSocketDebuggerUrl"):
+                    tab["_endpoint"] = (sampled, target)
         return catalog
 
     def _publish_page_activity(self) -> None:
@@ -680,7 +760,24 @@ class Bridge:
             self._publish_page_activity()
         return rows
 
-    def _run_background_task(self, payload: dict, session_id: str) -> dict:
+    def _track_page_cache(self, key, active):
+        """Bound idle observations across chats. Caller holds _page_activity_lock."""
+        if not isinstance(self.backend, BrowserBackend):
+            return
+        idle = self.__dict__.setdefault('_idle_pages', {})
+        now = time.monotonic()
+        if not active and (key in self.backend.observations or key in getattr(self, 'snapshots', {})):
+            idle[key] = now
+        # Active pages are absent from this ordered dict and never evicted.
+        while idle and (len(idle) > 128 or now - next(iter(idle.values())) >= 1800):
+            oldest = next(iter(idle))
+            idle.pop(oldest)
+            self.backend.observations.pop(oldest, None)
+            getattr(self, 'snapshots', {}).pop(oldest, None)
+        if active:
+            idle.pop(key, None)
+
+    def _run_background_task(self, payload: dict, session_id: str, job=None) -> dict:
         if self.permissions.get("kill_switch"):
             return {"ok": False, "error": "bridge disabled by kill_switch"}
         if payload.get("mode", "parallel") != "parallel":
@@ -724,6 +821,7 @@ class Bridge:
 
         jobs = {}
         titles = {}
+        endpoints = {}
         planned = {}
         for page in pages if pages is not None else [{"env": env} for env in environments]:
             env = page["env"]
@@ -765,14 +863,17 @@ class Bridge:
             planned[key] = (tab_id, env, owner, url, steps)
 
         for tab_id, env, owner, url, steps in planned.values():
+            if job:
+                job.check()
             if tab_id is None:
                 if needs_approval(str(self.permissions.get("preset", "full")), "new_tab"):
-                    with self._approval_lock:
-                        approved, reason = self.ask_approval(owner, "new_tab", {"url": url})
+                    with task_lock(self._approval_lock, job):
+                        approved, reason = self.ask_approval(owner, "new_tab", {"url": url},
+                                                             **({"stop": job.stop} if job else {}))
                     if not approved:
                         return {"ok": False, "error": f"approval {reason}", "env": env}
                 try:
-                    with self._background_open_lock:
+                    with task_lock(self._background_open_lock, job):
                         current_owner, tabs = self._session_pages(session_id, [env])[env]
                         if current_owner != owner:
                             raise PermissionError("本会话的账号目标已变化")
@@ -780,6 +881,8 @@ class Bridge:
                                    and page_url(tab.get("url")) == page_url(url)]
                         if len(matches) > 1:
                             return selection_required(env, matches)
+                        if job:
+                            job.check()
                         tab_id = (matches[0]["target_id"] if matches
                                   else self.backend.open_background_tab(owner, url))
                 except (RuntimeError, ValueError, PermissionError) as exc:
@@ -787,31 +890,39 @@ class Bridge:
             if tab_id in jobs:
                 return {"ok": False, "error": "标签页重复", "tab_id": tab_id}
             jobs[tab_id] = (env, owner, steps)
-            titles[tab_id] = next((tab.get("title") or tab.get("url", "")
-                                   for tab in catalog[env][1] if tab.get("target_id") == tab_id),
-                                  url or "")
+            tab = next((t for t in catalog[env][1] if t.get("target_id") == tab_id), {})
+            titles[tab_id] = tab.get("title") or tab.get("url", url or "")
+            if tab.get("_endpoint"):
+                endpoints[tab_id] = tab["_endpoint"]
 
-        def run_page(job):
-            with self.execution_lock.tab(job[0], limit):
-                return run_active_page(job)
+        def run_page(page):
+            try:
+                with self.execution_lock.tab(page[0], limit, job):
+                    return run_active_page(page)
+            except InterruptedError:
+                return {"ok": False, "env": page[1][0], "results": [], "action_sent": False,
+                        "error_code": "TAB_TASK_CANCELLED"}
 
-        def run_active_page(job):
-            tab_id, (env, _, _) = job
-            stop = threading.Event()
+        def run_active_page(page):
+            tab_id, (env, owner, _) = page
+            cache_key = session_id, owner, tab_id
+            stop = job.page_stop() if job else threading.Event()
             activity_key = (session_id, tab_id)
             with self._page_activity_lock:
+                self._track_page_cache(cache_key, True)
                 self._page_activity[activity_key] = (env, titles[tab_id], stop)
             try:
                 self._publish_page_activity()
-                return execute_page(job, stop)
+                return execute_page(page, stop)
             finally:
                 with self._page_activity_lock:
                     self._page_activity.pop(activity_key, None)
                     self._page_waiting.discard(activity_key)
+                    self._track_page_cache(cache_key, False)
                 self._publish_page_activity()
 
-        def execute_page(job, stop):
-            tab_id, (env, owner, steps) = job
+        def execute_page(page, stop):
+            tab_id, (env, owner, steps) = page
             results = []
             activity_key = (session_id, tab_id)
             def set_waiting(waiting):
@@ -828,9 +939,12 @@ class Bridge:
                 if self._session_environment(session_id, env) != owner:
                     raise PermissionError("本会话的账号目标已变化")
 
-            with self.backend.background_page(session_id, owner, tab_id, authorize, set_waiting, stop=stop):
-                for step in steps:
-                    name, args = next(iter(step.items()))
+            hint = {"endpoint": endpoints[tab_id]} if tab_id in endpoints else {}
+            with self.backend.background_page(session_id, owner, tab_id, authorize, set_waiting, stop=stop, **hint):
+                reads = (isinstance(self.backend, BrowserBackend) and
+                         not needs_approval(str(self.permissions.get("preset", "full")), "read"))
+                plan = page_steps(steps) if reads else (next(iter(step.items())) for step in steps)
+                for name, args in plan:
                     dispatched = False
                     try:
                         authorize()
@@ -854,7 +968,23 @@ class Bridge:
                         with self.backend.step_context():
                             self.backend._cdp(owner)
                             dispatched = True
-                            result = self._run_step(owner, step, session_id)
+                            if name == "read" and isinstance(args, list):
+                                started = time.perf_counter()
+                                rows = self.backend.read_windows(owner, args)
+                                # Results stay private until both checks still match.
+                                authorize()
+                                if self.backend._owned_background_tab(owner, tab_id) is None:
+                                    raise BrowserControlUnavailable("读取期间标签页已关闭或不属于所选环境")
+                                ms = round((time.perf_counter() - started) * 1000 / len(rows), 2)
+                                preset = str(self.permissions.get("preset", "full"))
+                                audit([{"step": "read", "env": owner, "args": a, "ms": ms,
+                                        "session_id": session_id, "preset": preset, "decision": "allow",
+                                        "batch_size": len(rows)} for a in args[:len(rows)]])
+                                results.extend({"step": "read", **row, "ms": ms} for row in rows)
+                                if rows[-1].get("ok") is False:
+                                    return {"ok": False, "env": env, "results": results}
+                                continue
+                            result = self._run_step(owner, {name: args}, session_id)
                         results.append(result)
                         if result.get("ok") is False or result.get("denied") or result.get("error"):
                             return {"ok": False, "env": env, "results": results}
@@ -866,6 +996,10 @@ class Bridge:
                             failure["error_code"] = "TAB_IN_USE"
                         elif isinstance(exc, InterruptedError):
                             failure["error_code"] = "TAB_TASK_CANCELLED"
+                        elif isinstance(exc, BrowserControlUnavailable):
+                            failure["error_code"] = exc.error_code
+                        elif isinstance(exc, PermissionError):
+                            failure["scope_denied"] = True
                         return failure
             return {"ok": True, "env": env, "results": results}
 
@@ -873,14 +1007,24 @@ class Bridge:
         if len(jobs) == 1:
             # The HTTP handler already owns a thread. Preserve the same tab
             # queue and global concurrency limit without spawning a worker.
-            results = {tab_id: run_page((tab_id, job)) for tab_id, job in jobs.items()}
+            results = {tab_id: run_page((tab_id, plan)) for tab_id, plan in jobs.items()}
         else:
             with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="background-tab") as workers:
                 results = dict(zip(jobs, workers.map(run_page, jobs.items())))
         return {"ok": all(result["ok"] for result in results.values()),
                 "mode": "parallel", "per_page": results}
 
-    def _run_task(self, payload: dict, *, session_id: str | None = None) -> dict:
+    def _enter_foreground(self, session_id, env):
+        # Foreground CDP connections and the last public observation are keyed
+        # by environment. A different conversation must start with a fresh view.
+        owners = self.__dict__.setdefault("_foreground_owners", {})
+        if owners.get(env) != session_id:
+            self.backend.observations.pop(env, None)
+            self.snapshots.pop(env, None)
+            self.backend._drop_session(env)
+            owners[env] = session_id
+
+    def _run_task(self, payload: dict, *, session_id: str | None = None, job=None) -> dict:
         if self.permissions.get("kill_switch"):
             return {"ok": False, "error": "bridge disabled by kill_switch"}
         steps = payload.get("steps") or []
@@ -941,6 +1085,8 @@ class Bridge:
             for step in steps:
                 dispatched = False
                 try:
+                    if job:
+                        job.check()
                     if session_id is not None:
                         # Starting authorization is atomic with saves. Allow
                         # this in-flight step to finish, but don't hold the
@@ -956,6 +1102,8 @@ class Bridge:
                             self.ensure_live(effective_env)
                             activated = True
                         dispatched = True
+                        if job:
+                            job.check()
                         steps_out.append(self.run_step(effective_env, step, session_id))
                     else:
                         self.ensure_live(effective_env)
@@ -990,7 +1138,14 @@ class Bridge:
                 else:
                     effective_env = manager.selected_session(one_env) if manager else one_env
                 token = tracker.begin(effective_env) if tracker else None
-                execute_for(one_env, effective_env)
+                if session_id and isinstance(self.backend, BrowserBackend):
+                    if job:
+                        job.check()
+                    self._enter_foreground(session_id, effective_env)
+                    with self.backend.foreground_task(job.stop if job else None):
+                        execute_for(one_env, effective_env)
+                else:
+                    execute_for(one_env, effective_env)
             except Exception as exc:
                 # A failed account mapping must not silently disappear from a
                 # multi-environment task or turn its summary into success.
@@ -1026,7 +1181,7 @@ class Bridge:
         elif effective_mode == "sequential":
             for one_env in targets:
                 run_for(one_env)
-                if fail_fast and not results[one_env]["ok"]:
+                if (job and job.stop.is_set()) or (fail_fast and not results[one_env]["ok"]):
                     break
         else:
             from concurrent.futures import ThreadPoolExecutor
@@ -1250,6 +1405,7 @@ def start_workbench_watchdog(bridge: "Bridge") -> None:
 
 
 def make_handler(bridge: Bridge, token: str):
+    browser_jobs = BrowserJobs()
     agent_gateway_lock = threading.Lock()
     def addon_gateway():
         with agent_gateway_lock:
@@ -1267,6 +1423,15 @@ def make_handler(bridge: Bridge, token: str):
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                # Aborted keep-alive clients may leave while we read the next
+                # request line. There is no second request or response to retry.
+                self.close_connection = True
 
         def log_message(self, fmt: str, *args) -> None:        # noqa: A003
             return
@@ -1304,12 +1469,17 @@ def make_handler(bridge: Bridge, token: str):
 
         def _send(self, payload: dict, status: int = 200) -> None:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(errors="replace")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self._cors()
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self._cors()
+                self.end_headers()
+                self.wfile.write(body)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                # A cancelling plugin can close the original HTTP connection
+                # while the worker is returning. Never send a second response.
+                self.close_connection = True
 
         def do_OPTIONS(self) -> None:                          # noqa: N802
             self.send_response(204)
@@ -1682,9 +1852,20 @@ def make_handler(bridge: Bridge, token: str):
                                             "url": tab.get("url", ""), "selected": tab.get("selected")}
                                            for tab in catalog[env["env_id"]][1] if tab.get("target_id")]
                     self._send({"ok": True, **scope, "envs": envs})
-                elif self.path == "/v1/session/task":
+                elif self.path in ("/v1/session/task", "/v1/session/task/cancel"):
+                    cancel = self.path.endswith('/cancel')
+                    if not isinstance(payload, dict):
+                        self._send({"ok": False, "error": "invalid task"}, 400)
+                        return
                     session_id = bridge.browser_scopes.session_key(payload.get("session_id"))
-                    self._send(bridge.run_task(payload.get("task") or {}, session_id=session_id))
+                    if cancel or "call_id" in payload or "attempt_id" in payload:
+                        if ("Origin" in self.headers or not token or
+                                self.headers.get("Authorization") != f"Bearer {token}"):
+                            self._send({"ok": False, "error": "unauthorized"}, 401)
+                            return
+                        self._send(browser_jobs.dispatch(session_id, payload, bridge.run_task, cancel=cancel))
+                    else:
+                        self._send(bridge.run_task(payload.get("task") or {}, session_id=session_id))
                 elif self.path == "/v1/task":
                     self._send(bridge.run_task(payload))
                 elif self.path == "/v1/ping":

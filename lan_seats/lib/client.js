@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
 
     const BASE = 'http://127.0.0.1:8799';
     const TOKEN = '__BLUEBEAN_BRIDGE_TOKEN_INJECTED_AT_RUNTIME__';
-    const BLUEBEAN_VERSION = '1.1.1'; // Synchronized with bluebean_version.VERSION at runtime.
+    const BLUEBEAN_VERSION = '1.1.4'; // Synchronized with bluebean_version.VERSION at runtime.
 
     function createProjectLink() {
       const link = document.createElement('a');

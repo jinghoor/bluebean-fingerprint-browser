@@ -244,6 +244,9 @@ class Relay:
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server = None
+        # asyncio only keeps weak references to tasks. While both sides are
+        # waiting on flow control, a live connection can otherwise be collected.
+        self._handlers: set[asyncio.Task] = set()
         self._port = 0
         self._error: str | None = None
 
@@ -322,6 +325,10 @@ class Relay:
     # -- dispatch ----------------------------------------------------------
     async def _handle(self, reader: asyncio.StreamReader,
                       writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._handlers.add(task)
+            task.add_done_callback(self._handlers.discard)
         try:
             if self.spec.mode == "socks5":
                 await self._socks5(reader, writer)

@@ -2123,6 +2123,11 @@ std::string EnvManager::SeedForPartition(
 }
 
 std::map<std::string, base::ListValue> EnvManager::CollectLiveTabs() const {
+  return CollectTabsForOwners({});
+}
+
+std::map<std::string, base::ListValue> EnvManager::CollectTabsForOwners(
+    const std::set<std::string>& owners) const {
   // The DevTools target id is the only exact handle automation can use to address a
   // tab: url/title can repeat and visibility cannot distinguish two windows.
   std::map<std::string, base::ListValue> tabs;
@@ -2140,8 +2145,11 @@ std::map<std::string, base::ListValue> EnvManager::CollectLiveTabs() const {
         }
         for (int i = 0; i < strip->count(); ++i) {
           content::WebContents* contents = strip->GetWebContentsAt(i);
+          if (!contents || contents->IsBeingDestroyed()) {
+            continue;
+          }
           const std::string env_id = EnvIdOf(contents);
-          if (!contents || env_id.empty()) {
+          if (env_id.empty() || (!owners.empty() && !owners.contains(env_id))) {
             continue;
           }
           base::DictValue tab;
@@ -2152,7 +2160,8 @@ std::map<std::string, base::ListValue> EnvManager::CollectLiveTabs() const {
           tab.Set("selected", contents == strip->GetActiveWebContents());
           // The partition is the tab's identity: reporting it lets verification assert on data instead of guessing
           // which DevTools target is "the one the product adopted".
-          if (content::SiteInstance* site_instance = contents->GetSiteInstance()) {
+          if (content::SiteInstance* site_instance = contents->GetSiteInstance();
+              owners.empty() && site_instance) {
             const content::StoragePartitionConfig& partition =
                 site_instance->GetSecurityPrincipal().GetStoragePartitionConfig();
             tab.Set("partition", partition.partition_name());
@@ -2238,6 +2247,7 @@ std::string EnvManager::DescribeStateJson() const {
   root.Set("shared_agent_input", true);
   if (automation_server_ && automation_server_->listening()) {
     root.Set("tab_status_version", 1);
+    root.Set("tab_catalog_version", 1);
     root.Set("tab_status_port", automation_server_->port());
   }
   root.Set("envs", std::move(list));

@@ -180,7 +180,7 @@ export function apply(ctx) {
           + '每次observe或scroll更新本会话该页全部元素id，只用最新完整id，不猜测e0。目标可用就直接act/type，工具会检查状态和遮挡、滚动到目标。需要布局时observe({visual:true})，仅visual_status=captured可使用该图。'
           + '站内搜索优先用真实控件，把type、act提交和wait_for结果合并；除非用户给出网址或没有可用控件，不拼搜索URL。'
           + 'dom_ready后即可操作，不等整页加载。用wait_for等待准确selector/text/url，提交后确认业务结果。STALE_OBSERVATION先重新observe，PAGE_CONDITION_TIMEOUT先检查页面，不自动重放。'
-          + '输入仅verified=true表示已回读核对。EDIT_NOT_VERIFIED时先检查页面格式、长度和校验状态，禁止重复输入或继续提交。'
+          + '仅verified=true表示已回读。EDIT_NOT_VERIFIED或FORM_STATE_CHANGED请检查网页校验和填写结果，禁止直接重试或继续提交。重复列表优先用read.fields。'
           + 'BROWSER_CONTROL_UNAVAILABLE表示控制连接不可用，不代表环境已关闭；停止当前浏览器任务，不反复environment_open，不改用shell/pwsh或其它通道，不仅凭该错误要求用户重启电脑。'
           + '环境和账号代理管理必须使用environment_*工具，不要用页面点击配置表单。可查询、新建/编辑/删除环境、管理多账号、真实代理测试、批量导入、备份恢复，并可用environment_fingerprint读取单个环境的浏览器身份、设备、语言、字体、WebGL和网络落地信息；该工具不读取Cookie、密码、2FA或网站登录数据。常见平台直接用facebook/instagram/tiktok/x/amazon；不熟悉的平台或CSV格式再查environment_catalog，不必每次重复查目录。'
           + '用户未指定名称时，新建环境省略env_id和display_name，由蓝豆自动命名。同时保存账号用一次environment_save(initial_accounts:[{platform_id,login,...}])。编辑用返回的env_id/revision及账号revision，只提交要改的字段。成功响应已读回验证，跨轮或冲突时再读取最新版本。'
@@ -200,10 +200,7 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'browser_ping',
     description:
-      'List only the browser environments selected for THIS conversation. ' +
-      'Set include_tabs:true to obtain stable tab IDs for background tasks. ' +
-      'Use before a browser task only when the user needs browser interaction. ' +
-      'No environments selected means browser access is disabled; ask the user to select them in 浏览器环境.',
+      '仅列出本会话已选环境。需要标签页ID时用include_tabs:true。未选时请用户在「浏览器环境」中授权。',
     parameters: { type: 'object', properties: { include_tabs: { type: 'boolean' } }, additionalProperties: false },
     output: { schema: { type: 'object' }, render: (_args, value) => rendered(value) },
     async execute(args, exec) {
@@ -214,31 +211,19 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'browser_task',
     description:
-      '仅操作本对话授权的蓝豆环境。默认parallel按标签页并行，同页steps按序执行，失败即停。' +
-      'env单个、targets多个或省略使用已选；["*"]仅指已选。pages:[{env,tab_id,steps}]可覆盖公共steps。' +
-      '省略tab_id使用选中页；用户给出网址用pages:[{env,url}]复用或后台打开，后续goto。per_page按tab_id返回。' +
-      'TAB_SELECTION_REQUIRED请用户选择，TAB_IN_USE或标签关闭就停止。不得跨页复用id。\n' +
-      '步骤示例（每步一个动作）\n' +
-      '• 已知控件名可用target代替id，如{type:{target:"标题",text:"示例"}},{act:{target:{name:"编辑",role:"button",row:"项目一"}}}。全名须唯一，支持within、timeout_ms；歧义先observe。\n' +
-      '• {observe:{query:"保存",role:"button",limit:8}} 各参数可选。按名称/提示/标识包含匹配，role精确，viewport_only仅视口。' +
-      'within传CSS限定容器，row区分同名按钮。动态控件可加timeout_ms(≤10000)等待出现并直接取id。默认48个，最多240，offset传next_offset续查。每次observe或scroll产生新的opaque id，原样复制。' +
-      '需要布局用visual:true，语义不清用accessibility:true。response_format:"full"可取详细属性。\n' +
-      '• {read:{selector:"article",query:"价格",limit:500}} 默认正文，可用id指定控件，offset续读。' +
-      '表格/ARIA网格用{read:{selector:"table",rows:true,query,limit:20}}获取表头和行，链接列表用links:true。' +
-      '原生select预览不足时{read:{id,options:true,query,offset,limit}}，首次用next_option_offset，后续用next_offset。\n' +
-      '• {type:{id,text,replace:true}} 默认追加，支持富文本；要求逐字输入时typing:"keys"。{clear:{id}}，{key:{id,keys:["ENTER"]}}，' +
-      '{act:{id,action:"click"}} 也可hover/focus。{check:{id,checked:true}} 支持原生及ARIA开关。' +
-      '{select:{id,values:["值或标签"]}} 原生选择框，{menu_select:{id,path:["分类","子项"]}} 自定义菜单，' +
-      '{date_time:{id,value:"2026-12-25"}} 用HTML格式，{range:{id,value:50}}，{drag:{from,to}}。\n' +
-      '• {scroll:{delta_y:480,x,y}} 可指定滚动区域，结果自带新观察。{scroll_into_view:{id}} 或selector，' +
-      '{canvas:{action:"connect",selector:"#board",from_point:[10,20],to_point:[70,90]}} 支持move/pan/zoom/edit/disconnect/cancel。\n' +
-      '• {goto:{url}}，{wait_for:{selector:"#result",text:"完成",state:"visible",timeout_ms:5000}}，' +
-      '可用id代替selector，支持精确url、url_contains、text_absent、value、checked、selected、expanded及stable_ms。state可选dom/visible/hidden/complete/actionable。' +
-      '优先等待业务结果，禁止重放结果不明的动作。{accessibility:{limit:60}}。仅必要时{wait:{ms:200}}。\n' +
-      '• 仅明确需要前台操作时mode:"sequential"，它会激活环境并返回per_env。此模式可用' +
-      '{new_tab:{url}}、{switch_tab:{index}}、{close_tab:{}}、{dialog:{accept:true}}、' +
-      '{upload_file:{id,path}}（用户提供的文件）、{download_wait:{wait:false}}（下载前设置、点击后再用wait:true核对）、' +
-      '{clipboard:{mode:"write",text}}（仅用户要求）。弹窗需先处理再继续。',
+      '仅操作本对话授权环境。默认parallel按页并行，同页steps顺序执行，失败即停。env单个或targets多个，省略或["*"]仅指已选。' +
+      'pages:[{env,tab_id,steps}]可覆盖公共steps，省略tab_id用选中页。用户给网址用{env,url}复用或后台打开。per_page按tab_id返回。' +
+      'TAB_SELECTION_REQUIRED请用户选页，TAB_IN_USE或关闭时停止。每步一个动作。\n' +
+      '已知唯一全名用target代替id，如{type:{target:"标题",text:"示例"}},{act:{target:{name:"编辑",role:"button",row:"项目一"}}}。' +
+      '歧义先{observe:{query:"保存",role:"button",limit:8}}。可选within(CSS)、timeout_ms≤10000、viewport_only、visual:true、accessibility:true。' +
+      '观察或滚动后只用该页最新opaque id。默认48，最多240，offset传next_offset续查。response_format:"full"取详情。\n' +
+      '正文{read:{selector,query,offset,limit}}或指定id。读同源子页或开放Shadow DOM时，selector配context_id传该区域最新控件id。重复卡片优先{read:{selector:".card",fields:{名称:".name",价格:".price"},limit:50}}，' +
+      '按headers读rows，null核对issues。表格用rows:true，链接links:true，下拉options:true，续读用next_option_offset或next_offset。\n' +
+      '{type:{id,text,replace:true}}默认追加，可typing:"keys"。{clear:{id}}、{key:{id,keys:["ENTER"]}}、{act:{id,action:"click"}}可hover/focus、' +
+      '{check:{id,checked:true}}、{select:{id,values:["值或标签"]}}、{menu_select:{id,path:["分类","子项"]}}、{date_time:{id,value}}、{range:{id,value}}、{drag:{from,to}}。' +
+      '{scroll:{delta_y:480,x,y}}自带观察，{scroll_into_view:{id}}或selector。canvas支持move/pan/zoom/edit/connect/disconnect/cancel。\n' +
+      '{goto:{url}}、{wait_for:{selector:"#result",text:"完成",state:"visible",timeout_ms:5000}}。可换id，支持url、url_contains、text_absent、value、checked、selected全量、expanded、stable_ms。' +
+      'state取dom/visible/hidden/complete/actionable。结果不明勿重放。仅前台需要mode:"sequential"返回per_env，可用new_tab、switch_tab、close_tab、dialog、upload_file（用户提供）、download_wait、clipboard（仅用户要求）。',
     parameters: {
       type: 'object',
       properties: {
@@ -266,12 +251,33 @@ export function apply(ctx) {
       const task = { mode: 'parallel', response_format: 'compact', ...args }
       const session_id = sessionOf(exec)
       if (exec.signal?.aborted) return { ok:false, action_sent:false, error_code:'TASK_CANCELLED' }
+      // Stable across delivery retries, unique per HTTP attempt. A second
+      // attempt cannot cancel the first one or receive its previous response.
+      const call_id = createHash('sha256').update(JSON.stringify([
+        session_id, 'browser_task', exec.callId || randomUUID()
+      ])).digest('hex')
+      const ticket = { session_id, call_id, attempt_id:randomUUID().replaceAll('-', '') }
+      const timeout = AbortSignal.timeout(180000)
+      const signal = exec.signal ? AbortSignal.any([timeout, exec.signal]) : timeout
+      let stopping
+      const cancel = () => {
+        stopping ??= call('/v1/session/task/cancel', ticket, AbortSignal.timeout(3000)).catch(() => null)
+      }
+      signal.addEventListener('abort', cancel, {once:true})
       try {
-        return await call('/v1/session/task', { session_id, task })
+        return await call('/v1/session/task', { ...ticket, task }, signal)
       } catch {
+        if (signal.aborted) {
+          cancel()
+          await stopping
+          return { ok:false, outcome_unknown:true, error_code:timeout.aborted ? 'TASK_TIMEOUT' : 'TASK_CANCELLED',
+            error:'已请求停止，请核对已完成的步骤，不要重放点击、提交或输入。' }
+        }
         // The server may have committed a previous step before losing the response.
         return { ok:false, outcome_unknown:true, error_code:'TASK_RESPONSE_LOST',
           error:'未收到完整任务结果，请先核对原标签页状态，不要重放点击、提交或输入。' }
+      } finally {
+        signal.removeEventListener('abort', cancel)
       }
     },
   })

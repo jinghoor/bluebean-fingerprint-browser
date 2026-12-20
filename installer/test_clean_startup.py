@@ -132,6 +132,46 @@ class PayloadTests(unittest.TestCase):
     def test_clean_application_passes(self):
         self.assertTrue(assert_clean_payload(self.app)['passed'])
 
+    def test_release_versions_and_runtime_modules_match(self):
+        spec = importlib.util.spec_from_file_location('bluebean_installer_builder', ROOT / 'build-installer.py')
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        version = builder.VERSION
+        rc = (ROOT / 'installer/product_version.rc').read_text(encoding='utf-8')
+        self.assertIn(f'#define BlueBeanVersionText "{version}"', rc)
+        self.assertIn(f'#define BlueBeanVersionNumber {version.replace(".", ",")},0', rc)
+        self.assertIn(f'#define ProductVersion "{version}"',
+                      (ROOT / 'installer/BlueBean.iss').read_text(encoding='utf-8-sig'))
+        self.assertIn(f"const BLUEBEAN_VERSION = '{version}';",
+                      (ROOT / 'lan_seats/lib/client.js').read_text(encoding='utf-8'))
+        self.assertTrue({'bluebean_version.py', 'browser_task_control.py', 'page_dom.py',
+                         'page_readiness.py'} <= builder.local_python_modules())
+
+    def test_baseline_copies_runtime_without_local_scripts_or_settings(self):
+        spec = importlib.util.spec_from_file_location('bluebean_installer_builder', ROOT / 'build-installer.py')
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        runtime = ['BlueBean.exe', 'browser/chrome.exe', 'browser/chrome.dll',
+                   'dsh/DeepSeek Harness.exe', 'dsh/resources/app.asar', 'runtime/python.exe',
+                   'tools/BlueBeanProxy.exe', 'licenses/BlueBeanProxy-source.zip', 'licenses/Chromium-LICENSE']
+        local = ['developer.py', 'helper.pyw', 'tools/test-tool.exe', 'licenses/local.txt',
+                 'assets/personal.png', 'runtime/lib/debug.pyc', 'browser/old.pdb',
+                 'dsh/resources/debug.log', 'dsh/resources/backup.bak', '.work/private.txt']
+        for name in runtime + local:
+            path = self.app / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('fixture', encoding='utf-8')
+        target = self.app.parent / 'Staged'
+        builder.copy_installed_app(self.app, target)
+        self.assertEqual(set(runtime), {p.relative_to(target).as_posix()
+                                       for p in target.rglob('*') if p.is_file()})
+        with self.assertRaises(FileExistsError):
+            builder.copy_installed_app(self.app, target)
+        builder.copy_updated_product_sources(target)
+        self.assertTrue(assert_clean_payload(target)['passed'])
+        self.assertEqual((target / '_dsh_web.py').read_bytes(), (ROOT / '_dsh_web.py').read_bytes())
+        self.assertTrue(all((self.app / path).is_file() for path in local))
+
     def test_offline_welcome_ships_in_new_build_and_refresh(self):
         spec = importlib.util.spec_from_file_location('bluebean_installer_builder', ROOT / 'build-installer.py')
         builder = importlib.util.module_from_spec(spec)

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.4 - 2026-12-20
+
+- Ship the Windows x64 installer with Chromium 158.0.8122.0, DSH 0.3.0-rc.4, the proxy worker and the private Python and Node.js runtimes.
+- Build the setup bootstrap alongside the native launcher and sandbox permission helper. Keep local scripts and settings out of installations packaged from a runtime baseline.
+
+### DSH browser control
+
+- Resolve live tabs through a scoped, read-only native catalog. Retain per-event ownership checks and support earlier kernels.
+- Validate full target identities and form values, avoid nested controls when clicking a parent and reject changed or ambiguous targets.
+- Share work across adjacent plain reads, extract repeated cards with `read.fields` and reduce delays for stable targets and background pointer movement.
+- Scope reads to observed controls in same-origin frames and open shadow roots with `read.context_id`. Reject stale routes and edits that would overwrite changed values.
+- Retry opening a temporarily locked audit file on Windows while keeping browser actions and partial writes single-shot.
+- Hold live proxy relay handlers until completion so garbage collection during parallel page loads cannot drop an active connection.
+- Release Windows ephemeral ports promptly after complete one-shot tab status and catalog replies. Keep all per-input authorization and ownership checks.
+- Propagate cancellation to queued and active tasks. Suppress duplicate deliveries within a bounded in-memory window and release idle observations.
+- See [DSH 浏览器任务](docs/browser-bridge.md) for examples and [本地实测](docs/browser-control-2026-12-20.md) for performance, regressions and limitations.
+
 ## 1.1.3 add-on management - 2026-12-20
 
 - Add a searchable card view for DSH skills, MCP servers and browser extensions after the proxy library in My Environments. Show source, version, availability and actions, including MCP connection checks and local skill recovery.

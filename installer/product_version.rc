@@ -1,9 +1,9 @@
 #pragma code_page(65001)
 #ifndef BlueBeanVersionText
-#define BlueBeanVersionText "1.1.3"
+#define BlueBeanVersionText "1.1.4"
 #endif
 #ifndef BlueBeanVersionNumber
-#define BlueBeanVersionNumber 1,1,3,0
+#define BlueBeanVersionNumber 1,1,4,0
 #endif
 
 1 VERSIONINFO

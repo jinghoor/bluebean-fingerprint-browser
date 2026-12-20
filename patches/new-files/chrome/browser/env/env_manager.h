@@ -191,6 +191,9 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
 
   // Snapshot for the command channel / CLI, as JSON.
   std::map<std::string, base::ListValue> CollectLiveTabs() const;
+  // Read a fresh, limited tab catalog without exporting environment settings.
+  std::map<std::string, base::ListValue> CollectTabsForOwners(
+      const std::set<std::string>& owners) const;
   // A missing value means the exact page is not in this environment's
   // live strips. A background page has a value of false.
   std::optional<bool> SelectionForTarget(const std::string& env_id,

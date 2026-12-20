@@ -66,6 +66,36 @@ const { tmpdir } = require('node:os')
     assert.equal(pageTasks[0].task.response_format,'compact')
     await run('browser_task', { response_format:'full', steps:[{observe:{limit:120}}] }, 'detail')
     assert.equal(pageTasks[2].task.response_format,'full')
+    assert(registry.get('browser_task').description.includes('fields'))
+    assert(prompt.text({agent}).includes('FORM_STATE_CHANGED'))
+    await run('browser_task',{steps:[{read:{selector:'article',fields:{名称:'b'}}}]},'detail')
+    assert.match(pageTasks[2].call_id,/^[0-9a-f]{64}$/)
+    assert.match(pageTasks[2].attempt_id,/^[0-9a-f]{32}$/)
+    assert.equal(pageTasks[2].call_id,pageTasks[3].call_id)
+    assert.notEqual(pageTasks[2].attempt_id,pageTasks[3].attempt_id)
+    assert.notEqual(pageTasks[0].call_id,pageTasks[2].call_id)
+    assert(!JSON.stringify(pageTasks[3].task).includes('call_id'))
+    count++
+    const sent = []
+    global.fetch = (url,options) => {
+      const data = JSON.parse(options.body)
+      sent.push({url,data})
+      if (String(url).endsWith('/cancel')) return Promise.resolve({ok:true,json:async()=>({ok:true})})
+      return new Promise((resolve,reject) => {
+        options.signal.addEventListener('abort',()=>reject(options.signal.reason),{once:true})
+      })
+    }
+    const stopping = new AbortController()
+    const active = registry.get('browser_task').execute({steps:[{wait:{ms:1000}}]},
+                                                          {...exec('stop'),signal:stopping.signal})
+    stopping.abort()
+    const stopped = await active
+    assert.equal(stopped.error_code,'TASK_CANCELLED')
+    assert(stopped.outcome_unknown)
+    assert.equal(sent.length,2)
+    assert.equal(sent[1].url,sent[0].url+'/cancel')
+    const {task:unused,...onlyTicket}=sent[0].data
+    assert.deepEqual(sent[1].data,onlyTicket)
     count++
     let requests = 0
     global.fetch = async () => { requests++;throw new Error('connection lost') }
