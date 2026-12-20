@@ -64,11 +64,11 @@ def create_splash(tk, ttk):
         canvas.create_image(width // 2, 87, image=logo)
         canvas.create_text(width // 2, 177, text="蓝豆指纹浏览器",
                            fill="#1f2937", font=("Microsoft YaHei UI", 17, "bold"))
-        canvas.create_text(width // 2, 211, text=("正在启动中" if FIRST_RUN_MARKER.is_file()
-                                               else "首次启动，正在准备运行环境"),
+        canvas.create_text(width // 2, 211, text=("正在打开浏览器" if FIRST_RUN_MARKER.is_file()
+                                               else "首次启动，正在准备浏览器"),
                            fill="#64748b", font=("Microsoft YaHei UI", 11))
         if not FIRST_RUN_MARKER.is_file():
-            canvas.create_text(width // 2, 235, text="仅首次需要准备运行环境，后续启动将自动跳过",
+            canvas.create_text(width // 2, 235, text="助手会在侧栏加载，您可以先浏览网页",
                                fill="#64748b", font=("Microsoft YaHei UI", 9))
 
         # A small indeterminate track communicates progress without a timer-heavy widget.
@@ -192,30 +192,18 @@ def main() -> int:
         return run_without_splash()
 
     result: dict[str, int] = {}
-    started_at = time.monotonic()
     started_epoch = time.time()
-    first_run = not FIRST_RUN_MARKER.is_file()
 
     def worker() -> None:
         result["code"] = run_target()
         result["done"] = 1
 
     def finish_when_ready() -> None:
-        if result.get("done") and time.monotonic() - started_at >= 0.8:
+        if result.get("done"):
             if result.get("code"):
                 show_startup_failure(started_epoch, root)
-            if first_run and result.get("code") == 0 and not FIRST_RUN_MARKER.is_file():
-                failed = False
-                try:
-                    import json
-                    status = json.loads((PRODUCT_DATA / ".startup-services.json").read_text(encoding="utf-8"))
-                    failed = (status.get("started_at", 0) >= started_epoch - 1 and
-                              status.get("status") in ("failed", "bridge-unavailable", "workbench-unavailable", "attachment-unavailable"))
-                except (OSError, ValueError):
-                    pass
-                if not failed and time.monotonic() - started_at < 90:
-                    root.after(100, finish_when_ready)
-                    return
+            # Chrome owns the loading rail from its first frame, including
+            # on an empty profile. The topmost splash must not cover setup.
             root.destroy()
             return
         root.after(80, finish_when_ready)

@@ -1,9 +1,8 @@
 """Browser side of the bridge: CDP client + environment resolution.
 
 Kept separate from the HTTP server so the same code can be used by probes and tests.
-Resolution rule: a target belongs to an environment when its URL carries `?e=<env>`
-(how our probes navigate) or, for the active environment, when it is the only visible
-page target. Everything else is an error rather than a silent wrong-tab action.
+Session tasks require an exact live page id from the native browser. Test
+probes without a session also support the legacy URL-based resolution path.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from _nowindow import no_window
+from page_dom import GEOMETRY_JS, NAME_JS, element_expression
 from page_readiness import readiness, wait_for as wait_for_page
 
 import sys
@@ -66,6 +66,15 @@ STATE_FILE = PROFILE / "Default" / "envs.json"
 DEVTOOLS_PORT_FILE = PROFILE / "DevToolsActivePort"
 OBSERVE_DEFAULT_LIMIT = 160
 OBSERVE_MAX_LIMIT = 240
+# Do not transfer these common defaults once per control over the local
+# DevTools socket. Restore them before exposing a full observation.
+_ELEMENT_DEFAULTS = {
+    "href": "", "visual_only": False, "value": "", "disabled": False,
+    "clickable": True, "occluded": False, "editable": False, "contenteditable": None,
+    "input_type": None, "aria_haspopup": None, "aria_expanded": None,
+    "aria_selected": None, "aria_current": None, "aria_level": None,
+    "menu_role": None, "custom_control": False, "control_kind": None,
+}
 # Local control traffic must never inherit an Internet/system proxy.
 LOOPBACK_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -107,6 +116,8 @@ class BrowserBackend:
         self._runtime_cache = None
         self._live_lock = threading.RLock()
         self._runtime_lock = threading.RLock()
+        self._status_lock = threading.Lock()
+        self._status_retry_after = 0.0
         self._step_local = threading.local()
 
     @contextmanager
@@ -356,7 +367,50 @@ class BrowserBackend:
             self._step_local.background_on_wait = None
             self._step_local.background_stop = None
 
+    @property
+    def tab_status_port(self) -> int | None:
+        # Cache protocol discovery only. A cached list never grants permission
+        # to send an event, even for a tab checked earlier in the same step.
+        cached = self._live_cache
+        if not cached or time.monotonic() < self._status_retry_after:
+            return None
+        state = cached[1]
+        port = state.get("tab_status_port")
+        if (type(port) is int and 0 < port <= 65535 and
+                type(state.get("tab_status_version")) is int and state["tab_status_version"] == 1):
+            return port
+        return None
+
     def _owned_background_tab(self, env: str, tab_id: str):
+        port = self.tab_status_port
+        if port and 0 < len(env.encode()) <= 512 and 0 < len(tab_id.encode()) <= 128:
+            # The native listener serves one request at a time. Avoid flooding
+            # its backlog when several background tabs dispatch together.
+            with self._status_lock:
+                if self.tab_status_port == port:
+                    try:
+                        result = self._kernel_request({"env": env, "tab_status": tab_id},
+                                                      timeout=0.45, expected_port=port)
+                    except OSError:
+                        # The read-only transport may have restarted. A fresh
+                        # file-channel snapshot is the only fallback.
+                        self._status_retry_after = time.monotonic() + 1.0
+                    else:
+                        if (result.get("ok") is not True or result.get("env") != env or
+                                result.get("target_id") != tab_id or
+                                type(result.get("tab_status_version")) is not int or
+                                result["tab_status_version"] != 1 or
+                                type(result.get("owned")) is not bool or
+                                type(result.get("selected")) is not bool or
+                                type(result.get("shared_agent_input")) is not bool):
+                            raise BrowserControlUnavailable("无法确认标签页归属，请重新查看标签页")
+                        if not result["owned"]:
+                            return None
+                        cached = self._live_cache
+                        shared = bool(cached and cached[1].get("shared_agent_input") is True and
+                                      cached[1].get("tab_status_port") == port)
+                        return {"target_id": tab_id, "selected": result["selected"],
+                                "shared_agent_input": shared and result["shared_agent_input"]}
         state = self.live_state(max_age=0)
         tab = next((tab
                     for row in state.get("envs", [])
@@ -391,19 +445,25 @@ class BrowserBackend:
         20 times for no reason.
         """
         background = getattr(getattr(self, "_step_local", None), "background_key", None)
+        if background and env != background[1]:
+            raise BrowserControlUnavailable("后台标签页环境不匹配")
         key = self.observation_key(env)
         validated = getattr(getattr(self, '_step_local', None), 'connections', None)
         if validated is not None and key in validated:
             return validated[key]
         if background:
             _, owner, tab_id = background
-            if env != owner:
-                raise BrowserControlUnavailable("后台标签页环境不匹配")
-            target = self._background_target(owner, tab_id)
             cached = self._sessions.get(key)
-            if cached and cached[1].url == target["webSocketDebuggerUrl"]:
+            if cached and cached[0] == tab_id:
+                # This socket is bound to a single page for the lifetime of one
+                # pinned task. Always check live ownership, but avoid another
+                # /json/list and never switch sockets on a transport failure.
+                if self._owned_background_tab(owner, tab_id) is None:
+                    self._drop_session(key)
+                    raise BrowserControlUnavailable("指定标签页已关闭或不属于所选环境")
                 cdp = cached[1]
             else:
+                target = self._background_target(owner, tab_id)
                 self._drop_session(key)
                 cdp = BrowserCdp(target["webSocketDebuggerUrl"], open_timeout=8,
                                  before_input=lambda: self.require_background_input(owner, tab_id),
@@ -521,41 +581,29 @@ class BrowserBackend:
             self._drop_session(env)
 
     # ------------------------------------------------------------------ snapshots
-    SNAPSHOT_JS = r"""
-(() => {
-  const nodes = document.querySelectorAll('a[href],button,input,select,textarea,[role=button],[role=link]');
-  let fingerprint = 0;
-  const names = [];
-  const states = [];
-  for (const el of nodes) {
-    const text = (el.getAttribute('aria-label') || el.innerText || el.value || '').trim()
-        .replace(/\s+/g, ' ').slice(0, 40);
-    for (let i = 0; i < text.length; i++) {
-      fingerprint = (fingerprint * 31 + text.charCodeAt(i)) >>> 0;
+    # Keep summary work bounded even on long tables. Use the same baseline in
+    # observe and after a change; never include typed text in appeared/disappeared.
+    _SUMMARY_JS = r"""
+function pageSummary() {
+  const nodes = document.querySelectorAll('a[href],button,input,select,textarea,[role=button],[role=link],[aria-checked],[aria-expanded],[aria-selected]');
+  const names = [], states = [];
+  for (let i = 0; i < Math.min(nodes.length,120); i++) {
+    const el = nodes[i];
+    if (i < 40) {
+      const name = (el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+        (el.matches('input,select,textarea') ? el.name : el.innerText) || '').trim().replace(/\s+/g,' ');
+      if (name) names.push(name.slice(0,40));
     }
-    if (names.length < 40) names.push(text);
-    if (states.length < 120) {
-      states.push({
-        key: el.id || el.getAttribute('name') || el.getAttribute('aria-label') || text,
-        tag: el.tagName.toLowerCase(),
-        value: 'value' in el ? String(el.value ?? '') : '',
-        checked: 'checked' in el ? !!el.checked : el.getAttribute('aria-checked'),
-        selected: el.tagName === 'SELECT' ? Array.from(el.selectedOptions).map(option => option.value) : el.getAttribute('aria-selected'),
-        expanded: el.getAttribute('aria-expanded'),
-      });
-    }
+    const value = el.matches('input[type=password],input[type=file]') ? !!el.value :
+      'value' in el ? String(el.value ?? '').slice(0,256) : null;
+    states.push([el.id, value, 'checked' in el ? el.checked : el.getAttribute('aria-checked'),
+      el.multiple && el.selectedOptions ? Array.from(el.selectedOptions,o=>o.index) : el.getAttribute('aria-selected'),
+      el.getAttribute('aria-expanded')]);
   }
-  return JSON.stringify({
-    url: location.href,
-    title: document.title,
-    count: nodes.length,
-    fingerprint,
-    names,
-    states,
-    ready: document.readyState,
-  });
-})()
+  return {url:location.href, title:document.title, count:nodes.length, names, states, ready:document.readyState};
+}
 """
+    SNAPSHOT_JS = "(() => {" + _SUMMARY_JS + "return JSON.stringify(pageSummary());})()"
 
     def snapshot(self, env: str | None = None) -> dict:
         """Cheap page fingerprint used to tell the agent what changed after an action."""
@@ -574,8 +622,8 @@ class BrowserBackend:
                     "readiness":after.get('readiness')}
         before_names = set(before.get("names") or [])
         after_names = set(after.get("names") or [])
-        before_states = json.dumps(before.get("states") or [], ensure_ascii=False, sort_keys=True)
-        after_states = json.dumps(after.get("states") or [], ensure_ascii=False, sort_keys=True)
+        before_states = before.get("states") or []
+        after_states = after.get("states") or []
         return {
             "url_changed": before.get("url") != after.get("url"),
             "title_changed": before.get("title") != after.get("title"),
@@ -589,12 +637,26 @@ class BrowserBackend:
 
     # --------------------------------------------------------------- observations
     OBSERVE_JS = r"""
-(() => {
-  const out = [], names = [], idCounts = new Map(), siblingGroups = new WeakMap();
-  const summarySelector = 'a[href],button,input,select,textarea,[contenteditable="true"],[contenteditable=""],[role=button],[role=link],[role=combobox],[role=listbox],[role=option],[role=menu],[role=menuitem],[role=radio],[role=checkbox],[role=slider],[role=tree],[role=treeitem],[role=gridcell],[role=spinbutton],[aria-haspopup],[tabindex]:not([tabindex="-1"]),[draggable=true],[ondrop],[ondragover]';
-  const customCandidateSelector = '[class*="select"],[class*="dropdown"],[class*="cascader"],[class*="combobox"],[class*="picker"],[class*="date"],[class*="time"],[class*="calendar"],[class*="circle-icon"],[class*="symbol-item"],[class*="ws-radio"],[class*="score"],[class*="evaluation"],[class*="nps"],[class*="geographical"],[class*="blank-mode-container"],[data-menu-item],[data-option]';
-  const sel = summarySelector + ',' + customCandidateSelector + ',[onclick]';
-  let count = 0, fingerprint = 0, id = 0;
+((opts = {}) => {
+""" + NAME_JS + GEOMETRY_JS + _SUMMARY_JS + r"""
+  const out = [], idCounts = new WeakMap(), positions = new WeakMap();
+  const priority = '[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"],input[type=file]';
+  const controls = 'a[href],button,input,select,textarea,summary,label,[aria-haspopup],[aria-pressed],[aria-controls],'+
+    '[tabindex]:not([tabindex="-1"]),[draggable=true],[ondrop],[ondragover],[onclick],'+
+    ['button','link','combobox','listbox','option','menu','menuitem','menuitemcheckbox','menuitemradio',
+     'radio','checkbox','switch','slider','tree','treeitem','gridcell','spinbutton','tab','textbox','searchbox']
+      .map(role => '[role='+role+']').join(',');
+  const custom = '[class*="select"],[class*="dropdown"],[class*="cascader"],[class*="combobox"],[class*="picker"],[class*="date"],[class*="time"],[class*="calendar"],[class*="circle-icon"],[class*="symbol-item"],[class*="ws-radio"],[class*="score"],[class*="evaluation"],[class*="nps"],[class*="geographical"],[class*="blank-mode-container"],[data-menu-item],[data-option]';
+  const limit = opts.limit || 160, offset = opts.offset || 0;
+  const query = clean(opts.query).normalize('NFKC').toLowerCase();
+  const within = opts.within || '';
+  if (within) {
+    try { document.querySelector(within); }
+    catch { return JSON.stringify({elements:[],invalid_selector:true}); }
+  }
+  const exact = opts.target && clean(opts.target.name).normalize('NFC');
+  const exactRow = opts.target && clean(opts.target.row).normalize('NFC');
+  let matched = 0, more = false;
   function customKind(el) {
     const cls = typeof el?.className === 'string' ? el.className : '';
     if (/(^|[-_\s])(question-cascader|ws-cascader|cascader)([-_\s]|$)/i.test(cls)) return 'custom-cascader';
@@ -653,110 +715,223 @@ class BrowserBackend:
       el.matches('[aria-haspopup],[role=combobox],[role=listbox]');
   }
   function locator(el, root) {
-    if (el.id) {
-      try { if (root.querySelectorAll('#' + CSS.escape(el.id)).length === 1) return '#' + CSS.escape(el.id); } catch (_) {}
-    }
     const path = [];
-    for (let node = el; node && node.nodeType === 1 && node !== root; node = node.parentElement) {
-      const parent = node.parentElement;
-      if (parent && !siblingGroups.has(parent)) {
-        const groups = new Map();
-        for (const child of parent.children) {
-          if (!groups.has(child.tagName)) groups.set(child.tagName, []);
-          groups.get(child.tagName).push(child);
+    for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+      if (node.id) {
+        if (!idCounts.has(root)) {
+          const counts = new Map();
+          for (const item of root.querySelectorAll('[id]')) counts.set(item.id,(counts.get(item.id)||0)+1);
+          idCounts.set(root,counts);
         }
-        siblingGroups.set(parent, groups);
+        if (idCounts.get(root).get(node.id) === 1) {
+          path.unshift('#' + CSS.escape(node.id));
+          break;
+        }
       }
-      const siblings = parent ? siblingGroups.get(parent).get(node.tagName) : [node];
-      path.unshift(node.tagName.toLowerCase() + ':nth-of-type(' + (siblings.indexOf(node) + 1) + ')');
+      if (!positions.has(node)) {
+        const counts = new Map();
+        for (const child of node.parentNode.children) {
+          const count = (counts.get(child.localName) || 0) + 1;
+          counts.set(child.localName,count);
+          positions.set(child,count);
+        }
+      }
+      path.unshift(CSS.escape(node.localName) + ':nth-of-type(' + positions.get(node) + ')');
     }
     return path.join(' > ');
   }
-  function visit(root, framePath, shadowPath, originX, originY) {
-    if (!root || out.length >= 240) return;
-    let nodes = [];
-    try {
-      nodes = Array.from(root.querySelectorAll(sel));
-      nodes.sort((a,b) => {
-        const priority = el => el.matches('[contenteditable="true"],[contenteditable=""],input[type=file]') ? 1 : 0;
-        return priority(b) - priority(a);
-      });
-    } catch (_) { return; }
-    for (const el of nodes) {
-      const rawLabel = el.getAttribute('aria-label') || el.getAttribute('name') ||
-        el.getAttribute('placeholder') || el.innerText ||
-        (el.matches('input,textarea') ? '' : el.value) || '';
-      const label = rawLabel.trim().replace(/\s+/g, ' ');
-      const customControl = isCustomControl(el);
-      if (el.matches(summarySelector) || customControl) {
-        const text = label.slice(0, 40);
-        count++;
-        for (let i = 0; i < text.length; i++) fingerprint = (fingerprint * 31 + text.charCodeAt(i)) >>> 0;
-        if (names.length < 40) names.push(text);
-      }
-      if (out.length >= 240) break;
-      const r = el.getBoundingClientRect();
-      const fileControl = el.matches('input[type=file]') && el.isConnected;
-      if (!fileControl && (r.width < 4 || r.height < 4)) continue;
-      const cs = getComputedStyle(el);
-      const x = r.left + originX, y = r.top + originY;
-      const clipped = {left: Math.max(0, x), top: Math.max(0, y), right: Math.min(innerWidth, x + r.width), bottom: Math.min(innerHeight, y + r.height)};
-      const rendered = fileControl || (cs.visibility !== 'hidden' && cs.display !== 'none' && Number(cs.opacity) > 0 &&
-        r.width >= 4 && r.height >= 4 &&
-        (!el.checkVisibility || el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})));
-      if (!rendered) continue;
-      const inViewport = clipped.right > clipped.left && clipped.bottom > clipped.top;
-      const cx = inViewport ? (clipped.left + clipped.right) / 2 : x + r.width / 2;
-      const cy = inViewport ? (clipped.top + clipped.bottom) / 2 : y + r.height / 2;
-      const hit = root === document && inViewport && document.elementFromPoint(cx, cy);
-      const name = (rawLabel || el.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 60);
-      const selectState = el.tagName === 'SELECT' ? {
-        multiple: el.multiple,
-        selected_values: Array.from(el.selectedOptions).map(option => option.value),
-        options: Array.from(el.options).slice(0, 120).map(option => ({value: option.value, label: (option.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120), selected: option.selected, disabled: option.disabled}))
-      } : {};
-      const inputState = el.matches('input[type=checkbox],input[type=radio]') ? {checked: el.checked, value: el.value || ''} : {};
-      const fileState = el.matches('input[type=file]') ? {file_accept: el.getAttribute('accept') || '', multiple: !!el.multiple} : {};
-      const menuState = {input_type: el.getAttribute('type'), aria_haspopup: el.getAttribute('aria-haspopup'), aria_expanded: el.getAttribute('aria-expanded'), aria_selected: el.getAttribute('aria-selected'), aria_current: el.getAttribute('aria-current'), aria_level: el.getAttribute('aria-level'), menu_role: el.closest('[role=menu],[role=listbox],[role=tree]')?.getAttribute('role') || null, custom_control:customControl, control_kind:customControl ? customKind(el) : null};
-      out.push({id:'e' + (id++), tag:el.tagName.toLowerCase(), role:el.getAttribute('role') || (customControl ? 'combobox' : el.tagName === 'A' ? 'link' : el.tagName === 'BUTTON' ? 'button' : ''), name, href:(el.getAttribute('href') || '').slice(0,80), bbox:[Math.round(x),Math.round(y),Math.round(r.width),Math.round(r.height)], point:[cx,cy], in_viewport:inViewport, clickable:cs.pointerEvents !== 'none', occluded: root === document && inViewport ? !(hit === el || el.contains(hit) || (hit && hit.contains(el))) : false, disabled:el.matches(':disabled') || !!el.closest('[inert],[aria-disabled="true"]'), visual_only:false, selector:locator(el,root), frame_path:framePath, shadow_path:shadowPath, value:'value' in el ? String(el.value ?? '') : '', editable:!!el.isContentEditable, contenteditable:el.getAttribute('contenteditable'), ...selectState, ...inputState, ...fileState, ...menuState});    }
-    if (out.length >= 240) return;
-    let frames = [];
-    try { frames = Array.from(root.querySelectorAll('iframe,frame')); } catch (_) {}
-    for (const frame of frames) {
-      if (out.length >= 240) break;
-      try {
-        const child = frame.contentDocument;
-        if (!child) continue;
-        const r = frame.getBoundingClientRect();
-        visit(child, framePath.concat(locator(frame,root)), shadowPath, originX + r.left, originY + r.top);
-      } catch (_) {}
+  function roleOf(el, kind) {
+    if (el.getAttribute('role')) return el.getAttribute('role');
+    if (kind) return 'combobox';
+    if (el.isContentEditable || el.localName === 'textarea') return 'textbox';
+    if (el.localName === 'select') return el.multiple || el.size > 1 ? 'listbox' : 'combobox';
+    if (el.localName === 'input') {
+      const type = el.type;
+      if (['button','submit','reset','image'].includes(type)) return 'button';
+      if (['text','url','tel','email'].includes(type)) return el.list ? 'combobox' : 'textbox';
+      return ({radio:'radio',checkbox:'checkbox',search:'searchbox',range:'slider',number:'spinbutton'})[type] || '';
     }
-    let hosts = [];
-    try { hosts = Array.from(root.querySelectorAll('*')).filter(el => el.shadowRoot).slice(0, 40); } catch (_) {}
-    for (const host of hosts) {
-      if (out.length >= 240) break;
-      try { visit(host.shadowRoot, framePath, shadowPath.concat(locator(host,root)), originX, originY); } catch (_) {}
+    return ({a:'link',button:'button',summary:'button'})[el.localName] || '';
+  }
+  // Some scripted controls only advertise a pointer through CSS. Limit
+  // inference to a distinct pointer region and expose the weaker evidence.
+  const hints = 'a:not([href]),div[class],li[class],span[class],[data-action],[data-testid],[style*="cursor" i]';
+  function pointerRegion(el) {
+    if (el.hasAttribute('role') || el.closest('a[href],button,select,label,[role=button],[role=link]') ||
+        el.isContentEditable || !el.getClientRects().length) return false;
+    const win = el.ownerDocument.defaultView;
+    if (win.getComputedStyle(el).cursor !== 'pointer' ||
+        (el.parentElement && win.getComputedStyle(el.parentElement).cursor === 'pointer')) return false;
+    return !el.querySelector('a[href],button,input,select,textarea,[role=button],[role=link]') &&
+      !!accessibleName(el);
+  }
+  function visit(root, parents, path) {
+    if (!root || more || path.length > 64) return;
+    const ctx = layoutContext(parents);
+    if (!ctx.visible) return;
+    const important = root.querySelectorAll(priority);
+    const candidatesSelector = controls + ',' + custom + ',' + hints;
+    const regular = root.querySelectorAll(candidatesSelector);
+    const dialogs = root.querySelectorAll('dialog[open],[role=dialog][aria-modal=true],[role=alertdialog],[popover]:popover-open');
+    const candidates = dialogs.length || important.length ? new Set([
+      ...Array.from(dialogs).flatMap(d => Array.from(d.querySelectorAll(candidatesSelector + ',' + priority))),
+      ...important,...regular]) : regular;
+    for (const el of candidates) {
+      if (within && !el.closest(within) && !parents.some(p=>p.host.closest(within))) continue;
+      const proxy = labelControl(el);
+      if (el.localName === 'label') {
+        if (!proxy && !el.matches('[role],[onclick],[tabindex]')) continue;
+        if (proxy) {
+          const box = proxy.getBoundingClientRect();
+          if (box.width >= 2 && box.height >= 2 &&
+              proxy.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) &&
+              proxy.ownerDocument.defaultView.getComputedStyle(proxy).pointerEvents !== 'none') continue;
+        }
+      }
+      const customControl = !!el.className && isCustomControl(el);
+      const native = ['button','input','textarea','select','summary'].includes(el.localName);
+      const inferred = !native && !customControl && !el.matches(controls + ',' + priority + ',[data-menu-item],[data-option]');
+      if (inferred && !pointerRegion(el)) continue;
+      const role = inferred ? 'button' : proxy ? proxy.type : roleOf(el,customControl);
+      if (opts.role && role !== opts.role) continue;
+      const r = targetBox(el,ctx);
+      const fileControl = el.localName === 'input' && el.type === 'file' && el.isConnected;
+      if ((!fileControl && (r.width < 2 || r.height < 2)) || (opts.viewport_only && !r.inView)) continue;
+      const cs = el.ownerDocument.defaultView.getComputedStyle(el);
+      if (cs.pointerEvents === 'none' && el.matches('input[type=checkbox],input[type=radio]') &&
+          el.labels?.length && Array.from(el.labels).some(l=>l.getClientRects().length)) continue;
+      if (!fileControl && (cs.visibility !== 'visible' || cs.display === 'none' || Number(cs.opacity) === 0 ||
+          (el.checkVisibility && !el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})))) continue;
+      const label = accessibleName(proxy || el);
+      if (opts.target && label.normalize('NFC') !== exact) continue;
+      const row = rowInfo(el);
+      if (exactRow && row.hint.normalize('NFC') !== exactRow) continue;
+      if (query && ![label,row.hint,el.id,el.getAttribute('name'),el.getAttribute('placeholder'),el.title,el.innerText]
+          .some(value => value && clean(value).normalize('NFKC').toLowerCase().includes(query))) continue;
+      if (matched++ < offset) continue;
+      if (out.length >= limit) { more = true; break; }
+      const point = pickPoint(el,root,ctx,r,true);
+      const item = {
+        id:'e'+out.length, tag:el.localName, role, name:label.slice(0,60),
+        href:el.getAttribute('href')?.slice(0,80),
+        bbox:[r.x,r.y,r.width,r.height].map(Math.round), point:point || [r.x+r.width/2,r.y+r.height/2],
+        in_viewport:r.inView, clickable:cs.pointerEvents === 'none' ? false : undefined,
+        occluded:(r.inView && !point) || undefined,
+        disabled:ctx.disabled || disabledControl(el) || undefined,
+        selector:locator(el,root),
+        value:'value' in el && el.value != null && el.value !== '' ? String(el.value) : undefined,
+        editable:el.isContentEditable || undefined, contenteditable:el.getAttribute('contenteditable') ?? undefined,
+        input_type:el.getAttribute('type') ?? undefined, aria_haspopup:el.getAttribute('aria-haspopup') ?? undefined,
+        aria_expanded:el.getAttribute('aria-expanded') ?? undefined, aria_selected:el.getAttribute('aria-selected') ?? undefined,
+        aria_current:el.getAttribute('aria-current') ?? undefined, aria_level:el.getAttribute('aria-level') ?? undefined,
+        menu_role:el.closest('[role=menu],[role=listbox],[role=tree]')?.getAttribute('role'),
+        custom_control:customControl || undefined, control_kind:customControl ? customKind(el) : undefined,
+        _identity:{field_name:el.getAttribute('name') ?? undefined,aria_role:el.getAttribute('role') ?? undefined,
+                   row_key:row.key ?? undefined}
+      };
+      if (row.hint && row.hint !== label) item.row = row.hint;
+      if (path.length) item.context_path = path;
+      if (el.placeholder && el.placeholder !== label) item.placeholder = el.placeholder.slice(0,80);
+      if (el.readOnly || el.getAttribute('aria-readonly') === 'true') item.readonly = true;
+      if (el.required || el.getAttribute('aria-required') === 'true') item.required = true;
+      if (el.hasAttribute('aria-pressed')) item.aria_pressed = el.getAttribute('aria-pressed');
+      if (el.maxLength >= 0) item.max_length = el.maxLength;
+      if (el.matches('input[type=radio],input[type=checkbox]')) item._identity.choice_value = el.value;
+      if (proxy) item._identity.label_control = controlIdentity(el);
+      if (inferred) {
+        item.control_kind = 'pointer';
+        item._identity.pointer = true;
+      }
+      if (sensitiveControl(el)) item._sensitive = true;
+      const checked = checkState(el);
+      if (checked !== null) item.checked = checked;
+      if (fileControl) Object.assign(item,{file_accept:el.accept, multiple:el.multiple});
+      if (el.localName === 'select') {
+        item.multiple = el.multiple;
+        item.selected_values = Array.from(el.selectedOptions, option=>option.value);
+        item.options = Array.from(el.options).slice(0,120).map(option=>({
+          value:option.value, label:clean(option.label).slice(0,120),
+          selected:option.selected, disabled:option.matches(':disabled')}));
+        if (el.options.length > item.options.length) item.option_count = el.options.length;
+      }
+      out.push(item);
+      if (opts.target && out.length === 2) { more = true; break; }
+    }
+    if (more) return;
+    for (const host of root.querySelectorAll('*')) {
+      if (more) break;
+      const frame = host.localName === 'iframe' || host.localName === 'frame';
+      const child = frame ? host.contentDocument : host.shadowRoot;
+      if (!child) continue;
+      const kind = frame ? 'frame' : 'shadow';
+      const step = [kind,locator(host,root)];
+      if (frame) step.push(String(child.defaultView.performance.timeOrigin));
+      visit(child, parents.concat({root,host,kind}), [...path,step]);
     }
   }
-  visit(document, [], [], 0, 0);
-  return JSON.stringify({url:location.href,title:document.title,ready:document.readyState,document_token:String(performance.timeOrigin),viewport:[innerWidth,innerHeight],dpr:devicePixelRatio,elements:out,_snapshot:{url:location.href,title:document.title,count,fingerprint,names,ready:document.readyState}});
-})()
+  visit(document, [], []);
+  return JSON.stringify({url:location.href,title:document.title,ready:document.readyState,
+    document_token:String(performance.timeOrigin),viewport:[innerWidth,innerHeight],dpr:devicePixelRatio,
+    elements:out,_sparse:true,...(more ? {next_offset:offset+out.length} : {}),
+    _initial:!document.body || (performance.now()<450 && !document.body.innerText.trim() && !out.length),
+    _snapshot:pageSummary()});
+})(/*bb-options*/)
 """
 
     def observe(self, env: str | None, limit: int = OBSERVE_DEFAULT_LIMIT, *,
-                visual: bool = False, accessibility: bool = False) -> dict:
+                visual: bool = False, accessibility: bool = False, query: str = "",
+                role: str = "", offset: int = 0, viewport_only: bool = False, within: str = "",
+                timeout_ms: int | None = None, _target: dict | None = None) -> dict:
         resolved_env = env or self.env_state().get("active", "")
         self.observations.pop(self.observation_key(env),None)
         cdp = self._cdp(env)
         # One renderer round-trip produces both the observation and its baseline.
         # The snapshot stays internal, rather than duplicating text in tool output.
-        raw = cdp.evaluate(self.OBSERVE_JS, timeout=20)
-        data = json.loads(raw) if raw else None
-        if not isinstance(data,dict) or not isinstance(data.get('elements'),list):
-            raise RuntimeError('page observation was not returned; observe again before acting')
+        if (not isinstance(query, str) or len(query) > 256 or not isinstance(role, str) or
+                len(role) > 64 or not isinstance(viewport_only, bool) or
+                not isinstance(within, str) or len(within) > 2048 or
+                (timeout_ms is not None and (type(timeout_ms) is not int or not 0 <= timeout_ms <= 10000)) or
+                type(offset) is not int or not 0 <= offset <= 1_000_000):
+            raise ValueError('invalid observe filter or offset')
+        options = dict(limit=max(1, min(OBSERVE_MAX_LIMIT, limit)), query=query,
+                       role=role.strip().lower(), offset=offset, viewport_only=viewport_only, within=within)
+        if _target:
+            options['target'] = _target
+        script = self.OBSERVE_JS.replace('/*bb-options*/', json.dumps(options))
+        deadline = time.monotonic() + (.55 if timeout_ms is None else timeout_ms / 1000)
+        interval = .025
+        while True:
+            try:
+                raw = cdp.evaluate(script, timeout=20)
+                data = json.loads(raw) if raw else None
+                if not isinstance(data, dict) or not isinstance(data.get('elements'), list):
+                    raise RuntimeError('page observation was not returned; observe again before acting')
+                if data.get('invalid_selector'):
+                    return {'ok': False, 'action_sent': False, 'error_code': 'INVALID_SELECTOR',
+                            'error': 'within 需要有效的 CSS 选择器。', 'elements': []}
+                initial = data.pop('_initial', False) or data.get('ready') == 'loading' or data.get('url') == 'about:blank'
+                if data['elements'] or (not initial and timeout_ms is None) or time.monotonic() >= deadline:
+                    break
+            except RuntimeError as exc:
+                # Target discovery can precede the first committed document.
+                # Retry only a destroyed execution context, never a transport failure.
+                if 'context' not in str(exc).lower() or time.monotonic() >= deadline:
+                    raise
+            time.sleep(min(interval, max(0, deadline-time.monotonic())))
+            interval = min(.2, interval * 1.7)
+            if self.background_key():
+                self._step_local.background_authorize()
         epoch = int(time.time() * 1000)
         observation_id = secrets.token_hex(4)
         items = data.get('elements', [])[:max(1,min(OBSERVE_MAX_LIMIT,limit))]
+        if data.pop('_sparse', False):
+            items = [{**_ELEMENT_DEFAULTS, **item} for item in items]
+            for item in items:
+                path = item.get("context_path", ())
+                item["frame_path"] = [part[1] for part in path if part[0] == 'frame']
+                item["shadow_path"] = [part[1] for part in path if part[0] == 'shadow']
+                item["_identity"] = {"field_name": None, "aria_role": None, "row_key": None,
+                                     **item.get("_identity", {})}
         for item in items:
             item['id'] = observation_id + ':' + item['id']
         summary = data.pop('_snapshot',None)
@@ -766,7 +941,11 @@ class BrowserBackend:
                                   items=items, document_token=data.get('document_token',''),
                                   summary=summary)
         self.observations[self.observation_key(env)] = observation
-        data["elements"] = observation.items
+        # Private identity and field values stay in the bridge, outside the model context.
+        data["elements"] = [
+            {k: v for k, v in item.items() if not k.startswith('_') and
+             not (k == 'value' and item.get('_sensitive'))} for item in items
+        ]
         data["env"] = resolved_env
         data["epoch"] = epoch
         data['readiness'] = readiness(data.get('ready','loading'))
@@ -799,44 +978,98 @@ class BrowserBackend:
                 data['visual_status'] = 'capture_unavailable'
         return data
 
+    @contextmanager
+    def named_target(self, env: str | None, target):
+        """Resolve one exact accessible name for one action, keeping public ids usable."""
+        if isinstance(target, str):
+            target = {"name": target}
+        valid = (isinstance(target, dict) and
+                 not set(target) - {"name", "role", "row", "within", "timeout_ms"} and
+                 "name" in target and
+                 all(isinstance(target[k], str) and target[k].strip() and len(target[k]) <= n
+                     for k, n in (("name", 512), ("row", 80), ("role", 64), ("within", 2048))
+                     if k in target) and
+                 ("timeout_ms" not in target or type(target["timeout_ms"]) is int and
+                  0 <= target["timeout_ms"] <= 10000))
+        if not valid:
+            yield {"ok": False, "action_sent": False, "error_code": "INVALID_TARGET",
+                   "error": "target 需要准确控件名，可加 role、row、within 或 timeout_ms。"}
+            return
+        key = self.observation_key(env)
+        previous = self.observations.get(key)
+        try:
+            found = self.observe(env, limit=2, role=target.get('role', ''),
+                                 within=target.get('within', ''), timeout_ms=target.get('timeout_ms', 800),
+                                 _target={"name": target["name"], "row": target.get("row", "")})
+            items = found['elements']
+            if found.get('ok') is False:
+                yield found
+            elif len(items) == 1:
+                yield {"ok": True, "id": items[0]["id"]}
+            else:
+                yield {"ok": False, "action_sent": False, "next_action": "observe",
+                       "error_code": "TARGET_AMBIGUOUS" if items else "TARGET_NOT_FOUND",
+                       "error": "同名控件不唯一，请按 role、row 或 within 限定。" if items else
+                                "未找到完整名称匹配的控件，请先用 observe 查询。",
+                       "matches": [{k: item[k] for k in ("role", "name", "row") if item.get(k)}
+                                   for item in items]}
+        finally:
+            if previous is None:
+                self.observations.pop(key, None)
+            else:
+                self.observations[key] = previous
+
     def wait_for(self, env: str | None, **condition) -> dict:
-        auto_scroll = bool(condition.pop('auto_scroll', False))
-        if auto_scroll and condition.get('selector'):
-            selector = condition['selector']
-            frames = json.dumps(condition.get('frame_path', []), ensure_ascii=False)
-            shadows = json.dumps(condition.get('shadow_path', []), ensure_ascii=False)
-            scroll_result = self._cdp(env).evaluate(
-                "(() => { let root=document; for (const s of " + frames + ") {"
-                "const frame=root.querySelector(s); root=frame&&frame.contentDocument; if(!root)return false; }"
-                "for (const s of " + shadows + ") { const host=root.querySelector(s); root=host&&host.shadowRoot; if(!root)return false; }"
-                "const el=root.querySelector(" + json.dumps(selector) + "); if(!el)return false;"
-                "const r=el.getBoundingClientRect(); let needs=r.top<0||r.bottom>innerHeight||r.left<0||r.right>innerWidth;"
-                "for(let p=el.parentElement;p;p=p.parentElement){const s=getComputedStyle(p);"
-                "if(/(auto|scroll|overlay)/.test(s.overflow+s.overflowX+s.overflowY)){"
-                "const pr=p.getBoundingClientRect(); if(r.top<pr.top||r.bottom>pr.bottom||r.left<pr.left||r.right>pr.right) needs=true;}}"
-                "if(needs) el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'}); return needs; })()",
-                timeout=5)
-            if scroll_result:
-                # Virtualized controls may be replaced by the scroll handler.
-                # Let the new row mount before the readiness probe resolves its
-                # selector and identity.
-                self._wait_for_render(self._cdp(env))
+        auto_scroll = condition.pop('auto_scroll', False)
+        if 'id' in condition:
+            if any(k in condition for k in ('selector', 'frame_path', 'context_path', 'shadow_path')):
+                raise ValueError('wait_for accepts id or a selector, not both')
+            observation = self.observations.get(self.observation_key(env))
+            try:
+                if not observation:
+                    raise KeyError
+                item = observation.by_id(condition.pop('id'))
+            except KeyError:
+                return {'ok': False, 'action_sent': False, 'error_code': 'STALE_OBSERVATION',
+                        'next_action': 'observe'}
+            condition.update(selector=item['selector'], document_token=observation.document_token,
+                             identity=self._identity(item))
+            condition.update({k: item[k] for k in ('context_path', 'frame_path', 'shadow_path') if item.get(k)})
         cdp = self._cdp(env)
-        result = wait_for_page(cdp, condition)
-        # A virtualizer can replace a row while preserving its unique
-        # selector. In that case the geometry/identity sample belongs to the
-        # detached node, while the selector still safely names the same field.
-        # Re-probe once without the detached-node identity after our own
-        # scroll, but never bypass a document/navigation change.
-        if (auto_scroll and result.get('error_code') == 'STALE_OBSERVATION' and
-                result.get('state', {}).get('stale_target') and condition.get('selector')):
-            retry_condition = dict(condition)
-            retry_condition.pop('identity', None)
-            retry = wait_for_page(cdp, retry_condition)
-            if retry.get('ok'):
-                retry['recovered_virtual_target'] = True
-            return retry
-        return result
+
+        def scroll_target():
+            # Invoked at most once and only after identity/document validation.
+            key = self.background_key()
+            if key:
+                self.require_background_input(key[1], key[2])
+            script = element_expression(condition['selector'], condition, NAME_JS + """
+                const [token, identity] = EXPECTED;
+                if ((token && String(performance.timeOrigin) !== token) ||
+                    !matchesIdentity(el, identity)) return false;
+                if (!el.getClientRects().length) return false;
+                el.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
+                return true;
+            """.replace('EXPECTED', json.dumps([condition.get('document_token'), condition.get('identity')])))
+            if cdp.evaluate(script, timeout=2):
+                self._wait_for_render(cdp)
+
+        return wait_for_page(cdp, condition, scroll_target=scroll_target if auto_scroll and
+                             condition.get('selector') else None)
+
+    @staticmethod
+    def _identity(item):
+        identity = {key: item.get(key, '') for key in ('tag', 'name', 'href')}
+        identity.update(item.get('_identity', {}))
+        if 'input_type' in item:
+            identity['input_type'] = item['input_type']
+        return identity
+
+    def _target_ready(self, env, observation, item, *, editable=False, recheck=False):
+        scope = {k: item[k] for k in ('frame_path', 'shadow_path', 'context_path') if item.get(k)}
+        return self.wait_for(env, selector=item['selector'], document_token=observation.document_token,
+                             identity=self._identity(item), state='actionable', editable=editable,
+                             timeout_ms=250 if recheck else 2000, auto_scroll=not recheck,
+                             **({'stable_ms': 0} if recheck else {}), **scope)
 
     @staticmethod
     def _wait_for_render(cdp: Cdp, *, wheel_point=None, hidden=False) -> dict:
@@ -1081,28 +1314,48 @@ new Promise(resolve => {
         self._kernel_probe = (now, alive)
         return alive
 
-    def kernel_task(self, env: str | None, ops: list[dict],
-                    timeout: float = 10.0,
-                    cursor: dict | None = None) -> dict:
-        """Run ops through the in-browser executor (mojom::AutomationTask) over the socket."""
-        import socket as socket_module
-        port = int(self.KERNEL_PORT_FILE.read_text(encoding="utf-8").strip())
+    def _kernel_request(self, request: dict, timeout: float, *, expected_port: int | None = None) -> dict:
+        import socket
+        try:
+            port = int(self.KERNEL_PORT_FILE.read_text(encoding="utf-8").strip())
+        except ValueError as exc:
+            raise ConnectionError("Invalid browser control port") from exc
+        if not 0 < port <= 65535 or (expected_port is not None and port != expected_port):
+            raise ConnectionError("Browser control port changed")
         token = self.KERNEL_TOKEN_FILE.read_text(encoding="utf-8").strip()
-        payload = json.dumps({"token": token, "env": env or "", "ops": ops,
-                              **({"cursor": cursor} if cursor else {})})
+        if not token:
+            raise ConnectionError("Browser control is starting")
+        payload = json.dumps({**request, "token": token})
         started = time.perf_counter()
-        with socket_module.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
+        buffer = bytearray()
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
             conn.sendall((payload + "\n").encode())
-            buffer = b""
             while not buffer.endswith(b"\n"):
+                remaining = timeout - (time.perf_counter() - started)
+                if remaining <= 0:
+                    raise TimeoutError("Browser control timed out")
+                conn.settimeout(remaining)
                 chunk = conn.recv(65536)
                 if not chunk:
-                    break
-                buffer += chunk
-        reply = json.loads(buffer.decode() or "{}")
+                    raise ConnectionError("Browser control closed before a complete response")
+                buffer.extend(chunk)
+                if expected_port is not None and len(buffer) > 8192:
+                    raise BrowserControlUnavailable("标签页归属响应过长")
+        try:
+            reply = json.loads(buffer)
+        except ValueError as exc:
+            raise BrowserControlUnavailable("无法解析内核响应") from exc
+        if not isinstance(reply, dict):
+            raise BrowserControlUnavailable("内核响应格式不正确")
         reply["wall_ms"] = round((time.perf_counter() - started) * 1000, 2)
         return reply
 
+    def kernel_task(self, env: str | None, ops: list[dict],
+                    timeout: float = 10.0,
+                    cursor: dict | None = None) -> dict:
+        """Run ops once through the in-browser executor (mojom::AutomationTask)."""
+        return self._kernel_request({"env": env or "", "ops": ops,
+                                     **({"cursor": cursor} if cursor else {})}, timeout)
     def cursor_event(self, env: str | None, x: float, y: float,
                      action: str = "move") -> bool:
         """Send a best-effort native cursor event without touching the page."""
@@ -1321,13 +1574,14 @@ new Promise(resolve => {
                     'error':'Element id is not from the latest observation; observe again.',
                     'next_action':'observe'}
         if item.get('selector') and observation.document_token:
-            check = self.wait_for(env, selector=item['selector'], document_token=observation.document_token,
-                identity={key:item.get(key,'') for key in ('tag','name','href')},
-                state='actionable', timeout_ms=2000, auto_scroll=True,
-                frame_path=item.get('frame_path', []), shadow_path=item.get('shadow_path', []))
+            check = self._target_ready(env, observation, item)
             if not check.get('ok'):
                 return check
             item = {**item, 'bbox':check['state']['box'], 'point':check['state'].get('point')}
+        return self._act_at(env, observation, item, action)
+
+    def _act_at(self, env, observation, item, action, *, desired=None):
+        element_id = item['id']
         x, y, w, h = item["bbox"]
         cx, cy = x + max(1, w) // 2, y + max(1, h) // 2
         if item.get('point'):
@@ -1338,6 +1592,19 @@ new Promise(resolve => {
             cdp.send("Input.dispatchMouseEvent", {
                 "type": "mouseMoved", "x": cx, "y": cy, "button": "none"})
             if action == "click":
+                # Hover can open a menu, reflow a row or swap a button. Recheck
+                # before the press, never after it in order to replay a click.
+                if item.get('selector') and observation.document_token:
+                    check = self._target_ready(env, observation, item, recheck=True)
+                    if not check.get('ok'):
+                        return check
+                    state = check['state']
+                    if desired is not None and state.get('checked') is desired:
+                        return {'ok': True, 'action_sent': False, 'checked': desired, 'changed': False}
+                    if state.get('point') and state['point'] != [cx, cy]:
+                        return {'ok': False, 'action_sent': False, 'error_code': 'TARGET_MOVED',
+                                'error': 'Target moved after hover. Observe again before clicking.',
+                                'next_action': 'observe'}
                 cdp.send("Input.dispatchMouseEvent", {
                     "type": "mousePressed", "x": cx, "y": cy,
                     "button": "left", "clickCount": 1})
@@ -1346,11 +1613,26 @@ new Promise(resolve => {
                     "button": "left", "clickCount": 1})
         elif action == "focus":
             self.cursor_event(env, cx, cy, "focus")
-            cdp.evaluate(f"document.elementFromPoint({cx},{cy})?.focus()")
+            if not self._focus_target(cdp, item, observation.document_token):
+                return {'ok': False, 'action_sent': True, 'error_code': 'FOCUS_NOT_RETAINED',
+                        'error': 'The control did not retain focus.', 'next_action': 'observe'}
         else:
             raise ValueError(f"unsupported action {action!r}")
         return {"element": element_id, "action": action, "at": [cx, cy],
                 "name": item["name"], "trusted": True}
+
+    def _focus_target(self, cdp, item, token):
+        if not item.get('selector'):
+            return False
+        focus = element_expression(item["selector"], item, NAME_JS + """
+            const [token, identity] = TARGET;
+            if (token && (String(performance.timeOrigin) !== token || !matchesIdentity(el,identity)))
+              return false;
+            if (disabledControl(el) || !el.focus) return false;
+            if (root.activeElement !== el) el.focus({preventScroll:true});
+            return root.activeElement === el && parents.every(p=>p.root.activeElement === p.host);
+        """.replace("TARGET", json.dumps([token, self._identity(item)])))
+        return cdp.evaluate(focus, timeout=3) is True
 
     @staticmethod
     def _key_definition(token: str) -> tuple[str, str, int, int]:
@@ -1388,9 +1670,10 @@ new Promise(resolve => {
                             'modifiers':modifiers | bit})
                         held.append((key, code, virtual_key, bit)); modifiers |= bit
                     continue
+                text = token if len(token) == 1 else {'Enter': '\r', ' ': ' '}.get(key)
                 cdp.send('Input.dispatchKeyEvent', {'type':'keyDown','key':key,'code':code,
                     'windowsVirtualKeyCode':virtual_key,'nativeVirtualKeyCode':virtual_key,
-                    'modifiers':modifiers, **({'text':token} if len(token) == 1 else {})})
+                    'modifiers':modifiers, **({'text':text} if text and not modifiers & 7 else {})})
                 cdp.send('Input.dispatchKeyEvent', {'type':'keyUp','key':key,'code':code,
                     'windowsVirtualKeyCode':virtual_key,'nativeVirtualKeyCode':virtual_key,
                     'modifiers':modifiers})
@@ -1416,13 +1699,11 @@ new Promise(resolve => {
                 conflict = self._check_shared_edit(env, item, observation.document_token)
                 if conflict:
                     return conflict
-            check = self.wait_for(env, selector=item['selector'], document_token=observation.document_token,
-                identity={key:item.get(key,'') for key in ('tag','name','href')},
-                state='actionable', editable=editable, timeout_ms=2000, auto_scroll=True,
-                frame_path=item.get('frame_path', []), shadow_path=item.get('shadow_path', []))
+            check = self._target_ready(env, observation, item, editable=editable)
             if not check.get('ok'):
                 return check
             item = {**item, 'bbox':check['state']['box'], 'point':check['state'].get('point')}
+            item['_document_token'] = observation.document_token
         return item, self._cdp(env)
 
     def _check_shared_edit(self, env, item, document_token):
@@ -1456,80 +1737,136 @@ new Promise(resolve => {
 
     @staticmethod
     def _resolve_element_expression(selector: str, item: dict, body: str) -> str:
-        frames = json.dumps(item.get('frame_path', []), ensure_ascii=False)
-        shadows = json.dumps(item.get('shadow_path', []), ensure_ascii=False)
-        return ("(() => { let root=document; for (const s of " + frames + ") {"
-                "const frame=root && root.querySelector(s); root=frame && frame.contentDocument;"
-                "if(!root) return null; } for (const s of " + shadows + ") {"
-                "const host=root && root.querySelector(s); root=host && host.shadowRoot;"
-                "if(!root) return null; } const el=root.querySelector(" + json.dumps(selector) + ");"
-                "if(!el) return null; " + body + " })()")
+        return element_expression(selector, item, body)
 
     def type_text(self, env: str | None, element_id: str, text: str,
-                  replace: bool = False) -> dict:
+                  replace: bool = False, *, typing: str = "auto") -> dict:
+        if not isinstance(text, str) or typing not in ('auto', 'keys'):
+            return {'ok': False, 'action_sent': False, 'error_code': 'INVALID_TEXT',
+                    'error': 'Provide a string and typing auto or keys.'}
         prepared = self._prepare_editable(env, element_id)
         if isinstance(prepared, dict):
             return prepared
         item, cdp = prepared
         shared = self._type_without_moving_user_caret(item, cdp, text, replace)
         if shared is not None:
+            if shared.get('ok'):
+                shared['verified'] = self._verify_edit(env, item, cdp, text, replace, item.get('value'))
             return {**shared, "element": element_id}
         x, y, w, h = item["bbox"]
-        cx, cy = x + max(1, w) // 2, y + max(1, h) // 2
-        if item.get('point'):
-            cx, cy = item['point']
-        self.cursor_event(env, cx, cy, "type")
-        cdp.send("Input.dispatchMouseEvent", {
-            "type": "mousePressed", "x": cx, "y": cy,
-            "button": "left", "clickCount": 1})
-        cdp.send("Input.dispatchMouseEvent", {
-            "type": "mouseReleased", "x": cx, "y": cy,
-            "button": "left", "clickCount": 1})
-        if replace:
-            self._dispatch_keys(cdp, ['CTRL+A', 'BACKSPACE'])
-        if getattr(cdp, "background", False):
-            if text:
-                cdp.send("Input.insertText", {"text": text})
-        else:
-            for char in text:
+        cx, cy = item.get('point') or [x + max(1, w) // 2, y + max(1, h) // 2]
+        self.cursor_event(env, cx, cy, "clear" if replace and not text else "type")
+        token = item.get('_document_token')
+        if token:
+            observation = self.observations[self.observation_key(env)]
+            check = self._target_ready(env, observation, item, editable=True, recheck=True)
+            if not check.get('ok'):
+                return check
+            if check['state'].get('point') != [cx, cy]:
+                return {'ok': False, 'action_sent': False, 'error_code': 'TARGET_MOVED',
+                        'error': 'The editor moved before input. Observe again.', 'next_action': 'observe'}
+        for event in ("mousePressed", "mouseReleased"):
+            cdp.send("Input.dispatchMouseEvent", {
+                "type": event, "x": cx, "y": cy, "button": "left", "clickCount": 1})
+
+        # Place the selection inside this field only. A click can redirect focus
+        # (autocomplete, modal, virtual row): never send text to the new recipient.
+        before = None
+        if token:
+            selection = element_expression(item["selector"], item, NAME_JS + """
+                const [token,replace,identity] = OPTIONS;
+                if (String(performance.timeOrigin) !== token || !matchesIdentity(el,identity) ||
+                    root.activeElement !== el ||
+                    !parents.every(p=>p.root.activeElement === p.host) ||
+                    el.readOnly || el.matches(':disabled') || el.closest('[inert],[aria-disabled=true]')) return null;
+                const value = 'value' in el ? el.value : el.innerText;
+                if (el.isContentEditable) {
+                  const range = el.ownerDocument.createRange();
+                  range.selectNodeContents(el);
+                  if (!replace) range.collapse(false);
+                  const sel = el.ownerDocument.getSelection();
+                  sel.removeAllRanges(); sel.addRange(range);
+                } else if (el.selectionStart !== null && el.setSelectionRange) {
+                  el.setSelectionRange(replace ? 0 : value.length, value.length);
+                } else if (replace && el.select) {
+                  el.select();
+                } else if (value.length) {
+                  return {before:value, end:true};
+                }
+                return {before:value};
+            """.replace('OPTIONS', json.dumps([token, replace, self._identity(item)])))
+            selected = cdp.evaluate(selection, timeout=3)
+            if not isinstance(selected, dict):
+                return {'ok': False, 'action_sent': True, 'error_code': 'EDIT_FOCUS_CHANGED',
+                        'error': 'The editor lost focus. No text was sent.', 'next_action': 'observe'}
+            before = selected.get('before')
+            if selected.get('end'):
+                self._dispatch_keys(cdp, ['END'])
+        elif replace:
+            self._dispatch_keys(cdp, ['CTRL+A'])
+        if not text and replace:
+            if before != "":
+                self._dispatch_keys(cdp, ['BACKSPACE'])
+        elif typing == 'keys':
+            still_focused = None
+            if token:
+                still_focused = element_expression(item['selector'], item, NAME_JS + """
+                    const [token,identity] = TARGET;
+                    return String(performance.timeOrigin) === token && matchesIdentity(el,identity) &&
+                      root.activeElement === el && parents.every(p=>p.root.activeElement === p.host);
+                """.replace('TARGET', json.dumps([token, self._identity(item)])))
+            for i, char in enumerate(text):
+                if i and still_focused and cdp.evaluate(still_focused, timeout=3) is not True:
+                    return {"ok": False, "action_sent": True, "verified": False, "outcome_unknown": True,
+                            "error_code": "EDIT_FOCUS_CHANGED", "next_action": "observe",
+                            "error": "输入期间焦点发生变化，已停止后续字符。"}
                 cdp.send("Input.dispatchKeyEvent", {"type": "char", "text": char})
-                time.sleep(0.04)
-        verification = None
-        if item.get('selector'):
-            expression = self._resolve_element_expression(
-                item['selector'], item,
-                "const value = 'value' in el ? String(el.value) : "
-                "String(el.innerText ?? el.textContent ?? ''); "
-                "const expected = " + json.dumps(text, ensure_ascii=False) + "; "
-                "return JSON.stringify({verified: " +
-                ("value === expected" if replace else "value.endsWith(expected)") +
-                "});",
-            )
-            try:
-                verification = json.loads(cdp.evaluate(expression, timeout=3) or 'null')
-            except (OSError, RuntimeError, TypeError, ValueError):
-                verification = None
-        verified = verification.get('verified') if isinstance(verification, dict) else None
+        elif text:
+            # One browser edit, including CJK/emoji. No per-character sleeps.
+            cdp.send("Input.insertText", {"text": text})
+        verified = self._verify_edit(env, item, cdp, text, replace, before)
         return {"element": element_id, "typed": text, "replaced": replace,
                 "trusted": True, "verified": verified}
 
+    def _verify_edit(self, env, item, cdp, text, replace, before):
+        """Only poll the current control. Never replay a write on a mismatched value."""
+        if not item.get('selector'):
+            return None
+        token = item.get('_document_token')
+        expected = ('' if replace else (before or '')) + text.replace('\r\n', '\n').replace('\r', '\n')
+        expression = element_expression(item['selector'], item, NAME_JS + """
+            const [token,identity,expected] = EXPECTED;
+            if (token && (String(performance.timeOrigin) !== token || !matchesIdentity(el,identity)))
+              return null;
+            const value = 'value' in el ? String(el.value) : String(el.innerText ?? el.textContent ?? '');
+            const verified = value === expected ||
+              (!expected && el.isContentEditable && el.textContent === '');
+            return JSON.stringify({verified});
+        """.replace("EXPECTED", json.dumps([token, self._identity(item), expected])))
+        try:
+            # Controlled fields can restore a value on the next render.
+            # Require two matching reads before permitting a dependent submit.
+            verified = None
+            for delay in (0, .02, .035, .055):
+                if delay:
+                    time.sleep(delay)
+                previous = verified
+                result = json.loads(cdp.evaluate(expression, timeout=3) or 'null')
+                verified = result.get('verified') if isinstance(result, dict) else None
+                if not token or (verified and previous):
+                    if verified and token and item.get('tag') in ('input', 'textarea'):
+                        observation = self.observations.get(self.observation_key(env))
+                        if observation and observation.document_token == token:
+                            observation.by_id(item['id'])['value'] = expected
+                    return verified
+            return False if verified is False else None
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+            return None
     def clear_text(self, env: str | None, element_id: str) -> dict:
-        prepared = self._prepare_editable(env, element_id)
-        if isinstance(prepared, dict):
-            return prepared
-        item, cdp = prepared
-        shared = self._type_without_moving_user_caret(item, cdp, "", True)
-        if shared is not None:
-            return {**shared, "element": element_id, "cleared": shared["ok"]}
-        x, y, w, h = item['bbox']
-        cx, cy = x + max(1, w) // 2, y + max(1, h) // 2
-        if item.get('point'):
-            cx, cy = item['point']
-        self.cursor_event(env, cx, cy, 'clear')
-        cdp.send('Input.dispatchMouseEvent', {'type':'mousePressed','x':cx,'y':cy,'button':'left','clickCount':1})
-        cdp.send('Input.dispatchMouseEvent', {'type':'mouseReleased','x':cx,'y':cy,'button':'left','clickCount':1})
-        self._dispatch_keys(cdp, ['CTRL+A', 'BACKSPACE'])
-        return {'element': element_id, 'cleared': True, 'trusted': True}
+        result = self.type_text(env, element_id, "", replace=True)
+        result.pop("typed", None)
+        result["cleared"] = result.get("verified") is True
+        return result
 
     def _type_without_moving_user_caret(self, item: dict, cdp: Cdp,
                                         text: str, replace: bool) -> dict | None:
@@ -1539,7 +1876,7 @@ new Promise(resolve => {
         if not self.require_background_input(key[1], key[2]).get("selected"):
             return None
         observation = self.observations[key]
-        expression = self._resolve_element_expression(item["selector"], item, """
+        expression = self._resolve_element_expression(item["selector"], item, NAME_JS + """
             let focused = document.activeElement;
             while (focused) {
               let next = focused.shadowRoot?.activeElement;
@@ -1555,28 +1892,34 @@ new Promise(resolve => {
                   focused.matches('textarea,input:not([type=checkbox]):not([type=radio]):not([type=button])'))) {
               return 'ordinary';
             }
-            const [documentToken, expected, text, replace] = OPTIONS;
+            const [documentToken, expected, text, replace, identity] = OPTIONS;
+            if (!matchesIdentity(el,identity)) return 'changed';
             if (String(performance.timeOrigin) !== documentToken) return 'changed';
             if (!(el.localName === 'textarea' || el.matches(
                 'input:is(:not([type]),[type=text],[type=search],[type=email],[type=url],[type=tel])'))) {
               return 'busy';
             }
-            if (el.disabled || el.readOnly || el.value !== expected) return 'changed';
+            if (el.matches(':disabled') || el.readOnly || el.value !== expected ||
+                el.closest('[inert],[aria-disabled=true],[aria-readonly=true]')) return 'changed';
             const win = el.ownerDocument.defaultView;
             const prototype = el.localName === 'textarea'
                 ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
             const value = replace ? text : el.value + text;
+            if (el.maxLength >= 0 && value.length > el.maxLength) return 'too_long';
             Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, value);
             el.dispatchEvent(new win.InputEvent('input',
                 {bubbles:true, composed:true, inputType:replace?'insertReplacementText':'insertText', data:text}));
             return el.value === value ? 'written' : 'not_retained';
         """.replace("OPTIONS", json.dumps([observation.document_token, item.get("value"),
-                                          text, replace])))
+                                           text, replace, self._identity(item)])))
         status = cdp.evaluate(expression)
         if status == "ordinary":
             return None
         if status == "written":
             return {"ok": True, "typed": text, "replaced": replace, "trusted": False}
+        if status == "too_long":
+            return {"ok": False, "action_sent": False, "verified": False,
+                    "error_code": "EDIT_TOO_LONG", "error": "输入超过字段长度限制。"}
         if status == "not_retained":
             return {"ok": False, "outcome_unknown": True, "error_code": "EDIT_NOT_RETAINED",
                     "error": "页面未保留输入，请重新读取字段"}
@@ -1586,7 +1929,7 @@ new Promise(resolve => {
 
     def send_keys(self, env: str | None, element_id: str | None,
                   keys: list[str]) -> dict:
-        if not isinstance(keys, list) or not keys:
+        if not isinstance(keys, list) or not keys or any(not isinstance(key, str) or not key for key in keys):
             return {'ok': False, 'action_sent': False, 'error_code': 'INVALID_KEYS',
                     'error': 'key.keys must be a non-empty array.'}
         cdp = self._cdp(env)
@@ -1624,8 +1967,11 @@ new Promise(resolve => {
             if item.get('point'):
                 cx, cy = item['point']
             self.cursor_event(env, cx, cy, 'key')
-            cdp.send('Input.dispatchMouseEvent', {'type':'mousePressed','x':cx,'y':cy,'button':'left','clickCount':1})
-            cdp.send('Input.dispatchMouseEvent', {'type':'mouseReleased','x':cx,'y':cy,'button':'left','clickCount':1})
+            # Clicking to focus a button can submit it twice (click + Enter).
+            # Focus the exact target, leaving an existing input selection intact.
+            if not self._focus_target(cdp, item, item.get('_document_token')):
+                return {'ok': False, 'action_sent': False, 'error_code': 'KEY_FOCUS_CHANGED',
+                        'error': 'Could not focus the exact target. No key sent.', 'next_action': 'observe'}
         self._dispatch_keys(cdp, keys)
         return {'ok': True, 'element': element_id, 'keys': keys, 'trusted': True}
 
@@ -1640,28 +1986,44 @@ new Promise(resolve => {
             return {'ok':False,'action_sent':False,'error_code':'STALE_OBSERVATION',
                     'error':'Element id is not from the latest observe; observe again before changing the check state.',
                     'next_action':'observe'}
-        if item.get('tag') != 'input' or item.get('input_type') not in ('checkbox', 'radio'):
-            return {'ok':False,'action_sent':False,'error_code':'CHECK_CONTROL_REQUIRED',
-                    'error':'check works with native checkbox or radio controls.'}
-        current = bool(item.get('checked'))
-        if current == bool(checked):
-            return {'ok':True,'element':element_id,'checked':current,'changed':False,'trusted':True}
-        result = self.act(env, element_id, 'click')
+        role = item.get('role')
+        native = item.get('tag') == 'input' and item.get('input_type') in ('checkbox', 'radio')
+        toggle = role == 'button' and item.get('aria_pressed') in ('true', 'false', 'mixed')
+        if not native and not toggle and role not in ('switch', 'checkbox', 'radio', 'menuitemcheckbox', 'menuitemradio'):
+            return {'ok': False, 'action_sent': False, 'error_code': 'CHECK_CONTROL_REQUIRED',
+                    'error': 'Choose a native checkbox/radio or an ARIA checkable control.'}
+        # Stale checked state is not evidence. Re-read before BOTH the no-op and the click.
+        check = self._target_ready(env, observation, item)
+        if not check.get('ok'):
+            return check
+        state = check['state']
+        current = state.get('checked')
+        if current is checked:
+            return {'ok': True, 'element': element_id, 'checked': current, 'verified': True,
+                    'action_sent': False, 'changed': False}
+        if current is None or (not checked and (item.get('input_type') == 'radio' or
+                                                 role in ('radio', 'menuitemradio'))):
+            return {'ok': False, 'action_sent': False, 'error_code': 'CHECK_STATE_UNAVAILABLE',
+                    'error': 'State unavailable or radio cannot be cleared. Observe and select an alternative.'}
+        active = {**item, 'bbox': state['box'], 'point': state.get('point')}
+        result = self._act_at(env, observation, active, 'click', desired=checked)
         if result.get('ok') is False:
             return result
-        cdp = self._cdp(env)
-        state = cdp.evaluate(self._resolve_element_expression(
-            item['selector'], item, "return JSON.stringify({checked:!!el.checked});"), timeout=5)
-        value = json.loads(state or '{}').get('checked')
-        if value != bool(checked):
-            return {'ok':False,'action_sent':True,'error_code':'CHECK_STATE_NOT_APPLIED',
-                    'error':'The control did not reach the requested state.',
-                    'checked':value,'expected':bool(checked),'outcome_unknown':True,
-                    'retry_hint':'Observe the control before retrying.'}
-        return {'ok':True,'element':element_id,'checked':value,'changed':True,'trusted':True}
-
+        if result.get('action_sent') is False:
+            return {**result, 'element': element_id, 'verified': True}
+        # Controlled components can commit asynchronously. Only poll the readback.
+        scope = {k: item[k] for k in ('frame_path', 'shadow_path', 'context_path') if item.get(k)}
+        applied = self.wait_for(env, selector=item['selector'], document_token=observation.document_token,
+                                identity=self._identity(item), checked=checked, state='dom', timeout_ms=400,
+                                **scope)
+        if not applied.get('ok'):
+            return {'ok': False, 'action_sent': True, 'error_code': 'CHECK_STATE_NOT_APPLIED',
+                    'error': 'The control did not reach the requested state.',
+                    'checked': applied.get('state', {}).get('checked'), 'expected': checked,
+                    'outcome_unknown': True, 'next_action': 'observe'}
+        return {'ok': True, 'element': element_id, 'checked': checked, 'verified': True,
+                'changed': True, 'trusted': True}
     def set_range(self, env: str | None, element_id: str, value: float) -> dict:
-        resolved_env = env or self.env_state().get("active", "")
         observation = self.observations.get(self.observation_key(env))
         try:
             if observation is None:
@@ -1678,6 +2040,10 @@ new Promise(resolve => {
             return {'ok':False,'action_sent':False,'error_code':'INVALID_RANGE_VALUE',
                     'error':'range.value must be a number.'}
         selector = item.get('selector')
+        if observation.document_token:
+            check = self._target_ready(env, observation, item)
+            if not check.get('ok'):
+                return check
         cdp = self._cdp(env)
         state = cdp.evaluate(self._resolve_element_expression(
             selector, item, "if(el.type!=='range') return {}; const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set; setter.call(el,String(" +
@@ -1707,9 +2073,7 @@ new Promise(resolve => {
         cdp = self._cdp(env)
         for item in (source, target):
             if item.get('selector') and observation.document_token:
-                check = self.wait_for(env, selector=item['selector'], document_token=observation.document_token,
-                    identity={key:item.get(key,'') for key in ('tag','name','href')}, state='actionable', timeout_ms=2000, auto_scroll=True,
-                    frame_path=item.get('frame_path', []), shadow_path=item.get('shadow_path', []))
+                check = self._target_ready(env, observation, item)
                 if not check.get('ok'):
                     return check
                 item.update({'bbox':check['state']['box'], 'point':check['state'].get('point')})
@@ -1881,9 +2245,15 @@ new Promise(resolve => {
             return {'ok':False,'action_sent':False,'error_code':'SCROLL_TARGET_REQUIRED',
                     'error':'Provide an observed id or a CSS selector to scroll into view.'}
         cdp = self._cdp(env)
-        raw = cdp.evaluate("JSON.stringify((() => { const el=document.querySelector(" +
-            json.dumps(selector) + "); if(!el) return null; el.scrollIntoView({block:'center',inline:'center',behavior:'instant'}); const r=el.getBoundingClientRect(); return {box:[r.x,r.y,r.width,r.height],point:[r.left+r.width/2,r.top+r.height/2]}; })())", timeout=5)
-        result = json.loads(raw or 'null') if raw else None
+        script = element_expression(selector, item or {}, NAME_JS + GEOMETRY_JS + """
+            const [token,identity] = EXPECTED;
+            if ((token && String(performance.timeOrigin) !== token) || !matchesIdentity(el,identity)) return null;
+            el.scrollIntoView({block:'center', inline:'center', behavior:'instant'});
+            const ctx=layoutContext(parents), r=targetBox(el,ctx);
+            return {box:[r.x,r.y,r.width,r.height],point:pickPoint(el,root,ctx,r,true)};
+        """.replace("EXPECTED", json.dumps([observation.document_token if item else None,
+            self._identity(item) if item else None])))
+        result = cdp.evaluate(script, timeout=5)
         if not result:
             return {'ok':False,'action_sent':False,'error_code':'TARGET_NOT_FOUND',
                     'error':'The observed element is no longer in the document.',
@@ -2023,14 +2393,16 @@ new Promise(resolve => {
         requested = list(dict.fromkeys(requested))
         cdp = self._cdp(env)
         if observation.document_token:
-            check = self.wait_for(env, selector=selector,
-                                  document_token=observation.document_token,
-                                  state='actionable', timeout_ms=2000, auto_scroll=True,
-                                  frame_path=item.get('frame_path', []), shadow_path=item.get('shadow_path', []))
+            check = self._target_ready(env, observation, item)
             if not check.get('ok'):
                 return check
+            item = {**item, 'bbox': check['state']['box'], 'point': check['state'].get('point')}
         raw = cdp.evaluate(self._resolve_element_expression(
-            selector, item, "if(el.tagName !== 'SELECT') return ''; return JSON.stringify({multiple: el.multiple, options: Array.from(el.options).map(o => ({value:o.value,label:(o.textContent||'').trim().replace(/\\s+/g,' '),disabled:o.disabled})), selected:Array.from(el.selectedOptions).map(o=>o.value)});"), timeout=5)
+            selector, item, r"""if(el.tagName !== 'SELECT') return '';
+            return JSON.stringify({multiple:el.multiple,
+              options:Array.from(el.options,o=>({value:o.value,label:o.label.trim().replace(/\s+/g,' '),
+                disabled:o.matches(':disabled')})),
+              selected:Array.from(el.selectedOptions,o=>o.index)});"""), timeout=5)
         state = json.loads(raw or '{}') if raw else {}
         options = state.get('options') or []
         if not options:
@@ -2045,25 +2417,65 @@ new Promise(resolve => {
         wanted = []
         missing = []
         for value in requested:
-            exact = next((i for i, option in enumerate(options)
-                          if option.get('value') == value and not option.get('disabled')), None)
-            if exact is None:
-                folded = value.casefold()
-                exact = next((i for i, option in enumerate(options)
-                              if str(option.get('label', '')).casefold() == folded
-                              and not option.get('disabled')), None)
-            if exact is None:
+            matches = [i for i, option in enumerate(options)
+                       if option['value'] == value and not option['disabled']]
+            if not matches:
+                matches = [i for i, option in enumerate(options)
+                           if option['label'].casefold() == value.casefold() and not option['disabled']]
+            if len(matches) > 1:
+                return {'ok': False, 'action_sent': False, 'error_code': 'SELECT_OPTION_AMBIGUOUS',
+                        'error': 'Multiple options match. Read the options and provide a unique value or label.',
+                        'next_action': 'read', 'options': [options[i] for i in matches[:12]]}
+            if not matches:
                 missing.append(value)
             else:
-                wanted.append(exact)
+                wanted.append(matches[0])
         if missing:
             return {'ok': False, 'action_sent': False,
                     'error_code': 'SELECT_OPTION_NOT_FOUND',
                     'error': 'Option value or label not found: ' + ', '.join(missing),
                     'options': [{'value': option.get('value', ''),
                                  'label': option.get('label', '')}
-                                for option in options if not option.get('disabled')]}
-
+                            for option in options[:20] if not option.get('disabled')],
+                    'option_count': len(options), 'next_action': 'read'}
+        wanted = sorted(set(wanted))
+        if wanted == state.get('selected'):
+            return {'ok': True, 'action_sent': False, 'element': element_id,
+                    'selected': [options[i] for i in wanted], 'verified': True, 'multiple': multiple}
+        # Hundreds of ArrowDown events are costly and can trigger intermediate
+        # change handlers. Apply large or non-contiguous lists in one edit.
+        if len(options) > 32 or any(o['disabled'] for o in options) or len({o['value'] for o in options}) != len(options):
+            key = self.background_key()
+            if key:
+                self.require_background_input(key[1], key[2])
+            payload = [observation.document_token, self._identity(item), wanted,
+                       [[options[i]['value'], options[i]['label']] for i in wanted]]
+            edit = element_expression(selector, item, NAME_JS + r"""
+                const [token,identity,indices,expected] = PLAN;
+                if (String(performance.timeOrigin) !== token || !matchesIdentity(el,identity) ||
+                    el.matches(':disabled') || el.closest('[inert],[aria-disabled=true]') ||
+                    !indices.every((i,j)=>el.options[i] && !el.options[i].matches(':disabled') &&
+                      el.options[i].value === expected[j][0] && clean(el.options[i].label) === expected[j][1]))
+                  return false;
+                const wanted = new Set(indices);
+                for (const o of el.options) o.selected = wanted.has(o.index);
+                const Event = el.ownerDocument.defaultView.Event;
+                el.dispatchEvent(new Event('input', {bubbles:true,composed:true}));
+                el.dispatchEvent(new Event('change', {bubbles:true}));
+                return true;
+            """.replace('PLAN', json.dumps(payload)))
+            if cdp.evaluate(edit, timeout=5) is not True:
+                return {'ok': False, 'action_sent': False, 'error_code': 'STALE_OBSERVATION',
+                        'next_action': 'observe'}
+            selected = cdp.evaluate(element_expression(selector, item, NAME_JS + """
+                if (String(performance.timeOrigin) !== TOKEN) return null;
+                return Array.from(el.selectedOptions,o=>[o.value,clean(o.label)]);
+            """.replace('TOKEN', json.dumps(observation.document_token))), timeout=3)
+            if selected != payload[-1]:
+                return {'ok': False, 'action_sent': True, 'error_code': 'SELECT_NOT_APPLIED',
+                        'outcome_unknown': True, 'next_action': 'observe'}
+            return {'ok': True, 'element': element_id, 'multiple': multiple, 'trusted': False,
+                    'mode': 'dom-events', 'verified': True, 'selected': [options[i] for i in wanted]}
         x, y, w, h = item['bbox']
         cx, cy = x + max(1, w) // 2, y + max(1, h) // 2
         if item.get('point'):
@@ -2113,27 +2525,6 @@ new Promise(resolve => {
             if [option.get('value', '') for option in selected] == expected_values:
                 break
             time.sleep(0.01)
-        mode = 'keyboard'
-        trusted = True
-        if [option.get('value', '') for option in selected] != expected_values:
-            # Platform select popups can consume keyboard focus before the
-            # renderer receives the final selection, especially for collapsed
-            # multi-selects. Apply the same selection through the native
-            # HTMLSelectElement state and dispatch the standard form events as
-            # a deterministic fallback for React and other controlled forms.
-            fallback = (
-                "const wanted = new Set(" +
-                json.dumps(expected_values) + "); Array.from(el.options).forEach(o => {"
-                "o.selected = wanted.has(o.value) && !o.disabled; });"
-                "el.dispatchEvent(new Event('input', {bubbles:true}));"
-                "el.dispatchEvent(new Event('change', {bubbles:true}));"
-                "return JSON.stringify(Array.from(el.selectedOptions).map(o => ({"
-                "value:o.value,label:(o.textContent || '').trim()})));" )
-            fallback = self._resolve_element_expression(selector, item, fallback)
-            selected_raw = cdp.evaluate(fallback, timeout=5)
-            selected = json.loads(selected_raw or '[]') if selected_raw else []
-            mode = 'dom-events'
-            trusted = False
         if [option.get('value', '') for option in selected] != expected_values:
             return {'ok': False, 'action_sent': True,
                     'error_code': 'SELECT_NOT_APPLIED',
@@ -2143,7 +2534,7 @@ new Promise(resolve => {
                     'outcome_unknown': True,
                     'retry_hint': 'Observe the select again before retrying.'}
         return {'ok': True, 'element': element_id, 'multiple': multiple,
-                'selected': selected, 'trusted': trusted, 'mode': mode}
+                'selected': selected, 'trusted': True, 'mode': 'keyboard', 'verified': True}
 
     def _set_custom_date_time(self, env: str | None, element_id: str,
                               item: dict, value: str) -> dict:
@@ -2308,12 +2699,10 @@ new Promise(resolve => {
         selector = item.get('selector')
         cdp = self._cdp(env)
         if observation.document_token:
-            check = self.wait_for(env, selector=selector,
-                                  document_token=observation.document_token,
-                                  state='actionable', timeout_ms=2000, auto_scroll=True,
-                                  frame_path=item.get('frame_path', []), shadow_path=item.get('shadow_path', []))
+            check = self._target_ready(env, observation, item)
             if not check.get('ok'):
                 return check
+            item = {**item, 'bbox': check['state']['box'], 'point': check['state'].get('point')}
         x, y, w, h = item['bbox']
         cx, cy = x + max(1, w) // 2, y + max(1, h) // 2
         if item.get('point'):
@@ -2368,82 +2757,120 @@ new Promise(resolve => {
                     'next_action': 'observe'}
         cdp = self._cdp(env)
         if observation.document_token:
-            check = self.wait_for(env, selector=trigger['selector'],
-                                  document_token=observation.document_token,
-                                  state='actionable', timeout_ms=2000, auto_scroll=True,
-                                  frame_path=trigger.get('frame_path', []),
-                                  shadow_path=trigger.get('shadow_path', []))
+            check = self._target_ready(env, observation, trigger)
             if not check.get('ok'):
                 return check
-        matcher = (
-            "(label => { const normalize = value => (value || '').trim().replace(/\\s+/g, ' ').toLocaleLowerCase();"
-            " const wanted = normalize(label);"
-            " const key = value => normalize(value).replace(/^[a-z][.)、．]\\s*/i, '').replace(/^\\d+[.)、．]\\s*/, '');"
-            " const visible = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);"
-            " return r.width >= 4 && r.height >= 4 && r.bottom > 0 && r.right > 0 &&"
-            " r.top < innerHeight && r.left < innerWidth && s.visibility !== 'hidden' &&"
-            " s.display !== 'none' && s.pointerEvents !== 'none'; };"
-            " const nodes = [...document.querySelectorAll('[role=menuitem],[role=option],[role=treeitem],"
-            "[data-menu-item],[data-option],[class*=" + json.dumps('cascader-node') + "],[class*=" + json.dumps('menu-item') + "],[class*=" + json.dumps('option') + "],li,[role=gridcell],button,a')].filter(visible);"
-            " const text = el => (el.innerText || el.textContent || '').trim();"
-            " const exact = nodes.filter(el => normalize(text(el)) === wanted);"
-            " const relaxed = nodes.filter(el => { const candidate = key(text(el)); const target = key(wanted);"
-            " return candidate === target || candidate.endsWith(target) || target.endsWith(candidate); });"
-            " const matches = exact.length ? exact : relaxed;"
-            " const el = matches[matches.length - 1]; if (!el) return null; const r = el.getBoundingClientRect();"
-            " return JSON.stringify({x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.textContent||'').trim(),"
-            "expanded:el.getAttribute('aria-expanded')}); })")
-        # The menu may already be open because the Agent observed it or a
-        # previous click left it expanded. Do not toggle the trigger closed.
-        first_raw = cdp.evaluate(matcher + "(" + json.dumps(path[0]) + ")", timeout=5)
-        if not json.loads(first_raw or 'null'):
-            x, y, w, h = trigger['bbox']
-            cx, cy = x + max(1, w) // 2, y + max(1, h) // 2
-            if trigger.get('point'):
-                cx, cy = trigger['point']
-            self.cursor_event(env, cx, cy, 'menu')
-            cdp.send('Input.dispatchMouseEvent', {
-                'type': 'mouseMoved', 'x': cx, 'y': cy, 'button': 'none'})
-            for event_type in ('mousePressed', 'mouseReleased'):
-                cdp.send('Input.dispatchMouseEvent', {
-                    'type': event_type, 'x': cx, 'y': cy,
-                    'button': 'left', 'clickCount': 1})
-        timeout = max(1000, min(30000, int(timeout_ms))) / 1000
+            trigger = {**trigger, 'bbox': check['state']['box'], 'point': check['state'].get('point')}
+        # Only related menu items can compete. A page-wide button with the
+        # same name or an arbitrary suffix match must never be auto-clicked.
+        def locate(label, opening=False):
+            script = element_expression(trigger['selector'], trigger, GEOMETRY_JS + NAME_JS + r"""
+                const [token,label,opening] = SEARCH;
+                if (String(performance.timeOrigin) !== token) return {error:'STALE_OBSERVATION'};
+                const ctx = layoutContext(parents);
+                const normalize = s => clean(s).normalize('NFKC').toLowerCase();
+                const key = s => normalize(s).replace(/^(?:[a-z]|\d+)[.)、．]\s*/i,'');
+                const wanted = normalize(label);
+                const menu = '[role=menu],[role=listbox],[role=tree],[popover]:popover-open';
+                const strong = '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=option],'+
+                  '[role=treeitem],[data-menu-item],[data-option],[class*="cascader-node"],'+
+                  '[class*="menu-item"],[class*="option-item"],[class*="select-option"]';
+                const owners = clean(el.getAttribute('aria-controls') || el.getAttribute('aria-owns')).split(' ')
+                   .filter(Boolean).map(id=>root.getElementById(id)).filter(Boolean);
+                const results = [];
+                for (const node of root.querySelectorAll(strong + ',li,[role=gridcell],button,a,[class*="option"]')) {
+                  if (node === el || node.contains(el) || node.matches(':disabled') ||
+                      node.closest('[inert],[aria-disabled=true]')) continue;
+                  const owned = owners.some(o=>o.contains(node));
+                  const inMenu = node.matches(strong) || !!node.closest(menu);
+                  if (opening && owners.length && !owned) continue;
+                  if (!owned && !inMenu && (opening || !node.matches('li,[role=gridcell],[class*="option"]'))) continue;
+                  const text = clean(node.getAttribute('aria-label') || node.innerText);
+                  if (!text || (normalize(text) !== wanted && (!key(label) || key(text) !== key(label)))) continue;
+                  if (!node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) continue;
+                  const point = pickPoint(node, root, ctx, targetBox(node,ctx), true);
+                  if (!point) continue;
+                  const score = (owned ? 4 : 0) + (normalize(text) === wanted ? 2 : 0) + (inMenu ? 1 : 0);
+                  results.push({node, score, x:point[0],y:point[1],label:text});
+                }
+                if (!results.length) return null;
+                const best = Math.max(...results.map(item=>item.score));
+                const matches = results.filter(item=>item.score === best);
+                const distinct = matches.filter(m=>!matches.some(o=>o!==m && m.node.contains(o.node)));
+                if (distinct.length !== 1) return {error:'MENU_ITEM_AMBIGUOUS'};
+                const {x,y,label:actual} = distinct[0];
+                return {x,y,label:actual};
+            """.replace('SEARCH', json.dumps([observation.document_token, label, opening])))
+            return cdp.evaluate(script, timeout=3)
+
         chosen = []
+        sent = False
+
+        def failure(code, label):
+            return {'ok': False, 'action_sent': sent, 'error_code': code, 'path': chosen,
+                    'error': 'Menu item missing, changed or ambiguous: ' + label,
+                    'next_action': 'observe'}
+
+        first = locate(path[0], opening=True)
+        if first and first.get('error'):
+            return failure(first['error'], path[0])
+        if not first and trigger.get('aria_expanded') != 'true':
+            result = self._act_at(env, observation, trigger, 'click')
+            if result.get('ok') is False:
+                return result
+            sent = True
+        timeout = max(0, min(30000, int(timeout_ms))) / 1000
         for label in path:
             deadline = time.monotonic() + timeout
-            state = None
-            while time.monotonic() < deadline:
-                raw = cdp.evaluate(matcher + "(" + json.dumps(label) + ")", timeout=5)
-                state = json.loads(raw) if raw else None
+            while True:
+                state = locate(label)
                 if state:
                     break
-                time.sleep(0.05)
-            if not state:
-                return {'ok': False, 'action_sent': True,
-                        'error_code': 'MENU_ITEM_NOT_FOUND',
-                        'error': 'Menu item not visible: ' + label,
-                        'path': chosen + [label],
-                        'next_action': 'observe'}
+                if time.monotonic() >= deadline:
+                    return failure('MENU_ITEM_NOT_FOUND', label)
+                time.sleep(.04)
+            if state.get('error'):
+                return failure(state['error'], label)
             self.cursor_event(env, state['x'], state['y'], 'menu')
             cdp.send('Input.dispatchMouseEvent', {
                 'type': 'mouseMoved', 'x': state['x'], 'y': state['y'], 'button': 'none'})
-            # Give custom popup components one paint opportunity to promote the
-            # hovered item before the trusted press/release pair.
-            time.sleep(0.04)
+            time.sleep(.04)
+            if locate(label) != state:
+                return failure('MENU_ITEM_CHANGED', label)
             for event_type in ('mousePressed', 'mouseReleased'):
                 cdp.send('Input.dispatchMouseEvent', {
                     'type': event_type, 'x': state['x'], 'y': state['y'],
                     'button': 'left', 'clickCount': 1})
-            chosen.append(state.get('label') or label)
-            cdp.evaluate('new Promise(resolve => setTimeout(resolve, 0))',
-                         timeout=5, await_promise=True)
+            sent = True
+            chosen.append(state['label'])
         return {'ok': True, 'element': element_id, 'path': chosen,
                 'trusted': True, 'mode': 'cascading-menu'}
 
+    @staticmethod
+    def _preview_scroll_ready(cdp: Cdp, viewport: dict) -> bool:
+        # Capturing a background tab makes document.hidden false. A page can
+        # already report scrollY=0 after a reset while the compositor still
+        # clamps the next gesture against the old offset. Wait for its next
+        # frame, and never send input to a newly navigated or resized view.
+        ready = cdp.evaluate("""new Promise(resolve => {
+          const frame = requestAnimationFrame(() => {
+            clearTimeout(timer);
+            resolve({width:innerWidth, height:innerHeight, hidden:document.hidden,
+                     token:String(performance.timeOrigin)});
+          });
+          const timer = setTimeout(() => {
+            cancelAnimationFrame(frame);
+            resolve(null);
+          }, 1600);
+        })""", timeout=3, await_promise=True)
+        return ready == viewport
+
     def scroll(self, env: str | None, delta_x: float = 0,
                delta_y: float = 640, x: float | None = None,
-               y: float | None = None) -> dict:
+               y: float | None = None, *, limit: int = OBSERVE_DEFAULT_LIMIT,
+               viewport_only: bool = False) -> dict:
+        if type(limit) is not int or type(viewport_only) is not bool:
+            return {'ok': False, 'action_sent': False, 'error_code': 'INVALID_SCROLL'}
         cdp = self._cdp(env)
         viewport = cdp.evaluate('({width:innerWidth,height:innerHeight,hidden:document.hidden, '
                                 'token:String(performance.timeOrigin)})')
@@ -2461,13 +2888,23 @@ new Promise(resolve => {
         hidden_before = (self._hidden_scroll_snapshot(cdp, (x, y))
                          if viewport['hidden'] and distance else None)
         if distance:
-            self.cursor_event(env, x, y, 'scroll')
+            key = self.background_key()
+            preview = (not viewport['hidden'] and key is not None and
+                       self.require_background_input(key[1], key[2]).get('selected') is False)
+            if preview:
+                if not self._preview_scroll_ready(cdp, viewport):
+                    return {**result, 'ok': False, 'action_sent': False,
+                            'error_code': 'SCROLL_VIEW_CHANGED', 'next_action': 'observe',
+                            'error': '预览页已变化或未能完成绘制，请重新观察页面。'}
+            else:
+                self.cursor_event(env, x, y, 'scroll')
             if viewport['hidden']:
                 # A hidden tab may have no compositor ticks to drive a gesture.
                 cdp.send('Input.dispatchMouseEvent', {'type': 'mouseWheel', 'x': x, 'y': y,
                          'deltaX': delta_x, 'deltaY': delta_y})
             else:
-                duration_ms = min(480, max(150, distance / 2.4))
+                # Only the selected page needs the extended cursor animation.
+                duration_ms = 10 if preview else min(480, max(150, distance / 2.4))
                 speed = min(2_147_483_647, max(1, round(distance * (1000 / duration_ms))))
                 cdp.send('Input.synthesizeScrollGesture', {'x': x, 'y': y,
                          'xDistance': -delta_x, 'yDistance': -delta_y, 'speed': speed,
@@ -2494,7 +2931,7 @@ new Promise(resolve => {
                     'error': '页面还在滚动、更新或已跳转，请重新观察页面后再操作。',
                     'next_action': 'observe'}
         try:
-            observation = self.observe(env, limit=OBSERVE_DEFAULT_LIMIT)
+            observation = self.observe(env, limit=limit, viewport_only=viewport_only)
             if observation.get('document_token') != viewport['token']:
                 self.observations.pop(self.observation_key(env), None)
                 return {**result, 'ok': False, 'error_code': 'SCROLL_VIEW_CHANGED',
@@ -2505,14 +2942,119 @@ new Promise(resolve => {
                     'error': '滚动后无法读取新画面，请重新观察页面。', 'next_action': 'observe'}
         return {**result, 'ok': True}
 
-    def read(self, env: str | None, selector: str = "body",
-             limit: int = 2000) -> dict:
-        script = (f"(() => {{ const el = document.querySelector({json.dumps(selector)});"
-                  " if (!el) return JSON.stringify({found:false});"
-                  f" return JSON.stringify({{found:true, text: el.innerText.slice(0,{limit})}}); }})()")
-        cdp = self._cdp(env)
-        raw = cdp.evaluate(script, timeout=20)
-        return json.loads(raw) if raw else {"found": False}
+    def read(self, env: str | None, selector: str = "body", limit: int = 2000, *,
+             offset: int = 0, query: str = "", element_id: str | None = None,
+             options: bool = False, rows: bool = False, links: bool = False) -> dict:
+        if (not isinstance(selector, str) or not selector or len(selector) > 2048 or
+                type(offset) is not int or not 0 <= offset <= 100_000_000 or
+                not isinstance(query, str) or len(query) > 512 or not 1 <= limit <= 100_000 or
+                any(type(flag) is not bool for flag in (options, rows, links)) or
+                sum((options, rows, links)) > 1):
+            raise ValueError('invalid read selector, offset, limit or query')
+        item = {}
+        token = None
+        if element_id is not None:
+            observation = self.observations.get(self.observation_key(env))
+            try:
+                if not observation:
+                    raise KeyError(element_id)
+                item = observation.by_id(element_id)
+            except KeyError:
+                return {'ok': False, 'action_sent': False, 'error_code': 'STALE_OBSERVATION',
+                        'next_action': 'observe'}
+            selector, token = item["selector"], observation.document_token
+        script = element_expression(selector, item, NAME_JS + r"""
+            const [token,offset,limit,query,options,asRows,links,identity] = OPTIONS;
+            if (token && (token !== String(performance.timeOrigin) || !matchesIdentity(el,identity))) return null;
+        if (sensitiveControl(el))
+              return {found:true,redacted:true};
+            if (links) {
+              const result = {found:true,links:[]}, needle = query.toLowerCase();
+              const seen = new Set();
+              let i = 0, chars = 0;
+              for (const a of el.matches('a[href]') ? [el] : el.querySelectorAll('a[href]')) {
+                if (!a.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) ||
+                    !a.getClientRects().length || !a.getAttribute('href')?.trim()) continue;
+                let url;
+                try { url = new URL(a.getAttribute('href'), a.baseURI); } catch { continue; }
+                if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
+                const name = accessibleName(a);
+                if (needle && !name.toLowerCase().includes(needle) && !url.href.toLowerCase().includes(needle)) continue;
+                if (seen.has(url.href)) continue;
+                seen.add(url.href);
+                if (i++ < offset) continue;
+                if (result.links.length >= Math.min(limit,100) || chars >= 8000) {
+                  result.next_offset = offset + result.links.length;
+                  break;
+                }
+                const row = {name:name.slice(0,160)};
+                if (url.href.length <= 2048) row.url = url.href;
+                else row.url_omitted = true;
+                result.links.push(row);
+                chars += row.name.length + (row.url?.length || 0);
+              }
+              return result;
+            }
+            if (asRows) {
+              const tableSelector = 'table,[role=table],[role=grid],[role=treegrid]';
+              const table = el.matches(tableSelector) ? el : el.querySelector(tableSelector);
+              if (!table) return {found:false};
+              const result = {found:true,rows:[]}, needle = query.toLowerCase();
+              let i = 0, chars = 0;
+              for (const row of table.querySelectorAll('tr,[role=row]')) {
+                if (row.closest(tableSelector) !== table || !row.getClientRects().length ||
+                    !row.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) continue;
+                const columns = Array.from(row.querySelectorAll(
+                  'th,td,[role=cell],[role=rowheader],[role=columnheader],[role=gridcell]'
+                )).filter(cell=>cell.closest('tr,[role=row]') === row && cell.getClientRects().length);
+                if (!columns.length) continue;
+                const cells = columns.slice(0,60).map(cell=>clean(cell.innerText));
+                if (columns.length > 60 || cells.some(s=>s.length > 400)) result.truncated_cells = true;
+                if (!result.headers && columns.every(c=>c.matches('th,[role=columnheader]'))) {
+                  result.headers = cells.map(s=>s.slice(0,400));
+                  continue;
+                }
+                if (needle && !cells.some(s=>s.toLowerCase().includes(needle))) continue;
+                if (i++ < offset) continue;
+                if (result.rows.length === Math.min(limit,100) || chars >= 8000) {
+                  result.next_offset = offset + result.rows.length;
+                  break;
+                }
+                result.rows.push(cells.map(s=>s.slice(0,400)));
+                chars += result.rows.at(-1).join('').length;
+              }
+              return result;
+            }
+            if (options) {
+              if (el.localName !== 'select') return {found:false};
+              const rows = [], needle = query.toLowerCase(), size = Math.min(limit,120);
+              let i = 0;
+              for (const o of el.options) {
+                if (needle && !o.label.toLowerCase().includes(needle) &&
+                    !o.value.toLowerCase().includes(needle)) continue;
+                if (i++ < offset) continue;
+                if (rows.length === size) return {found:true,options:rows,next_offset:offset+size};
+                rows.push({value:o.value,label:o.label,...(o.selected ? {selected:true} : {}),
+                           ...(o.matches(':disabled') ? {disabled:true} : {})});
+              }
+              return {found:true,options:rows};
+            }
+            const text = el.matches('input,textarea') ? el.value : (el.innerText ?? el.textContent ?? '');
+        const match = query ? text.indexOf(query,offset) : offset;
+            if (match < 0) return {found:false};
+        let start = query ? Math.max(offset, match-Math.min(120,Math.floor(limit/4))) : offset;
+        if (start && /[\uDC00-\uDFFF]/.test(text[start])) start--;
+            let end = Math.min(text.length,start+limit);
+            if (end < text.length && /[\uD800-\uDBFF]/.test(text[end-1])) end++;
+            return {found:true,text:text.slice(start,end),...(query ? {match_offset:match} : {}),
+              ...(end < text.length ? {next_offset:end} : {})};
+        """.replace("OPTIONS", json.dumps([token, offset, limit, query, options, rows, links,
+                                            self._identity(item) if item else None])))
+        result = self._cdp(env).evaluate(script, timeout=20)
+        if result is None and element_id is not None:
+            return {'ok': False, 'action_sent': False, 'error_code': 'STALE_OBSERVATION',
+                    'next_action': 'observe'}
+        return result or {"found": False}
 
     def screenshot(self, env: str | None, element_id: str | None = None,
                    fast: bool = True) -> dict:

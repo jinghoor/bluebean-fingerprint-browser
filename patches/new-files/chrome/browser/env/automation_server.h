@@ -28,13 +28,16 @@ namespace env {
 //
 // Measured motivation (design doc §31): the op-list executor runs at 0.02 ms/op inside the
 // browser, but the file-channel transport costs 250-300 ms per call, so the transport is the
-// whole bottleneck. This server keeps one connection open and answers newline-delimited JSON
-// requests, which takes the transport out of the picture.
+// whole bottleneck. Each request uses one loopback connection and one line
+// of JSON in each direction.
 //
 // Protocol: one JSON object per line, token first.
 //   -> {"token":"...","env":"fb-008","ops":[{"click":"button"},{"read":"h1"}]}
 //   <- {"ok":true,"ms":0.4,"results":[...],"url":"..."}
 //   <- {"ok":false,"error":"..."}
+// A tab_status request checks only that exact page. It cannot run ops or
+// move the cursor. See EnvManager::DescribeStateJson for capability discovery.
+//   -> {"token":"...","env":"fb-008","tab_status":"<target_id>"}
 class AutomationServer {
  public:
   // The transport talks to the executor only through this typed interface.
@@ -55,6 +58,9 @@ class AutomationServer {
   void ReadMore();
   void OnRead(scoped_refptr<net::IOBufferWithSize> buffer, int result);
   void HandleLine(const std::string& line);
+  void SendReply(const base::DictValue& reply);
+  void WriteMore(scoped_refptr<net::DrainableIOBuffer> buffer);
+  void FinishClient();
 
   raw_ptr<Profile> profile_;
   mojo::Remote<mojom::AutomationTask> task_;

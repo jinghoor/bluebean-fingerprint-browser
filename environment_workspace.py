@@ -18,7 +18,7 @@ class WorkspaceServices:
         if not hasattr(self,'accounts_v2'): self.accounts_v2=AccountStore(self.bridge.account_vault)
         return self.accounts_v2
     def session_parent(self,env_id):
-        for parent,bucket in self._workspace().read().items():
+        for parent,bucket in self._workspace().metadata().items():
             if any(a.get('session_env_id')==env_id for a in bucket.get('accounts',[])): return parent
         return env_id
     def internal_session_ids(self):
@@ -30,7 +30,10 @@ class WorkspaceServices:
         ids-=set(data)
         return ids
     def selected_session(self,parent):
-        return self._meta().get('envs',{}).get(parent,{}).get('selected_account_session') or parent
+        selected = self._meta().get('envs', {}).get(parent, {}).get('selected_account_session')
+        if selected and any(a.get('session_env_id') == selected for a in self._workspace().list(parent)):
+            return selected
+        return parent
     def agent_session(self,scopes,session,parent):
         # Persist the first selection, so other chats and UI focus cannot retarget it.
         with self.lock, self._workspace().lock:
@@ -130,6 +133,8 @@ class WorkspaceServices:
 
     def _sync_account_route(self, source, existing):
         network = self._account_network(source, existing)
+        if source.get('ua_token'):
+            network['ua_parent'] = source['env_id']
         if any(existing.get(key, '') != value for key, value in network.items()):
             self._update_account_session(existing['env_id'], network)
         return network['proxy']
@@ -186,6 +191,8 @@ class WorkspaceServices:
                    'display_name': source['display_name'] + ' / ' + account['platform'] + ' / ' + account['login'],
                    'start_url': account['url'], 'homepage': account['url'], 'group': '账号会话',
                    'fingerprint_seed': ''}
+            if source.get('ua_token'):
+                row['ua_parent'] = parent
             row.pop('env_id')
             if not existing or any(existing.get(key, '') != value for key, value in row.items()):
                 self._update_account_session(child, row)
@@ -233,6 +240,10 @@ class WorkspaceServices:
         if not v or not current: raise ValueError('历史版本不存在')
         return self.save({**v['config'],'revision':p.get('revision'),'allow_duplicate_name':True})
     def portable(self,p):
+        with self.lock, self._workspace().lock:
+            return self._portable(p)
+
+    def _portable(self,p):
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
         import os
         password=p.get('password','')
@@ -242,10 +253,25 @@ class WorkspaceServices:
             salt=os.urandom(16);nonce=os.urandom(12)
             key=hashlib.scrypt(password.encode(),salt=salt,n=16384,r=8,p=1,dklen=32)
             accounts=self._workspace().read()
-            portable={env:{'accounts':[{k:v for k,v in account.items() if k!='session_env_id'}
-                                       for account in bucket.get('accounts',[])]}
-                      for env,bucket in accounts.items()}
-            plain=json.dumps({'accounts':portable,'format':'bluebean-local-accounts','version':1},ensure_ascii=False).encode()
+            current={e['env_id'] for e in self._state()['envs']} - self.internal_session_ids()
+            # A removed environment can still have a recoverable bucket. Its
+            # accounts appear unbound in the library unless another visible
+            # environment shares them. Do not lose those rows on migration.
+            portable={}
+            spare={a['library_id']:a for a in self._workspace().unbound(secrets=True)}
+            linked=set()
+            for env,bucket in accounts.items():
+                for row in bucket.get('accounts',[]):
+                    account={k:v for k,v in row.items() if k not in ('session_env_id','status','status_at')}
+                    key_id=account['library_id']
+                    if env in current:
+                        portable.setdefault(env,{'accounts':[]})['accounts'].append(account)
+                        linked.add(key_id)
+                    else:
+                        spare.setdefault(key_id,account)
+            unbound=[a for key_id,a in spare.items() if key_id not in linked]
+            plain=json.dumps({'accounts':portable,'unbound':unbound,
+                              'format':'bluebean-local-accounts','version':1},ensure_ascii=False).encode()
             data=AESGCM(key).encrypt(nonce,plain,b'bluebean-accounts-v1')
             return {'ok':True,'document':{'format':'bluebean-encrypted-accounts','version':1,'salt':base64.b64encode(salt).decode(),'nonce':base64.b64encode(nonce).decode(),'data':base64.b64encode(data).decode()}}
         doc=p.get('document',{})
@@ -253,25 +279,20 @@ class WorkspaceServices:
         try:
             key=hashlib.scrypt(password.encode(),salt=base64.b64decode(doc['salt']),n=16384,r=8,p=1,dklen=32)
             raw=AESGCM(key).decrypt(base64.b64decode(doc['nonce']),base64.b64decode(doc['data']),b'bluebean-accounts-v1')
-            data=json.loads(raw)['accounts']
+            unpacked=json.loads(raw)
+            data=unpacked['accounts']
+            unbound=unpacked.get('unbound',[])
         except Exception: raise ValueError('密码不正确或迁移包已损坏')
-        if not isinstance(data,dict): raise ValueError('迁移包格式无效')
-        known={e['env_id'] for e in self._state()['envs']}
+        if (not isinstance(data,dict) or not isinstance(unbound,list) or
+                any(not isinstance(b,dict) or not isinstance(b.get('accounts'),list) for b in data.values())):
+            raise ValueError('迁移包格式无效')
+        known={e['env_id'] for e in self._state()['envs']} - self.internal_session_ids()
         preview=[{'env_id':env,'count':len(b.get('accounts',[])),'exists':env in known} for env,b in data.items()]
-        if action=='preview': return {'ok':True,'environments':preview}
+        if action=='preview':
+            return {'ok':True,'environments':preview,'unbound_count':len(unbound)}
         if action!='import': raise ValueError('迁移操作无效')
-        store=self._workspace();results=[]
-        for env,b in data.items():
-            if env not in known: continue
-            existing={a['account_id']:a for a in store.records(env)}
-            for a in b.get('accounts',[]):
-                if a['account_id'] in existing:
-                    results.append({'env_id':env,'account_id':a['account_id'],'ok':False,'error':'已有同编号账号，保留本机资料'});continue
-                try:
-                    store.save(env,{**a,'password_action':'replace','otp_secret_action':'replace'})
-                    results.append({'env_id':env,'account_id':a['account_id'],'ok':True})
-                except Exception: results.append({'env_id':env,'account_id':a.get('account_id'),'ok':False,'error':'账号格式无效'})
-        return {'ok':all(r['ok'] for r in results),'results':results}
+        from environment_library import import_accounts
+        return import_accounts(self._workspace(), {k:v['accounts'] for k,v in data.items() if k in known}, unbound)
 
 # Fill only visible fields; never auto-submit or treat absence of fields as login success.
 LOGIN_SCRIPT = r'''(() => {const p=__PAYLOAD__;

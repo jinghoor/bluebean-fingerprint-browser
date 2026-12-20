@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "base/files/file_util.h"
+#include "base/files/important_file_writer.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
@@ -33,20 +34,29 @@
 #include "base/time/time.h"
 #include "base/values.h"
 #include "chrome/browser/env/env_profile.h"
+#include "chrome/browser/extensions/extension_tab_util.h"
+#include "extensions/browser/bluebean_scope.h"
+#include "extensions/browser/extension_registry.h"
+#include "extensions/common/manifest_handlers/options_page_info.h"
+#include "components/embedder_support/user_agent_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_collection.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+#include "chrome/browser/ui/navigator/browser_navigator.h"
+#include "chrome/browser/ui/navigator/browser_navigator_params.h"
 #include "chrome/browser/ui/tabs/tab_enums.h"
 #include "chrome/browser/ui/tab_ui_helper.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+#include "chrome/common/webui_url_constants.h"
 #include "ui/base/base_window.h"
 #include "ui/display/display.h"
 #include "ui/display/screen.h"
 #include "ui/views/win/hwnd_util.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_entry.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_throttle.h"
 #include "content/public/browser/navigation_throttle_registry.h"
@@ -84,24 +94,125 @@ constexpr char kCommandFileName[] = "env-command.json";
 constexpr char kResultFileName[] = "env-result.json";
 constexpr char kStateFileName[] = "envs.json";
 
+// The public identifier is random, stable across launches and independent of
+// names, sites, secrets, proxy endpoints and user-specified fingerprint seeds.
+// Never copy unvalidated strings from disk into an HTTP header.
+std::string ReserveAgentToken(const std::string* saved,
+                              std::set<std::string>& reserved) {
+  if (saved && saved->size() == 32 &&
+      base::ContainsOnlyChars(*saved, "0123456789ABCDEF") &&
+      reserved.insert(*saved).second) {
+    return *saved;
+  }
+  std::string token;
+  do {
+    token = base::UnguessableToken::Create().ToString();
+  } while (!reserved.insert(token).second);
+  return token;
+}
+
+// A profile upgraded with an account tab selected can navigate before the
+// bridge starts. Read only the public parent/session mapping during migration.
+// No credential decryption, content logging or writes to the vault.
+std::map<std::string, std::string> LegacyAccountOwners(
+    const base::FilePath& profile) {
+  std::map<std::string, std::string> owners;
+  std::string summaries;
+  if (!base::ReadFileToStringWithMaxSize(
+          profile.AppendASCII("env-accounts-v2.dpapi.json"), &summaries,
+          16 * 1024 * 1024)) {
+    return owners;
+  }
+  auto doc = base::JSONReader::ReadDict(summaries, base::JSON_PARSE_RFC);
+  const auto* entries = doc ? doc->FindDict("entries") : nullptr;
+  if (!entries || doc->FindInt("version") != 2) {
+    return owners;
+  }
+  for (auto [parent, bucket] : *entries) {
+    const auto* accounts =
+        bucket.is_dict() ? bucket.GetDict().FindList("accounts") : nullptr;
+    if (!accounts) {
+      continue;
+    }
+    for (const auto& item : *accounts) {
+      const auto* summary =
+          item.is_dict() ? item.GetDict().FindDict("summary") : nullptr;
+      const auto* child =
+          summary ? summary->FindString("session_env_id") : nullptr;
+      if (child && base::StartsWith(*child, "acct-") &&
+          !entries->contains(*child)) {
+        auto [it, inserted] = owners.emplace(*child, parent);
+        if (!inserted && it->second != parent) {
+          it->second.clear();
+        }
+      }
+    }
+  }
+  return owners;
+}
+
 // A switch is a human action; polling this often is imperceptible and avoids
 // opening a socket just to accept commands.
 constexpr base::TimeDelta kCommandPollInterval = base::Milliseconds(250);
+
+bool IsAssistantPopup(TabStripModel* strip) {
+  for (int i = 0; i < strip->count(); ++i) {
+    if (IsAssistantAuxiliaryWebContents(strip->GetWebContentsAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+constexpr char kCheckEnvHeader[] = "X-BlueBean-Environment";
+constexpr char kCheckKeyHeader[] = "X-BlueBean-Check";
+
+bool IsExtensionManager(const GURL& url) {
+  return url.SchemeIs(content::kChromeUIScheme) &&
+         url.host() == chrome::kChromeUIExtensionsHost;
+}
+
+bool IsExtensionOptionsTab(content::WebContents* contents, const GURL& url) {
+  if (!url.SchemeIs("chrome-extension")) {
+    return false;
+  }
+  auto* registry = extensions::ExtensionRegistry::Get(contents->GetBrowserContext());
+  const auto* extension = registry ? registry->enabled_extensions().GetByID(
+      std::string(url.host())) : nullptr;
+  return extension && extensions::OptionsPageInfo::GetOptionsPage(extension)
+                              .GetWithoutRef() == url.GetWithoutRef();
+}
+
+// Chrome's menu inserts a WebContents before WebUI has committed. At that
+// point the extension manager may only be present in the pending entry.
+bool OpeningExtensionManager(content::WebContents* contents) {
+  const auto* pending = contents->GetController().GetPendingEntry();
+  const auto& page = pending ? pending->GetURL() : contents->GetVisibleURL();
+  return IsExtensionManager(page) || IsExtensionOptionsTab(contents, page);
+}
 
 class StartupCheckThrottle : public content::NavigationThrottle {
  public:
   explicit StartupCheckThrottle(content::NavigationThrottleRegistry& registry)
       : content::NavigationThrottle(registry) {}
   const char* GetNameForLogging() override { return "EnvironmentStartupCheck"; }
-  ThrottleCheckResult WillStartRequest() override { return Check(); }
-  ThrottleCheckResult WillRedirectRequest() override { return Check(); }
-  ThrottleCheckResult WillCommitWithoutUrlLoader() override { return Check(); }
+  ThrottleCheckResult WillStartRequest() override { return Check(true); }
+  ThrottleCheckResult WillRedirectRequest() override {
+    navigation_handle()->RemoveRequestHeader(kCheckEnvHeader);
+    navigation_handle()->RemoveRequestHeader(kCheckKeyHeader);
+    return Check(false);
+  }
+  ThrottleCheckResult WillCommitWithoutUrlLoader() override {
+    return Check(false);
+  }
  private:
-  ThrottleCheckResult Check() {
+  ThrottleCheckResult Check(bool starting_request) {
     auto* handle = navigation_handle();
     auto* profile = Profile::FromBrowserContext(handle->GetWebContents()->GetBrowserContext());
-    return EnvManager::GetForProfile(profile)->BlockStartupNavigation(handle)
-               ? CANCEL_AND_IGNORE : PROCEED;
+    return EnvManager::GetForProfile(profile)->BlockStartupNavigation(
+               handle, starting_request)
+               ? CANCEL_AND_IGNORE
+               : PROCEED;
   }
 };
 
@@ -142,6 +253,45 @@ EnvManager* EnvManager::GetForProfile(Profile* profile) {
 
 EnvManager::EnvManager(Profile* profile) : profile_(profile) {
   LoadFromDisk();
+  extensions::bluebean::SetResolvers(
+      [](content::BrowserContext* context, const std::string& id) -> std::string {
+        auto* profile = Profile::FromBrowserContext(context);
+        if (!profile || profile->IsOffTheRecord()) {
+          return {};
+        }
+        auto* manager = EnvManager::GetForProfile(profile);
+        const auto* spec = manager->FindEnv(id);
+        if (!spec) {
+          return {};
+        }
+        if (spec->ua_parent.empty()) {
+          return id;
+        }
+        // Account session partitions follow the owning visible environment.
+        const auto* owner = manager->FindEnv(spec->ua_parent);
+        return owner && owner->ua_parent.empty() ? owner->env_id : std::string();
+      },
+      [](content::BrowserContext* context, int tab_id) -> content::WebContents* {
+        if (tab_id == extensions::bluebean::kActiveTab) {
+          auto* windows = ProfileBrowserCollection::GetForProfile(
+              Profile::FromBrowserContext(context));
+          content::WebContents* active = nullptr;
+          if (windows) {
+            windows->ForEach(
+                [&](BrowserWindowInterface* window) {
+                  auto* strip = window->GetTabStripModel();
+                  active = strip ? strip->GetActiveWebContents() : nullptr;
+                  return !active;
+                },
+                BrowserCollection::Order::kActivation);
+          }
+          return active;
+        }
+        content::WebContents* target = nullptr;
+        return extensions::ExtensionTabUtil::GetTabById(
+                   tab_id, context, /*include_incognito=*/false, &target)
+                   ? target : nullptr;
+      });
   command_timer_.Start(FROM_HERE, kCommandPollInterval, this,
                        &EnvManager::PollCommandFile);
   MaybeStartAutomationServer();
@@ -175,6 +325,28 @@ EnvProfile* EnvManager::FindMutableEnv(const std::string& env_id) {
   return nullptr;
 }
 
+std::string EnvManager::EnvironmentUserAgent(const EnvProfile& spec) const {
+  static const base::NoDestructor<std::string> prefix(
+      embedder_support::GetUserAgent() + " BlueBean/");
+  if (!spec.ua_parent.empty()) {
+    if (const EnvProfile* owner = FindEnv(spec.ua_parent)) {
+      return *prefix + owner->ua_token;
+    }
+    auto retained = retained_ua_tokens_.find(spec.ua_parent);
+    if (retained != retained_ua_tokens_.end()) {
+      return *prefix + retained->second;
+    }
+  }
+  return *prefix + spec.ua_token;
+}
+
+void EnvManager::RegisterUserAgent(const EnvProfile& spec) {
+  content::StoragePartition::SetUserAgentForConfig(
+      profile_, content::StoragePartitionConfig::Create(
+                    profile_, kPartitionDomain, spec.PartitionName(), false),
+      EnvironmentUserAgent(spec));
+}
+
 bool EnvManager::UpsertEnv(const EnvProfile& spec, std::string* error) {
   if (spec.env_id.empty()) {
     *error = "env_id is required";
@@ -189,9 +361,17 @@ bool EnvManager::UpsertEnv(const EnvProfile& spec, std::string* error) {
         existing->ip_mode != spec.ip_mode) {
       startup_gates_.erase(spec.env_id);
     }
+    const std::string token = existing->ua_token;
     *existing = spec;
+    existing->ua_token = token;
+    RegisterUserAgent(*existing);
   } else {
     envs_.push_back(spec);
+    auto retained = retained_ua_tokens_.extract(envs_.back().env_id);
+    envs_.back().ua_token = retained.empty()
+                                ? ReserveAgentToken(nullptr, ua_tokens_)
+                                : std::move(retained.mapped());
+    RegisterUserAgent(envs_.back());
   }
   SaveToDisk();
   observers_.Notify(&Observer::OnEnvsChanged);
@@ -219,6 +399,7 @@ bool EnvManager::DeleteEnv(const std::string& env_id, std::string* error) {
     *error = "unknown environment: " + env_id;
     return false;
   }
+  retained_ua_tokens_[it->env_id] = it->ua_token;
   envs_.erase(it);
   SaveToDisk();
   observers_.Notify(&Observer::OnEnvsChanged);
@@ -283,6 +464,19 @@ std::unique_ptr<content::WebContents> EnvManager::CreateTabForEnv(
           << " env=" << spec.env_id
           << " partition=" << partition.partition_name();
 
+  EnsureStartupGate(spec);
+  return contents;
+}
+
+bool EnvManager::LoadNewTab(base::WeakPtr<content::WebContents> contents,
+                            const EnvProfile& spec) {
+  // TabStripModel attaches SessionTabHelper and assigns the extension tab ID.
+  // Start the first request after insertion so network rules can resolve it
+  // to its real partition even for background tabs and account sessions.
+  if (!contents || contents->IsBeingDestroyed() ||
+      EnvIdOf(contents.get()) != spec.env_id || !FindEnv(spec.env_id)) {
+    return false;
+  }
   // WebContents::Create only builds the skeleton: no navigation has happened, so
   // the CDP target reports an empty URL and the renderer never comes up, which
   // makes the tab unaddressable by automation. Navigating turns it into a real
@@ -295,7 +489,6 @@ std::unique_ptr<content::WebContents> EnvManager::CreateTabForEnv(
   // http(s) start_url is safe for a different reason: the tab was created with
   // the partition already fixed, so a real navigation inherits it.
   GURL start(url::kAboutBlankURL);
-  EnsureStartupGate(spec);
   if (!spec.start_url.empty()) {
     GURL candidate(spec.start_url);
     // chrome:// (WebUI) is rejected here rather than at navigation time: see
@@ -317,7 +510,7 @@ std::unique_ptr<content::WebContents> EnvManager::CreateTabForEnv(
   content::NavigationController::LoadURLParams load_params{start};
   load_params.transition_type = ui::PAGE_TRANSITION_AUTO_TOPLEVEL;
   contents->GetController().LoadURLWithParams(load_params);
-  return contents;
+  return !!contents;
 }
 
 int EnvManager::StartupCheckPort() const {
@@ -333,8 +526,7 @@ void EnvManager::EnsureStartupGate(const EnvProfile& spec) {
   }
   StartupGate gate;
   gate.key = base::UnguessableToken::Create().ToString();
-  gate.url = base::StringPrintf("http://127.0.0.1:%d/?env=%s&key=%s",
-      StartupCheckPort(), spec.env_id.c_str(), gate.key.c_str());
+  gate.url = base::StringPrintf("http://127.0.0.1:%d/check", StartupCheckPort());
   gate.destination = !spec.start_url.empty() ? spec.start_url :
       (!spec.homepage.empty() ? spec.homepage : kDefaultHomepage);
   startup_gates_.emplace(spec.env_id, std::move(gate));
@@ -354,6 +546,16 @@ bool EnvManager::StartupCheckBlocked(const std::string& env_id) const {
          ProxyRestartRequired(*spec);
 }
 
+bool EnvManager::CanShowExtensionAction(content::WebContents* contents,
+                                        const std::string& env_id) const {
+  return contents && !contents->IsBeingDestroyed() && !env_id.empty() &&
+         env_id == active_env_id_ && EnvIdOf(contents) == env_id &&
+         FindEnv(env_id) && !StartupCheckBlocked(env_id) &&
+         contents->GetLastCommittedURL().SchemeIsHTTPOrHTTPS() &&
+         !(StartupCheckPort() && contents->GetLastCommittedURL().host() == "127.0.0.1" &&
+           contents->GetLastCommittedURL().EffectiveIntPort() == StartupCheckPort());
+}
+
 bool EnvManager::ProxyRestartRequired(const EnvProfile& spec) const {
   const auto applied = applied_environment_proxies_.find(spec.env_id);
   return applied != applied_environment_proxies_.end() &&
@@ -371,13 +573,92 @@ void EnvManager::AddStartupCheckThrottle(content::NavigationThrottleRegistry& re
   }
 }
 
-bool EnvManager::BlockStartupNavigation(content::NavigationHandle* handle) {
+bool EnvManager::BlockStartupNavigation(content::NavigationHandle* handle,
+                                        bool starting_request) {
   content::WebContents* contents = handle->GetWebContents();
   if (IsAssistantWebContents(contents) ||
       IsAssistantAuxiliaryWebContents(contents)) {
     return false;
   }
   std::string env_id = EnvIdOf(contents);
+  if (IsExtensionManager(handle->GetURL()) && handle->IsInPrimaryMainFrame()) {
+    // Management is browser UI, independent of any site's network check.
+    // Never convert a renderer's request into a privileged browser navigation.
+    if (env_id.empty()) {
+      return false;
+    }
+    if (!handle->IsRendererInitiated() && !handle->WasServerRedirect()) {
+      // Keep the original environment tab and its fixed partition intact.
+      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce(
+                         [](base::WeakPtr<EnvManager> manager,
+                            base::WeakPtr<content::WebContents> source,
+                            GURL target) {
+                           if (!manager || !source || source->IsBeingDestroyed()) {
+                             return;
+                           }
+                           auto* windows = ProfileBrowserCollection::GetForProfile(
+                               Profile::FromBrowserContext(source->GetBrowserContext()));
+                           if (!windows) {
+                             return;
+                           }
+                           BrowserWindowInterface* owner = nullptr;
+                           windows->ForEach(
+                               [&](BrowserWindowInterface* window) {
+                                 auto* tabs = window->GetTabStripModel();
+                                 if (tabs && tabs->GetIndexOfWebContents(source.get()) !=
+                                                 TabStripModel::kNoTab) {
+                                   owner = window;
+                                   return false;
+                                 }
+                                 return true;
+                               },
+                               BrowserCollection::Order::kCreation);
+                           if (!owner) {
+                             return;
+                           }
+                           // A singleton match against a pending URL can match
+                           // the very fixed-partition tab that we just cancelled.
+                           auto* tabs = owner->GetTabStripModel();
+                           for (int i = 0; i < tabs->count(); ++i) {
+                             auto* tab = tabs->GetWebContentsAt(i);
+                             if (tab && EnvIdOf(tab).empty() &&
+                                 OpeningExtensionManager(tab) &&
+                                 tab->GetVisibleURL() == target) {
+                               tabs->ActivateTabAt(i);
+                               return;
+                             }
+                           }
+                           NavigateParams params(owner, target, ui::PAGE_TRANSITION_TYPED);
+                           params.disposition = WindowOpenDisposition::kNewForegroundTab;
+                           Navigate(&params);
+                         },
+                         weak_factory_.GetWeakPtr(), contents->GetWeakPtr(),
+                         handle->GetURL()));
+    }
+    return true;
+  }
+  // Send the launch capability only to the exact local document, only on
+  // behalf of its own partition. No URL, referrer or shared cookie carries it.
+  if (!env_id.empty() && handle->IsInPrimaryMainFrame() &&
+      handle->GetURL().host() == "127.0.0.1") {
+    const auto gate = startup_gates_.find(env_id);
+    if (gate != startup_gates_.end() &&
+        handle->GetURL().GetWithoutRef() == GURL(gate->second.url)) {
+      const bool from_check =
+          contents->GetLastCommittedURL().GetWithoutRef() == GURL(gate->second.url);
+      if (!starting_request ||
+          (handle->IsRendererInitiated() && !from_check) ||
+          env_id.size() > 64 ||
+          !base::ContainsOnlyChars(env_id, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                           "abcdefghijklmnopqrstuvwxyz0123456789_-")) {
+        return true;
+      }
+      handle->SetRequestHeader(kCheckEnvHeader, env_id);
+      handle->SetRequestHeader(kCheckKeyHeader, gate->second.key);
+      return false;
+    }
+  }
   if (env_id.empty() && contents->GetOpener()) {
     env_id = EnvIdOf(content::WebContents::FromRenderFrameHost(contents->GetOpener()));
   }
@@ -388,16 +669,40 @@ bool EnvManager::BlockStartupNavigation(content::NavigationHandle* handle) {
     env_id = active_env_id_;
   }
   if (!StartupCheckBlocked(env_id)) {
-    return false;
-  }
-  auto gate = startup_gates_.find(env_id);
-  if (gate != startup_gates_.end() &&
-      handle->GetURL().GetWithoutRef() == GURL(gate->second.url)) {
+    if (!env_id.empty() && handle->IsInPrimaryMainFrame() &&
+        handle->GetURL().SchemeIsHTTPOrHTTPS() &&
+        (IsExtensionManager(contents->GetLastCommittedURL()) ||
+         IsExtensionOptionsTab(contents, contents->GetLastCommittedURL())) &&
+        EnvIdOf(contents).empty()) {
+      // Do not let a typed web address leave the manager in the browser's
+      // shared partition. Route only trusted browser navigations.
+      if (!handle->IsRendererInitiated() && !handle->WasServerRedirect()) {
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(
+                [](base::WeakPtr<EnvManager> manager, std::string id, GURL url) {
+                  if (manager && manager->FindTabForEnv(id) &&
+                      !manager->StartupCheckBlocked(id)) {
+                    std::string error;
+                    manager->NewTab(id, url.spec(), &error);
+                  }
+                },
+                weak_factory_.GetWeakPtr(), env_id, handle->GetURL()));
+      }
+      return true;
+    }
     return false;
   }
   // Cancel before any request reaches the network, then restore the check page.
-  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
-      base::BindOnce(&EnvManager::ShowStartupCheck, weak_factory_.GetWeakPtr(), env_id));
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(
+                     [](base::WeakPtr<EnvManager> manager, std::string id) {
+                       // A navigation callback queued before a close must not
+                       // create another tab after the owner was released.
+                       if (manager && manager->FindTabForEnv(id)) {
+                         manager->ShowStartupCheck(id);
+                       }
+                     },
+                     weak_factory_.GetWeakPtr(), env_id));
   return true;
 }
 
@@ -406,6 +711,7 @@ void EnvManager::ShowStartupCheck(const std::string& env_id) {
   if (!spec || !StartupCheckBlocked(env_id)) {
     return;
   }
+  const bool fresh_gate = !startup_gates_.contains(env_id);
   EnsureStartupGate(*spec);
   content::WebContents* contents = FindTabForEnv(env_id);
   if (!contents) {
@@ -414,7 +720,7 @@ void EnvManager::ShowStartupCheck(const std::string& env_id) {
     return;
   }
   const GURL url(startup_gates_.at(env_id).url);
-  if (contents->GetVisibleURL().GetWithoutRef() != url) {
+  if (fresh_gate || contents->GetVisibleURL().GetWithoutRef() != url) {
     content::NavigationController::LoadURLParams params{url};
     contents->GetController().LoadURLWithParams(params);
   }
@@ -460,6 +766,219 @@ void EnvManager::CloseStartupEnvironment(const std::string& env_id) {
   observers_.Notify(&Observer::OnActiveEnvChanged, active_env_id_);
 }
 
+// The management window never indexes tabs itself. Resolve the confirmed
+// targets in all strips in one UI-thread turn, including account partitions.
+// A changed set, a pending adoption or a restart requires a fresh review.
+void EnvManager::CloseWorkspaceEnvironments(const base::DictValue& command,
+                                           std::string* result) {
+  *result = R"({"ok":false,"error":"invalid_close_request"})";
+  const auto* requested = command.FindList("env_ids");
+  const auto* expected = command.FindList("target_ids");
+  if (!requested || requested->empty() || !expected || expected->empty()) {
+    return;
+  }
+  std::set<std::string> ids;
+  std::set<std::string> targets;
+  for (const auto& id : *requested) {
+    if (!id.is_string() || id.GetString().empty() || !FindEnv(id.GetString()) ||
+        !ids.insert(id.GetString()).second) {
+      return;
+    }
+    if (restarting_environments_.contains(id.GetString())) {
+      *result = R"({"ok":false,"error":"environment_restart_in_progress"})";
+      return;
+    }
+  }
+  for (const auto& target : *expected) {
+    if (!target.is_string() || target.GetString().empty() ||
+        !targets.insert(target.GetString()).second) {
+      return;
+    }
+  }
+  for (const auto& [contents, env] : pending_adopt_env_) {
+    if (ids.contains(env)) {
+      *result = R"({"ok":false,"error":"environment_tabs_changed"})";
+      return;
+    }
+  }
+  auto* collection = ProfileBrowserCollection::GetForProfile(profile_);
+  BrowserWindowInterface* main = MainWindowIfReady();
+  if (!collection || !main) {
+    *result = R"({"ok":false,"error":"environment_tabs_changed"})";
+    return;
+  }
+  struct Closure {
+    base::WeakPtr<BrowserWindowInterface> window;
+    std::vector<base::WeakPtr<content::WebContents>> tabs;
+  };
+  std::vector<Closure> plans;
+  bool valid = true;
+  collection->ForEach([&](BrowserWindowInterface* window) {
+    auto* strip = window->GetTabStripModel();
+    if (!strip) {
+      return true;
+    }
+    Closure plan{window->GetWeakPtr(), {}};
+    for (int i = strip->count() - 1; i >= 0; --i) {
+      auto* tab = strip->GetWebContentsAt(i);
+      if (!tab || !ids.contains(EnvIdOf(tab))) {
+        continue;
+      }
+      if (strip->closing_all() || !strip->IsTabClosable(strip->GetTabAtIndex(i)) ||
+          !targets.erase(content::DevToolsAgentHost::GetOrCreateFor(tab)->GetId())) {
+        valid = false;
+        return false;
+      }
+      plan.tabs.push_back(tab->GetWeakPtr());
+    }
+    if (!plan.tabs.empty()) {
+      plans.push_back(std::move(plan));
+    }
+    return true;
+  });
+  if (!valid || !targets.empty()) {
+    *result = R"({"ok":false,"error":"environment_tabs_changed"})";
+    return;
+  }
+
+  base::AutoReset<bool> synchronizing(&group_sync_in_progress_, true);
+  const std::string previous = active_env_id_;
+  auto owner = main->GetWeakPtr();
+  auto* primary = main->GetTabStripModel();
+  if (ids.contains(EnvIdOf(primary->GetActiveWebContents()))) {
+    // Prefer an actual surviving environment over the initial welcome tab.
+    int next = TabStripModel::kNoTab;
+    for (int i = 0; i < primary->count(); ++i) {
+      const auto id = EnvIdOf(primary->GetWebContentsAt(i));
+      if (!ids.contains(id)) {
+        next = i;
+        if (!id.empty()) {
+          break;
+        }
+      }
+    }
+    if (next != TabStripModel::kNoTab) {
+      const auto next_id = EnvIdOf(primary->GetWebContentsAt(next));
+      if (!next_id.empty()) {
+        SetGroupsCollapsedFor(next_id, primary);
+        auto remembered = remember_tab_.find(next_id);
+        if (remembered != remember_tab_.end() && remembered->second) {
+          const int index =
+              primary->GetIndexOfWebContents(remembered->second.get());
+          if (index != TabStripModel::kNoTab &&
+              EnvIdOf(primary->GetWebContentsAt(index)) == next_id) {
+            next = index;
+          }
+        }
+      }
+      primary->ActivateTabAt(next);
+    } else {
+      // Never empty the product window. Do not adopt the replacement tab
+      // into the partition that is about to close.
+      active_env_id_.clear();
+      auto idle = content::WebContents::Create(
+          content::WebContents::CreateParams(profile_));
+      GURL page(url::kAboutBlankURL);
+      const GURL welcome(base::CommandLine::ForCurrentProcess()
+                             ->GetSwitchValueASCII("lan-welcome-page"));
+      if (welcome.is_valid() && welcome.SchemeIsFile() &&
+          welcome.host().empty() && !welcome.has_query() && !welcome.has_ref() &&
+          welcome.path().ends_with("/assets/welcome.html")) {
+        page = welcome;
+      }
+      idle->GetController().LoadURL(page, content::Referrer(),
+                                    ui::PAGE_TRANSITION_AUTO_TOPLEVEL, {});
+      primary->AddWebContents(std::move(idle), primary->count(),
+                              ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
+                              AddTabTypes::ADD_ACTIVE);
+    }
+  }
+  for (const auto& plan : plans) {
+    for (const auto& tab : plan.tabs) {
+      auto* strip = plan.window ? plan.window->GetTabStripModel() : nullptr;
+      if (strip && tab &&
+          strip->GetIndexOfWebContents(tab.get()) != TabStripModel::kNoTab &&
+          ids.contains(EnvIdOf(tab.get()))) {
+        // Respect Chromium's unload handling. Never detach or force-delete
+        // a page with an outstanding unsaved-changes decision.
+        strip->CloseWebContents(tab.get(), TabCloseTypes::CLOSE_NONE);
+      }
+    }
+  }
+  bool remaining = false;
+  for (const auto& id : ids) {
+    if (FindTabForEnv(id)) {
+      pending_workspace_closures_.insert(id);
+      remaining = true;
+      continue;
+    }
+    pending_workspace_closures_.erase(id);
+    ForgetClosedEnvironment(id);
+  }
+  primary = owner ? owner->GetTabStripModel() : nullptr;
+  if (primary) {
+    auto* selected = primary->GetActiveWebContents();
+    active_env_id_ = EnvIdOf(selected);
+    if (!active_env_id_.empty()) {
+      remember_tab_[active_env_id_] = selected->GetWeakPtr();
+    }
+    SetGroupsCollapsedFor(active_env_id_, primary);
+  }
+  const bool was_idle = start_without_environment_;
+  start_without_environment_ = active_env_id_.empty();
+  if (previous != active_env_id_ || was_idle != start_without_environment_) {
+    SaveToDisk();
+    observers_.Notify(&Observer::OnActiveEnvChanged, active_env_id_);
+  }
+  observers_.Notify(&Observer::OnEnvsChanged);
+  base::DictValue out;
+  out.Set("ok", true);
+  out.Set("pending", remaining);
+  out.Set("active", active_env_id_);
+  base::JSONWriter::Write(out, result);
+}
+
+void EnvManager::ForgetClosedEnvironment(const std::string& env_id) {
+  remember_tab_.erase(env_id);
+  startup_gates_.erase(env_id);
+  if (auto it = env_groups_.find(env_id); it != env_groups_.end()) {
+    UnregisterEnvGroup(it->second);
+    env_groups_.erase(it);
+  }
+}
+
+void EnvManager::FinalizeWorkspaceClosures() {
+  if (pending_workspace_closures_.empty() || group_sync_in_progress_) {
+    return;
+  }
+  bool changed = false;
+  bool active_closed = false;
+  for (auto it = pending_workspace_closures_.begin();
+       it != pending_workspace_closures_.end();) {
+    if (FindTabForEnv(*it)) {
+      ++it;
+      continue;
+    }
+    active_closed |= *it == active_env_id_;
+    ForgetClosedEnvironment(*it);
+    it = pending_workspace_closures_.erase(it);
+    changed = true;
+  }
+  if (active_closed) {
+    // Chrome may temporarily reselect a page to ask about unsaved changes.
+    // Once it is gone, the welcome page can be the sole remaining tab.
+    auto* main = MainWindowIfReady();
+    auto* strip = main ? main->GetTabStripModel() : nullptr;
+    active_env_id_ = strip ? EnvIdOf(strip->GetActiveWebContents()) : "";
+    start_without_environment_ = active_env_id_.empty();
+    SaveToDisk();
+    observers_.Notify(&Observer::OnActiveEnvChanged, active_env_id_);
+  }
+  if (changed) {
+    observers_.Notify(&Observer::OnEnvsChanged);
+  }
+}
+
 void EnvManager::HandleStartupCheck(const base::DictValue& command, std::string* result) {
   base::DictValue out;
   out.Set("ok", false);
@@ -475,6 +994,12 @@ void EnvManager::HandleStartupCheck(const base::DictValue& command, std::string*
   StartupGate& gate = it->second;
   const std::string action = command.FindString("action") ? *command.FindString("action") : "";
   if (action == "inspect") {
+    // A user-requested recheck must not keep a previous static-IP approval
+    // alive while the new route is unknown or the user reviews a mismatch.
+    if (command.FindBool("recheck").value_or(false) &&
+        !spec->proxy_config.empty() && spec->proxy_config != "direct") {
+      gate.unlocked = false;
+    }
     out.Set("ok", true);
     out.Set("env_id", id);
     out.Set("display_name", spec->display_name);
@@ -491,16 +1016,31 @@ void EnvManager::HandleStartupCheck(const base::DictValue& command, std::string*
     out.Set("ok", RestartEnvironment(id));
   } else if (action == "close") {
     out.Set("ok", true);
-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
-        base::BindOnce(&EnvManager::CloseStartupEnvironment, weak_factory_.GetWeakPtr(), id),
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](base::WeakPtr<EnvManager> manager, std::string env_id,
+               std::string launch_key) {
+              if (!manager) {
+                return;
+              }
+              auto launch = manager->startup_gates_.find(env_id);
+              if (launch != manager->startup_gates_.end() &&
+                  launch->second.key == launch_key) {
+                manager->CloseStartupEnvironment(env_id);
+              }
+            },
+            weak_factory_.GetWeakPtr(), id, gate.key),
         base::Milliseconds(150));
   } else if (action == "unlock") {
     const std::string* proxy = command.FindString("proxy");
     const std::string* expected = command.FindString("expected_exit_ip");
+    const std::string* mode = command.FindString("ip_mode");
     const std::string decision = command.FindString("decision") ? *command.FindString("decision") : "";
     if (ProxyRestartRequired(*spec) || restarting_environments_.contains(id) ||
         failed_environment_restarts_.contains(id) ||
         !proxy || !expected || *proxy != spec->proxy_config || *expected != spec->expected_exit_ip ||
+        (mode && *mode != spec->ip_mode) ||
         (decision != "pass" && decision != "continue_once" && decision != "dynamic" && decision != "baseline")) {
       out.Set("error", "startup_check_configuration_changed");
     } else {
@@ -672,6 +1212,7 @@ bool EnvManager::NewTab(const std::string& env_id,
   }
   const bool activate = !background && env_id == active_env_id_;
   content::WebContents* added = contents.get();
+  auto added_weak = added->GetWeakPtr();
   if (target_id) {
     *target_id = content::DevToolsAgentHost::GetOrCreateFor(added)->GetId();
   }
@@ -679,6 +1220,10 @@ bool EnvManager::NewTab(const std::string& env_id,
                         ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
                         activate ? AddTabTypes::ADD_ACTIVE
                                  : AddTabTypes::ADD_NONE);
+  if (!LoadNewTab(added_weak, spec)) {
+    *error = "environment tab closed during insertion";
+    return false;
+  }
   if (activate) {
     const int index = strip->GetIndexOfWebContents(added);
     if (index != TabStripModel::kNoTab) {
@@ -804,7 +1349,8 @@ BrowserWindowInterface* EnvManager::EnsureMainWindow(bool allow_create) {
         }
         // The product opens before the user creates any environments. Reuse
         // that window so first activation preserves its assistant and tabs.
-        if (!initial_window && strip->count() > 0 && window->GetWindow() &&
+        if (!initial_window && strip->count() > 0 && !IsAssistantPopup(strip) &&
+            window->GetWindow() &&
             window->GetWindow()->IsVisible()) {
           initial_window = window;
         }
@@ -830,7 +1376,7 @@ BrowserWindowInterface* EnvManager::EnsureMainWindow(bool allow_create) {
     if (ui::BaseWindow* base = main_window->GetWindow()) {
       const gfx::Rect bounds = base->GetBounds();
       const gfx::Rect work =
-          display::Screen::Get()->GetPrimaryDisplay().work_area();
+          display::Screen::Get()->GetDisplayMatching(bounds).work_area();
       if (!bounds.Intersects(work) || bounds.width() < 400 ||
           bounds.height() < 300) {
         if (per_env_bounds_.IsEmpty()) {
@@ -898,7 +1444,9 @@ void EnvManager::MergeIntoMainWindow(BrowserWindowInterface* main_window) {
   for (BrowserWindowInterface* window : others) {
     TabStripModel* strip = window->GetTabStripModel();
     ui::BaseWindow* base = window->GetWindow();
-    if (!strip || !base) {
+    // Signing in and activating the first environment can overlap. The
+    // authorization window belongs to DSH until it completes or is cancelled.
+    if (!strip || !base || IsAssistantPopup(strip)) {
       continue;
     }
     // Take the tabs over before the window closes; only idle tabs, so no navigation is disturbed.
@@ -1004,7 +1552,7 @@ bool EnvManager::ActivateTabInEnv(const std::string& env_id, int index) {
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(&EnvManager::FocusActivePage,
                                 weak_factory_.GetWeakPtr()));
-  remember_tab_[env_id] = strip->GetActiveWebContents();
+  remember_tab_[env_id] = contents->GetWeakPtr();
   SaveToDisk();
   observers_.Notify(&Observer::OnTabsChanged);
   return true;
@@ -1046,6 +1594,9 @@ std::optional<tab_groups::TabGroupId> EnvManager::EnsureEnvGroup(
     }
   }
   if (members.empty()) {
+    if (auto known = env_groups_.find(env_id); known != env_groups_.end()) {
+      UnregisterEnvGroup(known->second);
+    }
     env_groups_.erase(env_id);
     return std::nullopt;
   }
@@ -1055,6 +1606,10 @@ std::optional<tab_groups::TabGroupId> EnvManager::EnsureEnvGroup(
     RegisterEnvGroup(*group);
     strip->AddToGroupForRestore(
         {strip->GetIndexOfWebContents(members.front())}, *group);
+  }
+  auto previous = env_groups_.find(env_id);
+  if (previous != env_groups_.end() && previous->second != *group) {
+    UnregisterEnvGroup(previous->second);
   }
   RegisterEnvGroup(*group);
   env_groups_.insert_or_assign(env_id, *group);
@@ -1092,6 +1647,29 @@ void EnvManager::SetGroupsCollapsedFor(const std::string& keep_env_id,
   }
 }
 
+void EnvManager::UpdateLiveGroups(TabStripModel* strip) {
+  // An account library may contain thousands of closed environments. Avoid
+  // scanning the strip once per saved definition on every selection change.
+  std::set<std::string> live;
+  for (int i = 0; i < strip->count(); ++i) {
+    auto id = EnvIdOf(strip->GetWebContentsAt(i));
+    if (!id.empty()) {
+      live.insert(std::move(id));
+    }
+  }
+  for (auto it = env_groups_.begin(); it != env_groups_.end();) {
+    if (!live.contains(it->first)) {
+      UnregisterEnvGroup(it->second);
+      it = env_groups_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const auto& id : live) {
+    EnsureEnvGroup(id, strip);
+  }
+}
+
 void EnvManager::ScheduleGroupSync() {
   if (group_sync_in_progress_ || group_sync_pending_) {
     return;
@@ -1107,6 +1685,7 @@ void EnvManager::SynchronizeEnvGroups() {
   if (group_sync_in_progress_) {
     return;
   }
+  FinalizeWorkspaceClosures();
   BrowserWindowInterface* window = MainWindowIfReady();
   TabStripModel* strip = window ? window->GetTabStripModel() : nullptr;
   if (!strip || strip->empty()) {
@@ -1127,11 +1706,10 @@ void EnvManager::SynchronizeEnvGroups() {
   const bool changed = !selected_env.empty() && selected_env != active_env_id_;
   if (!selected_env.empty()) {
     active_env_id_ = selected_env;
-    remember_tab_[selected_env] = selected;
+    remember_tab_[selected_env] = selected->GetWeakPtr();
+    start_without_environment_ = false;
   }
-  for (const EnvProfile& spec : envs_) {
-    EnsureEnvGroup(spec.env_id, strip);
-  }
+  UpdateLiveGroups(strip);
   SetGroupsCollapsedFor(active_env_id_, strip);
   if (changed) {
     SaveToDisk();
@@ -1141,9 +1719,36 @@ void EnvManager::SynchronizeEnvGroups() {
 
 bool EnvManager::PrepareStartupWindow(BrowserWindowInterface* window) {
   TabStripModel* strip = window ? window->GetTabStripModel() : nullptr;
-  if (!strip || strip->count() || envs_.empty() ||
-      window->GetProfile() != profile_) {
+  if (!strip || strip->count() || window->GetProfile() != profile_) {
     return false;
+  }
+  const auto* switches = base::CommandLine::ForCurrentProcess();
+  const bool pending = switches->HasSwitch("lan-assistant-pending");
+  if (envs_.empty() || (start_without_environment_ && active_env_id_.empty())) {
+    if (!pending) {
+      return false;
+    }
+    // DSH may still be installing its plugins. Show a local page and the
+    // narrow host now, without creating an environment or initiating login.
+    const GURL welcome(switches->GetSwitchValueASCII("lan-welcome-page"));
+    std::string error;
+    if (!welcome.is_valid() || !welcome.SchemeIsFile() || !welcome.host().empty() ||
+        welcome.has_query() || welcome.has_ref() ||
+        !welcome.path().ends_with("/assets/welcome.html")) {
+      // An older launcher can still use its normal placeholder tab.
+      ShowOverlay(window, GURL(), &error);
+      return false;
+    }
+    auto contents = content::WebContents::Create(
+        content::WebContents::CreateParams(profile_));
+    contents->GetController().LoadURL(welcome, content::Referrer(),
+                                      ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
+                                      std::string());
+    strip->AddWebContents(std::move(contents), 0,
+                          ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
+                          AddTabTypes::ADD_ACTIVE);
+    ShowOverlay(window, GURL(), &error);
+    return true;
   }
   const EnvProfile* target = FindEnv(active_env_id_);
   if (!target) {
@@ -1158,10 +1763,15 @@ bool EnvManager::PrepareStartupWindow(BrowserWindowInterface* window) {
     return false;
   }
   active_env_id_ = spec.env_id;
+  start_without_environment_ = false;
   base::AutoReset<bool> synchronizing(&group_sync_in_progress_, true);
   AttachToStrip(strip);
+  auto initial_tab = contents->GetWeakPtr();
   strip->AddWebContents(std::move(contents), 0,
                        ui::PAGE_TRANSITION_AUTO_TOPLEVEL, AddTabTypes::ADD_ACTIVE);
+  if (!LoadNewTab(initial_tab, spec)) {
+    return false;
+  }
   EnsureEnvGroup(spec.env_id, strip);
   if (EnvProfile* active = FindMutableEnv(spec.env_id)) {
     active->used = true;
@@ -1169,7 +1779,14 @@ bool EnvManager::PrepareStartupWindow(BrowserWindowInterface* window) {
   SaveToDisk();
   // Build the product sidebar before the first Show(), so there is no visible
   // bootstrap window followed by an environment window.
-  ShowAssistantLayer(window);
+  if (pending) {
+    // Reserve just the rail until the startup service verifies the current
+    // process. A previous run's state can still point to a dead listener.
+    std::string error;
+    ShowOverlay(window, GURL(), &error);
+  } else {
+    ShowAssistantLayer(window);
+  }
   observers_.Notify(&Observer::OnEnvsChanged);
   observers_.Notify(&Observer::OnActiveEnvChanged, active_env_id_);
   LOG(ERROR) << "ENVMGR: product startup prepared before first show env="
@@ -1195,33 +1812,39 @@ bool EnvManager::ActivateEnvInWindow(const std::string& env_id,
   const std::string previous = active_env_id_;
   content::WebContents* selected = strip->GetActiveWebContents();
   if (selected && !EnvIdOf(selected).empty()) {
-    remember_tab_[EnvIdOf(selected)] = selected;
+    remember_tab_[EnvIdOf(selected)] = selected->GetWeakPtr();
   }
   content::WebContents* wanted = nullptr;
   auto remembered = remember_tab_.find(env_id);
-  if (remembered != remember_tab_.end() &&
-      strip->GetIndexOfWebContents(remembered->second) != TabStripModel::kNoTab &&
-      EnvIdOf(remembered->second) == env_id) {
-    wanted = remembered->second;
+  if (remembered != remember_tab_.end() && remembered->second &&
+      strip->GetIndexOfWebContents(remembered->second.get()) !=
+          TabStripModel::kNoTab &&
+      EnvIdOf(remembered->second.get()) == env_id) {
+    wanted = remembered->second.get();
   }
   if (!wanted) {
     wanted = TabForEnv(env_id, strip);
   }
   active_env_id_ = env_id;
   if (!wanted) {
-    auto fresh = CreateTabForEnv(*target);
+    const EnvProfile opening = *target;
+    auto fresh = CreateTabForEnv(opening);
     if (!fresh) {
       *error = "could not create a tab for " + env_id;
       active_env_id_ = previous;
       return false;
     }
     wanted = fresh.get();
+    auto new_tab = fresh->GetWeakPtr();
     strip->AddWebContents(std::move(fresh), strip->count(),
                          ui::PAGE_TRANSITION_AUTO_TOPLEVEL, AddTabTypes::ADD_NONE);
+    if (!LoadNewTab(new_tab, opening)) {
+      *error = "environment tab closed during activation";
+      active_env_id_ = previous;
+      return false;
+    }
   }
-  for (const EnvProfile& spec : envs_) {
-    EnsureEnvGroup(spec.env_id, strip);
-  }
+  UpdateLiveGroups(strip);
   const auto group = strip->GetTabGroupForTab(strip->GetIndexOfWebContents(wanted));
   if (group && strip->IsGroupCollapsed(*group)) {
     strip->ChangeTabGroupVisuals(
@@ -1231,6 +1854,7 @@ bool EnvManager::ActivateEnvInWindow(const std::string& env_id,
   }
   const int index = strip->GetIndexOfWebContents(wanted);
   strip->ActivateTabAt(index);
+  start_without_environment_ = false;
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(&EnvManager::FocusActivePage,
                                 weak_factory_.GetWeakPtr()));
@@ -1258,10 +1882,8 @@ void EnvManager::AttachToStrip(TabStripModel* strip) {
     return;
   }
   // Keep the main window's observation during assistant authorization.
-  for (int i = 0; i < strip->count(); ++i) {
-    if (IsAssistantAuxiliaryWebContents(strip->GetWebContentsAt(i))) {
-      return;
-    }
+  if (IsAssistantPopup(strip)) {
+    return;
   }
   if (observed_strip_) {
     observed_strip_->RemoveObserver(this);
@@ -1312,7 +1934,8 @@ void EnvManager::OnTabStripModelChanged(
     // chrome:// pages stay where they are: WebUI needs the default partition and
     // has no environment identity to preserve.
     const GURL& url = contents->GetLastCommittedURL();
-    if (url.SchemeIs(content::kChromeUIScheme)) {
+    if (url.SchemeIs(content::kChromeUIScheme) ||
+        OpeningExtensionManager(contents)) {
       continue;
     }
     pending_adopt_env_[contents] = active_env_id_;
@@ -1351,6 +1974,9 @@ void EnvManager::AdoptTabs() {
     int index = strip->GetIndexOfWebContents(contents);
     if (index == TabStripModel::kNoTab) {
       continue;  // closed in the meantime
+    }
+    if (OpeningExtensionManager(contents)) {
+      continue;
     }
     if (StartupCheckBlocked(env_id) && strip->count() > 1) {
       strip->CloseWebContentsAt(index, TabCloseTypes::CLOSE_NONE);
@@ -1400,10 +2026,18 @@ void EnvManager::AdoptTabs() {
     // after the original and takes its index when the original is detached.
     // The replacement must be the selected tab when the original was: a new tab that does not
     // become active is what the operator reported as "clicking + opens a tab somewhere else".
+    auto inserted = replacement->GetWeakPtr();
     strip->AddWebContents(std::move(replacement), index + 1,
                           ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
                           keep_selected ? AddTabTypes::ADD_ACTIVE
                                         : AddTabTypes::ADD_NONE);
+    if (!LoadNewTab(inserted, tab_spec) || observed_strip_ != strip) {
+      return;
+    }
+    index = strip->GetIndexOfWebContents(contents);
+    if (index == TabStripModel::kNoTab || strip->count() < 2) {
+      continue;
+    }
     std::unique_ptr<content::WebContents> original =
         strip->DetachWebContentsAtForInsertion(index);
     LOG(ERROR) << "ENVMGR: adoption replaced the tab, strip now " << strip->count();
@@ -1488,10 +2122,10 @@ std::string EnvManager::SeedForPartition(
   return found ? found->ResolvedSeed() : std::string();
 }
 
-base::ListValue EnvManager::LiveTabsJson(const std::string& env_id) const {
+std::map<std::string, base::ListValue> EnvManager::CollectLiveTabs() const {
   // The DevTools target id is the only exact handle automation can use to address a
   // tab: url/title can repeat and visibility cannot distinguish two windows.
-  base::ListValue tabs;
+  std::map<std::string, base::ListValue> tabs;
   ProfileBrowserCollection* collection =
       ProfileBrowserCollection::GetForProfile(profile_);
   if (!collection) {
@@ -1506,7 +2140,8 @@ base::ListValue EnvManager::LiveTabsJson(const std::string& env_id) const {
         }
         for (int i = 0; i < strip->count(); ++i) {
           content::WebContents* contents = strip->GetWebContentsAt(i);
-          if (!contents || EnvIdOf(contents) != env_id) {
+          const std::string env_id = EnvIdOf(contents);
+          if (!contents || env_id.empty()) {
             continue;
           }
           base::DictValue tab;
@@ -1523,7 +2158,7 @@ base::ListValue EnvManager::LiveTabsJson(const std::string& env_id) const {
             tab.Set("partition", partition.partition_name());
             tab.Set("partition_default", partition.is_default());
           }
-          tabs.Append(std::move(tab));
+          tabs[env_id].Append(std::move(tab));
         }
         return true;
       },
@@ -1531,7 +2166,41 @@ base::ListValue EnvManager::LiveTabsJson(const std::string& env_id) const {
   return tabs;
 }
 
+std::optional<bool> EnvManager::SelectionForTarget(
+    const std::string& env_id,
+    const std::string& target_id) const {
+  if (env_id.empty() || target_id.empty() || !FindEnv(env_id)) {
+    return std::nullopt;
+  }
+  auto host = content::DevToolsAgentHost::GetForId(target_id);
+  auto* contents = host ? host->GetWebContents() : nullptr;
+  if (!contents || contents->IsBeingDestroyed() ||
+      contents->GetBrowserContext() != profile_ || EnvIdOf(contents) != env_id ||
+      content::DevToolsAgentHost::GetOrCreateFor(contents) != host) {
+    return std::nullopt;
+  }
+  // Membership of a live strip matters even while the DevTools host still
+  // exists during a detach. Never use a remembered tab or a previous owner.
+  auto* collection = ProfileBrowserCollection::GetForProfile(profile_);
+  std::optional<bool> selected;
+  if (collection) {
+    collection->ForEach(
+        [&](BrowserWindowInterface* window) {
+          auto* strip = window->GetTabStripModel();
+          if (!strip ||
+              strip->GetIndexOfWebContents(contents) == TabStripModel::kNoTab) {
+            return true;
+          }
+          selected = contents == strip->GetActiveWebContents();
+          return false;
+        },
+        BrowserCollection::Order::kCreation);
+  }
+  return selected;
+}
+
 std::string EnvManager::DescribeStateJson() const {
+  auto live = CollectLiveTabs();
   base::ListValue list;
   for (const EnvProfile& e : envs_) {
     base::DictValue d;
@@ -1541,6 +2210,8 @@ std::string EnvManager::DescribeStateJson() const {
     d.Set("tags", e.tags);
     d.Set("notes", e.notes);
     d.Set("partition", e.PartitionName());
+    d.Set("user_agent", EnvironmentUserAgent(e));
+    d.Set("ua_parent", e.ua_parent);
     d.Set("proxy", e.proxy_config);
     d.Set("expected_exit_ip", e.expected_exit_ip);
     d.Set("ip_mode", e.ip_mode);
@@ -1554,9 +2225,9 @@ std::string EnvManager::DescribeStateJson() const {
     d.Set("proxy_restart_required", ProxyRestartRequired(e) ||
                                      failed_environment_restarts_.contains(e.env_id));
     d.Set("proxy_restarting", restarting_environments_.contains(e.env_id));
-    // No parked tabs any more: every environment's tabs live in its own window.
     d.Set("detached_tabs", 0);
-    d.Set("tabs", LiveTabsJson(e.env_id));
+    const auto it = live.find(e.env_id);
+    d.Set("tabs", it == live.end() ? base::ListValue() : std::move(it->second));
     list.Append(std::move(d));
   }
   base::DictValue root;
@@ -1565,6 +2236,10 @@ std::string EnvManager::DescribeStateJson() const {
   root.Set("window_per_env", window_per_env_);
   root.Set("background_tab_creation", true);
   root.Set("shared_agent_input", true);
+  if (automation_server_ && automation_server_->listening()) {
+    root.Set("tab_status_version", 1);
+    root.Set("tab_status_port", automation_server_->port());
+  }
   root.Set("envs", std::move(list));
   std::string json;
   base::JSONWriter::Write(root, &json);
@@ -1617,7 +2292,9 @@ void EnvManager::LoadFromDisk() {
     LOG(ERROR) << "ENVMGR: " << kStateFileName << " is not a JSON object";
     return;
   }
-  const base::DictValue& dict = parsed->GetDict();
+  base::DictValue& dict = parsed->GetDict();
+  start_without_environment_ =
+      dict.FindBool("start_without_environment").value_or(false);
   if (const std::string* active = dict.FindString("active")) {
     active_env_id_ = *active;
   }
@@ -1627,21 +2304,45 @@ void EnvManager::LoadFromDisk() {
   if (std::optional<bool> per_env = dict.FindBool("window_per_env")) {
     window_per_env_ = *per_env;
   }
-  const base::ListValue* list = dict.FindList("envs");
+  base::ListValue* list = dict.FindList("envs");
   if (!list) {
     return;
   }
-  for (const base::Value& item : *list) {
+  bool migrated = false;
+  std::optional<std::map<std::string, std::string>> legacy_owners;
+  for (base::Value& item : *list) {
     if (!item.is_dict()) {
       continue;
     }
-    const base::DictValue& d = item.GetDict();
+    base::DictValue& d = item.GetDict();
     EnvProfile e;
     if (const std::string* v = d.FindString("env_id")) {
       e.env_id = *v;
     }
     if (e.env_id.empty()) {
       continue;
+    }
+    const std::string* token = d.FindString("ua_token");
+    e.ua_token = ReserveAgentToken(token, ua_tokens_);
+    if (!token || *token != e.ua_token) {
+      d.Set("ua_token", e.ua_token);
+      migrated = true;
+    }
+    if (const std::string* parent = d.FindString("ua_parent");
+        parent && base::StartsWith(e.env_id, "acct-") &&
+        *parent != e.env_id) {
+      e.ua_parent = *parent;
+    } else if (base::StartsWith(e.env_id, "acct-") &&
+               !d.contains("ua_parent")) {
+      if (!legacy_owners) {
+        legacy_owners = LegacyAccountOwners(profile_->GetPath());
+      }
+      auto owner = legacy_owners->find(e.env_id);
+      if (owner != legacy_owners->end() && !owner->second.empty()) {
+        e.ua_parent = owner->second;
+        d.Set("ua_parent", e.ua_parent);
+        migrated = true;
+      }
     }
     if (const std::string* v = d.FindString("display_name")) {
       e.display_name = *v;
@@ -1685,6 +2386,25 @@ void EnvManager::LoadFromDisk() {
     }
     envs_.push_back(std::move(e));
   }
+  if (const auto* retained = dict.FindDict("retained_ua_tokens")) {
+    for (auto [id, saved] : *retained) {
+      if (!id.empty() && saved.is_string() && !FindEnv(id)) {
+        retained_ua_tokens_[id] =
+            ReserveAgentToken(&saved.GetString(), ua_tokens_);
+      }
+    }
+  }
+  for (const EnvProfile& e : envs_) {
+    RegisterUserAgent(e);
+  }
+  // Preserve any fields written by other versions during the one-time upgrade.
+  if (migrated) {
+    std::string upgraded;
+    if (!base::JSONWriter::Write(*parsed, &upgraded) ||
+        !base::ImportantFileWriter::WriteFileAtomically(path, upgraded)) {
+      LOG(ERROR) << "ENVMGR: could not persist environment UA tokens";
+    }
+  }
 }
 
 void EnvManager::SaveToDisk() const {
@@ -1700,6 +2420,10 @@ void EnvManager::SaveToDisk() const {
     d.Set("start_url", e.start_url);
     d.Set("homepage", e.homepage);
     d.Set("fingerprint_seed", e.fingerprint_seed);
+    d.Set("ua_token", e.ua_token);
+    if (!e.ua_parent.empty()) {
+      d.Set("ua_parent", e.ua_parent);
+    }
     d.Set("expected_exit_ip", e.expected_exit_ip);
     d.Set("ip_mode", e.ip_mode);
     d.Set("locale", e.locale);
@@ -1710,11 +2434,22 @@ void EnvManager::SaveToDisk() const {
   base::DictValue root;
   root.Set("active", active_env_id_);
   root.Set("panel_tab", panel_tab_);
+  root.Set("window_per_env", window_per_env_);
+  if (!retained_ua_tokens_.empty()) {
+    base::DictValue retained;
+    for (const auto& [id, token] : retained_ua_tokens_) {
+      retained.Set(id, token);
+    }
+    root.Set("retained_ua_tokens", std::move(retained));
+  }
+  if (start_without_environment_ && active_env_id_.empty()) {
+    root.Set("start_without_environment", true);
+  }
   root.Set("envs", std::move(list));
   std::string json;
   base::JSONWriter::Write(root, &json);
   const base::FilePath path = profile_->GetPath().AppendASCII(kStateFileName);
-  if (!base::WriteFile(path, json)) {
+  if (!base::ImportantFileWriter::WriteFileAtomically(path, json)) {
     LOG(ERROR) << "ENVMGR: could not write " << kStateFileName;
   }
 }
@@ -1756,7 +2491,7 @@ void EnvManager::PollCommandFile() {
 
   const base::FilePath out = dir.AppendASCII(kResultFileName);
   base::WriteFile(out, result);
-  LOG(ERROR) << "ENVMGR: command handled, result=" << result.substr(0, 120);
+  VLOG(1) << "ENVMGR: command handled, response bytes=" << result.size();
 }
 
 void EnvManager::RefreshAgentPageActivity() {
@@ -1926,8 +2661,14 @@ void EnvManager::HandleCommand(const std::string& json, std::string* result) {
     return;
   }
 
+  FinalizeWorkspaceClosures();
   if (*command == "startup-check") {
     HandleStartupCheck(d, result);
+    return;
+  }
+
+  if (*command == "close-environments") {
+    CloseWorkspaceEnvironments(d, result);
     return;
   }
 
@@ -2235,6 +2976,11 @@ void EnvManager::HandleCommand(const std::string& json, std::string* result) {
     if (const std::string* v = d.FindString("fingerprint_seed")) {
       spec.fingerprint_seed = *v;
     }
+    if (const std::string* parent = d.FindString("ua_parent");
+        parent && base::StartsWith(spec.env_id, "acct-") &&
+        *parent != spec.env_id && FindEnv(*parent)) {
+      spec.ua_parent = *parent;
+    }
     if (const std::string* v = d.FindString("start_url")) {
       spec.start_url = *v;
     }
@@ -2310,6 +3056,10 @@ void EnvManager::HandleCommand(const std::string& json, std::string* result) {
     }
     if (!window && overlay_collection) {
       window = overlay_collection->GetLastActiveBrowser();
+      if (window && window->GetTabStripModel() &&
+          IsAssistantPopup(window->GetTabStripModel())) {
+        window = nullptr;
+      }
     }
     if (!window) {
       *result = R"({"ok":false,"error":"no window"})";
@@ -2328,12 +3078,21 @@ void EnvManager::HandleCommand(const std::string& json, std::string* result) {
     if (const std::string* v = d.FindString("mode")) {
       mode = *v;
     }
-    if (mode == "refresh") {
+    if (mode == "refresh" || mode == "attach") {
       const std::string* requested = d.FindString("url");
       const GURL candidate(requested ? *requested : "");
       const bool refreshed = candidate.is_valid() && env::RefreshOverlay(window, candidate);
+      // First attach may create a missing host. If the user already hid it
+      // while services were starting, leave that preference intact.
+      std::string error;
+      const bool ok = candidate.is_valid() &&
+          (refreshed || mode == "refresh" ||
+           env::ShowOverlay(window, candidate, &error));
       base::DictValue out;
-      out.Set("ok", candidate.is_valid());
+      out.Set("ok", ok);
+      if (!ok) {
+        out.Set("error", error.empty() ? "invalid workbench" : error);
+      }
       out.Set("refreshed", refreshed);
       out.Set("visible", env::OverlayVisible(window));
       base::JSONWriter::Write(out, result);
@@ -2341,7 +3100,8 @@ void EnvManager::HandleCommand(const std::string& json, std::string* result) {
     }
     // A URL in the payload re-points the layer first: the workbench picks a new port on every restart, and a mode request
     // that ignored it left the layer showing the dead one.
-    if (const std::string* requested = d.FindString("url")) {
+    if (const std::string* requested = d.FindString("url");
+        requested && (mode == "rail" || mode == "expand" || !on)) {
       if (GURL candidate(*requested); candidate.is_valid()) {
         std::string ignored;
         env::ShowOverlay(window, candidate, &ignored);
@@ -2373,12 +3133,11 @@ void EnvManager::HandleCommand(const std::string& json, std::string* result) {
       }
     } else {
       // Showing an existing layer only needs to raise it; a url is required only to create one.
-      env::RestoreOverlay(window);
       std::string url_text;
       if (const std::string* v = d.FindString("url")) {
         url_text = *v;
       }
-      if (url_text.empty() && env::OverlayVisible(window)) {
+      if (url_text.empty() && env::RestoreOverlay(window)) {
         base::DictValue out;
         out.Set("ok", true);
         out.Set("visible", true);

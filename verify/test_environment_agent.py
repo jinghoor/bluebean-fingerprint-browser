@@ -82,9 +82,39 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(self.prepare('environment_save',{'display_name':'Agent new'},rid)['status'],'complete')
         with self.assertRaises(ManagementError): self.prepare('environment_save',{'display_name':'different'},rid)
         other=self.run_tool('environment_save',{'display_name':'Another'})
-        rows=[r for r in self.manager._state()['envs'] if r['env_id'].startswith('env-')]
+        rows=[r for r in self.manager._state()['envs'] if r['display_name'] in ('Agent new', 'Another')]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertRegex(row['env_id'], r'^[A-Z](?=.*[0-9])[A-Z0-9]{7}$')
         self.assertTrue(other['ok']);self.assertNotEqual(rows[0]['fingerprint_seed'],rows[1]['fingerprint_seed'])
         self.assertEqual(self.bridge.browser_scopes.get(self.session)['env_ids'],[])
+    def test_random_name_stays_with_agent_plan_and_custom_names_survive(self):
+        rid = secrets.token_hex(32)
+        plan = self.prepare('environment_save', {}, rid)
+        code = plan['changes'][0]['env_id']
+        self.assertRegex(code, r'^[A-Z](?=.*[0-9])[A-Z0-9]{7}$')
+        self.assertEqual(plan['changes'][0]['name'], code)
+        self.assertEqual(self.prepare('environment_save', {}, rid)['changes'], plan['changes'])
+        saved = self.phase(plan)['result']['environment']
+        self.assertEqual((saved['env_id'], saved['display_name']), (code, code))
+        self.assertEqual(self.phase(plan)['result']['environment'], saved)
+        custom = self.run_tool('environment_save', {'env_id': 'manual-01', 'display_name': '原名称',
+                                                    'create_only': True})['result']['environment']
+        self.assertEqual((custom['env_id'], custom['display_name']), ('manual-01', '原名称'))
+        with self.assertRaises(ManagementError):
+            self.prepare('environment_save', {'revision': custom['revision']})
+        with self.assertRaises(ManagementError):
+            self.prepare('environment_save', {'env_id': code, 'display_name': '', 'revision': saved['revision']})
+
+    def test_agent_batch_does_not_need_a_prefix(self):
+        preview = self.run_tool('environment_import', {'action': 'preview', 'generate': {'count': 3}})
+        job = preview['result']['job']
+        self.assertEqual(job['invalid'], 0)
+        self.assertEqual(len({row['label'] for row in job['rows']}), 3)
+        for row in job['rows']:
+            self.assertEqual(row['label'], row['env_id'])
+            self.assertRegex(row['label'], r'^[A-Z](?=.*[0-9])[A-Z0-9]{7}$')
+
     def test_simple_edit_and_bulk_update(self):
         row=self.row()
         self.assertTrue(self.run_tool('environment_save',{'env_id':row['env_id'],'revision':row['revision'],'notes':'new note'})['ok'])
@@ -182,6 +212,45 @@ class AgentTests(unittest.TestCase):
         a=self.account()
         plan=self.prepare('environment_accounts',{'env_id':'fb-008','action':'save','accounts':[{'account_id':a['account_id'],'revision':a['revision'],'url':'https://other.example.test'}]})
         self.assertIn('account_site_change',[r['code'] for r in plan['risks']])
+        reply = self.phase(plan, approve=True)
+        self.assertTrue(reply['ok'], reply)
+        self.assertFalse(self.manager._workspace().list('fb-008')[0]['has_password'])
+
+    def test_duplicate_typed_account_and_proxy_require_host_approval(self):
+        self.account()
+        self.manager.save({'env_id': 'fb-008', 'revision': self.row()['revision'],
+                           'proxy': 'http://127.0.0.1:18740'})
+        plan = self.prepare('environment_save', {'display_name': 'Example with shared address',
+            'proxy': 'http://127.0.0.1:18740', 'initial_accounts': [
+            {'platform_id': 'facebook', 'login': 'Agent@example.test'}]})
+        warning = next(r['message'] for r in plan['risks'] if r['code'] == 'resource_reuse')
+        for text in ('账号 1', '代理', 'fb-008', self.row()['display_name']):
+            self.assertIn(text, warning)
+        self.assertNotIn('never-show-this-secret', json.dumps(plan))
+        with self.assertRaises(ManagementError):
+            self.phase(plan)
+        result = self.phase(plan, approve=True)
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(result['result']['environment']['accounts'][0]['has_password'])
+        self.assertTrue(self.manager._workspace().list('fb-008')[0]['has_password'])
+
+    def test_new_binding_while_waiting_for_approval_invalidates_agent_plan(self):
+        new_account = {'platform_id': 'facebook', 'login': 'agent@example.test'}
+        first = self.prepare('environment_accounts', {'action': 'save', 'env_id': 'fb-012',
+                             'accounts': [new_account]})
+        self.assertFalse(first['requires_approval'])
+        self.account()
+        reply = self.phase(first)
+        self.assertFalse(reply['ok'])
+        self.assertTrue(reply['result']['conflict'])
+        second = self.prepare('environment_accounts', {'action': 'save', 'env_id': 'fb-012',
+                              'accounts': [new_account]})
+        self.assertTrue(second['requires_approval'])
+        self.assertIn('fb-008', second['risks'][0]['message'])
+        self.manager.save({'env_id': 'fb-008', 'revision': self.row()['revision'], 'display_name': 'Renamed'})
+        self.assertTrue(self.phase(second, approve=True)['result']['conflict'])
+        self.assertFalse(self.manager._workspace().list('fb-012'))
+
     def test_account_edit_delete_and_sensitive_result_one_delivery(self):
         a=self.account()
         plan=self.prepare('environment_accounts',{'env_id':'fb-008','action':'credential','account_id':a['account_id'],'field':'password'})

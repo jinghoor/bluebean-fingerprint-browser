@@ -16,24 +16,34 @@ import threading
 import time
 import uuid
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+OUT = ROOT / '.work' / 'environment-startup-check' / (
+    'native-' + time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6])
+PROFILE = OUT / 'Profile'
+(PROFILE / 'Default').mkdir(parents=True)
+chrome = Path(os.environ.get('BLUEBEAN_TEST_CHROME', r'E:\chromium\src\out\Release-pgo\chrome.exe'))
+product = chrome.resolve().parents[1] if '--installed' in sys.argv else ROOT
+os.environ.update(BLUEBEAN_HOME=str(product), BLUEBEAN_DATA=str(OUT),
+                  BLUEBEAN_PROFILE_ROOT=str(OUT), BLUEBEAN_PROFILE=str(PROFILE),
+                  DSH_HOME=str(OUT/'DSH'))
+sys.path.insert(0, str(product))
 import env_cli
+import env_startup_check
 from env_startup_check import make_server, SITES, EXIT_SOURCES, EXIT_FALLBACKS
 from environment_accounts import AccountStore
 from env_management import EnvironmentManagement
 from local_account_vault import LocalAccountVault
 from _env_driver import Cdp
 
-OUT = ROOT / '.work' / 'environment-startup-check' / ('native-' + time.strftime('%Y%m%d-%H%M%S'))
-PROFILE = OUT / 'Profile'
-(PROFILE / 'Default').mkdir(parents=True)
-report = {'checks': {}, 'network_responses': 'deterministic fixtures; native browser and page actions are real'}
+assert Path(env_startup_check.__file__).resolve().parent == product
+report = {'checks': {}, 'network_responses': 'deterministic fixtures; native browser and page actions are real',
+          'chrome': str(chrome), 'service_root': str(product), 'service_version': env_startup_check.VERSION}
 counts = {}
+counts_lock = threading.Lock()
 
 
 def command(payload):
@@ -41,7 +51,8 @@ def command(payload):
 
 
 def probe(proxy, url):
-    counts[proxy] = counts.get(proxy, 0) + 1
+    with counts_lock:
+        counts[proxy] = counts.get(proxy, 0) + 1
     time.sleep(.05)
     if proxy.endswith(':11006'):
         return {'ok': False, 'status': 0, 'error': 'fixture unavailable', 'latency_ms': 10}
@@ -56,6 +67,11 @@ class Destination(BaseHTTPRequestHandler):
     def do_GET(self):
         hits.append(self.path)
         body = b'<html><title>Gate destination</title><body style="background:#e6f3ff">Environment homepage reached</body></html>'
+        if self.path.startswith('/fixture/'):
+            tagged = self.headers.get('X-BlueBean-Fixture') == 'scope-test'
+            body = (b'<!doctype html><html data-header="' + (b'yes' if tagged else b'no') +
+                    b'"><head><title>Local extension test</title></head><body>Local fixture</body></html>')
+        assert not self.headers.get('X-BlueBean-Environment') and not self.headers.get('X-BlueBean-Check')
         self.send_response(200);self.send_header('Content-Length', str(len(body)));self.end_headers();self.wfile.write(body)
 
 
@@ -67,7 +83,9 @@ store = AccountStore(vault)
 native_accounts = [store.save('match', {'platform_id':'custom', 'platform':'Native account '+str(i),
     'login':'native-'+str(i)+'@example.test', 'url':home.rsplit('/',1)[0]+'/account-'+str(i),
     'password':'native-fixture-password-'+str(i), 'otp_secret':'JBSWY3DPEHPK3PXP'}) for i in (1,2)]
-backend = SimpleNamespace(env_state=lambda:json.loads((PROFILE/'Default/envs.json').read_text(encoding='utf-8')))
+backend = SimpleNamespace(
+    env_state=lambda:json.loads((PROFILE/'Default/envs.json').read_text(encoding='utf-8')),
+    live_state=lambda max_age=0: command({'command':'list'}))
 def ensure_live(env):
     reply=command({'command':'activate','env_id':env})
     if not reply.get('ok'): raise ValueError('native account activation failed')
@@ -81,6 +99,13 @@ for i, name in enumerate(['match', 'mismatch', 'dynamic', 'direct', 'unrecorded'
         'proxy': name if name in ('direct', 'system') else f'http://127.0.0.1:{11000+i}',
         'expected_exit_ip': '' if name == 'unrecorded' else '203.0.113.2' if name in ('mismatch', 'dynamic') else '203.0.113.1',
         'ip_mode': 'dynamic' if name == 'dynamic' else 'static', 'start_url': home, 'homepage': home})
+scope_test = '--extension-scope' in sys.argv
+addon_test = '--addons' in sys.argv
+if addon_test or scope_test:
+    import extension_scope_fixture
+    for name in ('alpha', 'beta'):
+        envs.append({'env_id': name, 'display_name': '测试环境 ' + name.upper(),
+                     'proxy':'direct', 'start_url':home, 'homepage':home})
 (PROFILE / 'Default' / 'envs.json').write_text(json.dumps({'active': 'match', 'envs': envs}), encoding='utf-8')
 
 user = c.WinDLL('user32', use_last_error=True)
@@ -103,18 +128,25 @@ desktop = user.CreateDesktopW(desktop_name, None, None, 0, 0x1ff, None)
 assert desktop, c.WinError(c.get_last_error())
 with socket.socket() as sock:
     sock.bind(('127.0.0.1',0));cdp_port=sock.getsockname()[1]
-chrome = Path(os.environ.get('BLUEBEAN_TEST_CHROME', r'E:\chromium\src\out\Release-pgo\chrome.exe'))
 argv = [str(chrome), f'--user-data-dir={PROFILE}', f'--remote-debugging-port={cdp_port}',
         f'--lan-env-check-port={service.server_port}', '--no-first-run', '--no-default-browser-check',
         '--window-size=1400,960', '--disable-background-networking', '--disable-component-update',
         '--disable-features=CalculateNativeWinOcclusion', '--enable-logging', f'--log-file={OUT / "chrome.log"}', 'about:blank']
+if scope_test:
+    argv.insert(-1, extension_scope_fixture.prepare(OUT, home))
+if addon_test:
+    import addon_native_fixture
+    argv[-1:-1] = addon_native_fixture.prepare(OUT)
 environment = dict(os.environ, LAN_PRODUCT_HOME=str(OUT), BLUEBEAN_DATA=str(OUT))
 block = c.create_unicode_buffer('\0'.join(f'{k}={v}' for k,v in sorted(environment.items()))+'\0\0')
-si=SI();si.cb=c.sizeof(si);si.lpDesktop='WinSta0\\'+desktop_name
-pi=PI()
-assert kernel.CreateProcessW(str(chrome),c.create_unicode_buffer(subprocess.list2cmdline(argv)),None,None,False,
-    0x400|0x200,block,str(chrome.parent),c.byref(si),c.byref(pi)), c.WinError(c.get_last_error())
-kernel.CloseHandle(pi.hThread)
+def launch():
+    si=SI();si.cb=c.sizeof(si);si.lpDesktop='WinSta0\\'+desktop_name
+    pi=PI()
+    assert kernel.CreateProcessW(str(chrome),c.create_unicode_buffer(subprocess.list2cmdline(argv)),None,None,False,
+        0x400|0x200,block,str(chrome.parent),c.byref(si),c.byref(pi)), c.WinError(c.get_last_error())
+    kernel.CloseHandle(pi.hThread)
+    return pi
+pi = launch()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -129,13 +161,45 @@ def wait(fn, timeout=20):
     raise TimeoutError(str(last))
 
 
-def targets():
+def all_targets():
     with opener.open(f'http://127.0.0.1:{cdp_port}/json/list', timeout=2) as response:
-        return [t for t in json.load(response) if t['type']=='page']
+        return json.load(response)
+
+
+def targets():
+    return [t for t in all_targets() if t['type']=='page']
+
+
+def shutdown():
+    try:
+        with Cdp(targets()[0]['webSocketDebuggerUrl']) as connection:
+            connection.send('Browser.close', timeout=2)
+    except Exception:
+        pass
+    normal = kernel.WaitForSingleObject(pi.hProcess, 8000) == 0
+    if not normal:
+        kernel.TerminateProcess(pi.hProcess, 0)
+        kernel.WaitForSingleObject(pi.hProcess, 8000)
+    kernel.CloseHandle(pi.hProcess)
+    return normal
+
+
+def restart():
+    global pi
+    assert shutdown(), 'Browser did not shut down cleanly'
+    pi = launch()
+    wait(targets)
 
 
 def target(env):
-    return next((t for t in targets() if parse_qs(urlsplit(t['url']).query).get('env')==[env]), None)
+    url = f'http://127.0.0.1:{service.server_port}/check'
+    return next((t for t in targets() if t['url'] == url and
+        evaluate(t, 'document.documentElement?.dataset.envId') == env), None)
+
+
+def launch_key(env):
+    with service.checks.lock:
+        return next((key for identity, key in service.checks.jobs if identity == env), None)
 
 
 def evaluate(t, expression):
@@ -147,18 +211,42 @@ def evaluate(t, expression):
 
 
 def page_state(t):
-    return evaluate(t,"({status:document.getElementById('status')?.textContent,buttons:[...document.querySelectorAll('#actions button')].map(x=>({text:x.textContent,disabled:x.disabled})),text:document.body?.innerText||'',ready:document.readyState})")
+    return evaluate(t,"({status:document.getElementById('status')?.textContent,buttons:[...document.querySelectorAll('#actions button,#close')].map(x=>({text:x.textContent,disabled:x.disabled})),ready:document.readyState})")
 
 
 def activate(env):
     reply=command({'command':'activate','env_id':env});assert reply.get('ok'),reply
     t=wait(lambda:target(env))
-    wait(lambda:(s if (s:=page_state(t)).get('status') and '正在通过' not in s['status'] else None))
+    wait(lambda:evaluate(t,"!!window.document.getElementById('refresh') && !document.getElementById('refresh').disabled"))
     return t
 
 
 def click(t, text):
-    assert evaluate(t, f"(()=>{{const b=[...document.querySelectorAll('#actions button')].find(x=>x.textContent.includes({json.dumps(text)}));if(!b||b.disabled)return false;b.click();return true}})()"), text
+    assert evaluate(t, f"(()=>{{const b=[...document.querySelectorAll('#actions button,#close')].find(x=>x.textContent.includes({json.dumps(text)}));if(!b||b.disabled)return false;b.click();return true}})()"), text
+
+
+def menu_command(command_id):
+    # Enumerate only the browser we created, on the private test desktop.
+    windows = []
+    proc = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    user.EnumDesktopWindows.argtypes=[w.HANDLE,proc,w.LPARAM]
+    user.GetWindowThreadProcessId.argtypes=[w.HWND,c.POINTER(w.DWORD)]
+    user.IsWindowVisible.argtypes=[w.HWND]
+    user.GetClassNameW.argtypes=[w.HWND,w.LPWSTR,c.c_int]
+    user.PostMessageW.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM]
+    @proc
+    def window(hwnd, unused):
+        pid=w.DWORD()
+        user.GetWindowThreadProcessId(hwnd,c.byref(pid))
+        if pid.value==pi.dwProcessId and user.IsWindowVisible(hwnd):
+            cls = c.create_unicode_buffer(96)
+            user.GetClassNameW(hwnd,cls,96)
+            if cls.value=='Chrome_WidgetWin_1':
+                windows.append(hwnd)
+        return True
+    user.EnumDesktopWindows(desktop,window,0)
+    assert len(windows)==1, ('private test windows',len(windows))
+    assert user.PostMessageW(windows[0],0x0111,command_id,0)
 
 
 def screenshot(t,name,width=1280):
@@ -172,9 +260,30 @@ def screenshot(t,name,width=1280):
 
 try:
     wait(targets)
+    if scope_test or addon_test:
+        fixture = addon_native_fixture if addon_test else extension_scope_fixture
+        fixture.run(SimpleNamespace(out=OUT,
+            wait=wait, evaluate=evaluate, targets=targets, all_targets=all_targets,
+            activate=activate, command=command, Cdp=Cdp, screenshot=screenshot,
+            checks=report['checks'], restart=restart, home=home, hits=hits,
+            target=target, page_state=page_state, service=service, menu_command=menu_command))
+        report['passed']=all(report['checks'].values())
+        assert report['passed']
+        sys.exit(0)
+    assert command({'command':'activate','env_id':'match'}).get('ok')
     initial=wait(lambda:target('match'))
     wait(lambda:'检查通过' in (page_state(initial) or {}).get('status',''))
     report['checks']['first_environment_opens_check_page_and_passes']=True
+    wait(lambda:evaluate(initial, "result?.unlocked && !result?.checking_network"))
+    assert evaluate(initial, "location.pathname === '/check' && !location.search && !location.hash && !document.getElementById('check-context')")
+    assert launch_key('match') and launch_key('match') not in initial['url']
+    first_probes=counts.copy()
+    with Cdp(initial['webSocketDebuggerUrl']) as connection:
+        connection.send('Page.reload', {'ignoreCache':True})
+    wait(lambda:target('match'))
+    wait(lambda:'检查通过' in (page_state(initial) or {}).get('status',''))
+    assert first_probes == counts
+    report['checks']['clean_entry_and_reload_reuses_same_launch']=True
     # Read from the real account vault, through the real portal and native gate.
     wait(lambda:evaluate(initial,"document.querySelectorAll('.account').length") == 2)
     wait(lambda:evaluate(initial,"[...document.querySelectorAll('.otp-code')].every(e=>/^\\d{6}$/.test(e.textContent))"))
@@ -187,15 +296,18 @@ try:
     report['checks']['native_password_reveal_and_hide']=True
     screenshot(initial,'accounts-desktop.png')
     before_account_probes=counts['http://127.0.0.1:11001']
+    probes_per_check=len(SITES)+len(EXIT_SOURCES)
+    assert before_account_probes==probes_per_check
     for index,account in enumerate(native_accounts,1):
         if index>1: initial=activate('match')
         selector=json.dumps('[data-account="'+account['account_id']+'"] [data-open-account]')
         assert evaluate(initial,f"(()=>{{const b=document.querySelector({selector});if(!b||b.disabled)return false;b.click();return true}})()")
         wait(lambda:any(t['url']==account['url'] for t in targets()))
         assert next(e for e in command({'command':'list'})['envs'] if e['env_id']==account['session_env_id']).get('tabs')
-    assert counts['http://127.0.0.1:11001']==before_account_probes
+        # Each new partition verifies its exit once, even on the same proxy.
+        assert counts['http://127.0.0.1:11001']==before_account_probes+index*probes_per_check
     assert native_accounts[0]['session_env_id']!=native_accounts[1]['session_env_id']
-    report['checks']['two_accounts_open_real_dedicated_sessions_without_duplicate_probes']=True
+    report['checks']['two_accounts_open_dedicated_sessions_with_one_check_each']=True
     initial=activate('match')
     t=activate('mismatch')
     wait(lambda:'风险' in (page_state(t) or {}).get('status',''))
@@ -238,13 +350,13 @@ try:
     assert counts['http://127.0.0.1:11002']==count
     report['checks']['switching_does_not_recheck']=True
 
-    old_key=parse_qs(urlsplit(t['url']).query)['key'][0]
+    old_key=launch_key('mismatch')
     command({'command':'startup-check','env_id':'mismatch','key':old_key,'action':'close'})
     wait(lambda:not next(e for e in command({'command':'list'})['envs'] if e['env_id']=='mismatch').get('tabs'))
     wait(lambda:target('mismatch') is None)
     t=activate('mismatch')
     wait(lambda:any('改为动态' in b['text'] and not b['disabled'] for b in (page_state(t) or {}).get('buttons', [])))
-    assert parse_qs(urlsplit(t['url']).query)['key'][0] != old_key
+    assert launch_key('mismatch') and launch_key('mismatch') != old_key
     report['checks']['closed_environment_gets_fresh_capability']=True
     click(t,'改为动态')
     wait(lambda:next(e for e in command({'command':'list'})['envs'] if e['env_id']=='mismatch').get('ip_mode')=='dynamic')
@@ -289,14 +401,16 @@ finally:
     if not report.get('passed'):
         try:
             report['failure_pages'] = [
-                {'env':parse_qs(urlsplit(t['url']).query).get('env',[]),
-                 'url':t['url'].split('&key=')[0], 'state':page_state(t)}
+                {'env':evaluate(t, 'document.documentElement?.dataset.envId'),
+                 'url':t['url'].split('?')[0], 'state':page_state(t)}
                 for t in targets()]
         except Exception as exc:
             report['failure_snapshot_error'] = type(exc).__name__
     report['proxy_request_counts']=counts
+    report['clean_exit']=shutdown()
+    report['passed']=bool(report.get('passed') and report['clean_exit'])
     (OUT/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
     print(json.dumps({'report':str(OUT/'report.json'),**report},ensure_ascii=True,indent=2),flush=True)
-    kernel.TerminateProcess(pi.hProcess,0);kernel.WaitForSingleObject(pi.hProcess,10000);kernel.CloseHandle(pi.hProcess)
     service.shutdown();service.server_close();destination.shutdown();destination.server_close()
     user.CloseDesktop(desktop)
+    assert report['clean_exit'], 'Browser did not terminate cleanly'

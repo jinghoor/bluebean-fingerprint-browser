@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from functools import lru_cache
+import hashlib
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -18,7 +21,13 @@ import urllib.request
 
 from _runtime_state import atomic_json, startup_lock
 
-VERSION = 7
+VERSION = 8
+# Shared limits across active environments. A slow site must not hold up an IP
+# lookup in this or another environment. No idle environment is scheduled.
+_EXIT_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix='exit-check')
+_SITE_POOL = ThreadPoolExecutor(max_workers=12, thread_name_prefix='site-check')
+_RETRY_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix='site-recheck')
+CHECK_BUDGET = 22
 SITES = [('Google', 'https://www.gstatic.com/generate_204'),
          ('Facebook', 'https://www.facebook.com/robots.txt'),
          ('Instagram', 'https://www.instagram.com/robots.txt'),
@@ -26,6 +35,10 @@ SITES = [('Google', 'https://www.gstatic.com/generate_204'),
          ('百度', 'https://www.baidu.com/robots.txt'),
          ('哔哩哔哩', 'https://www.bilibili.com/robots.txt')]
 SITE_FALLBACKS = {'Facebook': 'https://m.facebook.com/'}
+_SITE_URLS = frozenset(url for _, url in SITES).union(SITE_FALLBACKS.values())
+_LOCAL_RANGES = tuple(map(ipaddress.ip_network, (
+    '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '172.16.0.0/12',
+    '192.168.0.0/16', '198.18.0.0/15', '240.0.0.0/4', 'fc00::/7')))
 EXIT_SOURCES = [('IPinfo', 'https://ipinfo.io/json'), ('IPIP', 'https://myip.ipip.net/')]
 EXIT_FALLBACKS = [('ipify', 'https://api.ipify.org?format=json'),
                   ('ipify 双栈', 'https://api64.ipify.org?format=json'),
@@ -37,8 +50,26 @@ def signature(row):
     return tuple(str(row.get(k, '')) for k in ('proxy', 'expected_exit_ip', 'ip_mode'))
 
 
+def report_signature(row):
+    return hashlib.sha256(json.dumps(signature(row), ensure_ascii=False).encode()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def platform_icons():
+    path = Path(__file__).with_name('lan_seats') / 'lib/client.js'
+    try:
+        match = re.search(r'const PLATFORM_ICONS = (\{.*?\});', path.read_text(encoding='utf-8'), re.S)
+        return json.loads(match.group(1)) if match else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def normalize_ip(value):
-    return str(ipaddress.ip_address(str(value).strip()))
+    value = str(value).strip()
+    if '%' in value:
+        raise ValueError('出口地址不能包含本机网卡标识')
+    address = ipaddress.ip_address(value)
+    return str(getattr(address, 'ipv4_mapped', None) or address)
 
 
 def probe_system_url(url):
@@ -76,7 +107,7 @@ def probe_system_url(url):
         if not api.HttpQueryInfoW(request, 19 | 0x20000000, c.byref(status), c.byref(length), None):
             raise c.WinError(c.get_last_error())
         chunks, size = [], 0
-        while size < 32768:
+        while url not in _SITE_URLS and size < 32768:
             buffer, received = c.create_string_buffer(min(8192, 32768-size)), w.DWORD()
             if not api.InternetReadFile(request, buffer, len(buffer), c.byref(received)):
                 raise c.WinError(c.get_last_error())
@@ -108,11 +139,23 @@ def probe_url(proxy, url):
             proxy = proxy.replace('socks5://', 'socks5h://', 1).replace('socks4://', 'socks4a://', 1)
             # Explicit direct mode must never inherit HTTP_PROXY or system settings.
             session.proxies = {} if proxy in ('', 'direct') else {'http': proxy, 'https': proxy}
-            response = session.get(url, timeout=(3, 7), allow_redirects=True)
-            return {'ok': 200 <= response.status_code < 400, 'status': response.status_code,
-                    'reachable': True,
-                    'latency_ms': round((time.monotonic() - started) * 1000),
-                    'body': response.text[:32768]}
+            session.max_redirects = 4
+            response = session.get(url, timeout=(3, 5), allow_redirects=True, stream=True)
+            try:
+                # A site only needs to return headers. A slow body must not
+                # turn a valid status into a timeout or occupy a worker.
+                body = bytearray()
+                if url not in _SITE_URLS:
+                    for chunk in response.iter_content(4096):
+                        body.extend(chunk[:32768-len(body)])
+                        if len(body) == 32768 or time.monotonic() - started >= 8:
+                            break
+                return {'ok': 200 <= response.status_code < 400, 'status': response.status_code,
+                        'reachable': True,
+                        'latency_ms': round((time.monotonic() - started) * 1000),
+                        'body': body.decode('utf-8', 'replace')}
+            finally:
+                response.close()
     except Exception as exc:
         return {'ok': False, 'status': 0, 'error': type(exc).__name__,
                 'reachable': False,
@@ -137,17 +180,41 @@ def exit_result(reply):
         pass
     if candidate is None:
         address = body
-        match = re.match(r'^当前\s*IP\s*[:：]\s*([^\s,，]+)', body)
+        match = re.fullmatch(r'当前\s*IP\s*[:：]\s*([^\s,，]+)(?:\s+来自于?\s*[:：]\s*([^<>]{1,256}))?', body)
         if match:
             address = match.group(1)
         candidate = {'ip': address}
+        if match and match.group(2):
+            parts = match.group(2).split()
+            # IPIP returns free text. Only decompose its full four-field form.
+            if len(parts) == 4:
+                candidate.update(zip(('country', 'region', 'city', 'org'), parts))
+            else:
+                candidate['location'] = ' '.join(parts)
     try:
-        address = normalize_ip(candidate.get('ip', ''))
+        if not isinstance(candidate.get('ip'), str):
+            return None
+        address = ipaddress.ip_address(normalize_ip(candidate['ip']))
+        if (address.is_unspecified or address.is_loopback or address.is_multicast or
+                address.is_link_local or getattr(address, 'is_site_local', False) or
+                any(address in network for network in _LOCAL_RANGES)):
+            return None
     except (ValueError, TypeError):
         return None
-    geo = {k: str(candidate[k])[:256] for k in ('country', 'region', 'city', 'postal', 'timezone', 'org')
-           if isinstance(candidate.get(k), str) and candidate[k]}
-    return {'ip': address, **geo, 'latency_ms': reply.get('latency_ms')}
+    geo = {k: ' '.join(candidate[k].split())[:160]
+           for k in ('country', 'region', 'city', 'postal', 'timezone', 'org', 'hostname', 'location')
+           if isinstance(candidate.get(k), str) and candidate[k].strip()}
+    org = re.fullmatch(r'(AS[0-9]{1,10})(?:\s+(.+))?', geo.get('org', ''), re.I)
+    if org:
+        geo['asn'] = org[1].upper()
+        if org[2]:
+            geo['provider'] = org[2]
+    loc = candidate.get('loc')
+    if isinstance(loc, str) and re.fullmatch(r'-?\d{1,2}(?:\.\d+)?,\s*-?\d{1,3}(?:\.\d+)?', loc):
+        lat, lon = map(float, loc.split(','))
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            geo.update(latitude=round(lat, 4), longitude=round(lon, 4))
+    return {'ip': str(address), 'version': address.version, **geo, 'latency_ms': reply.get('latency_ms')}
 
 
 def transient_site_failure(reply):
@@ -162,102 +229,165 @@ def transient_site_failure(reply):
                          for code in (12002, 12007, 12029, 12030, 12031)}
 
 
-def network_check(row, probe=probe_url, progress=None):
+def _exit_decision(row, geo, conflicting=False):
+    if row.get('proxy', '').strip() in ('', 'direct'):
+        return 'direct'
+    if row.get('ip_mode') == 'dynamic':
+        return 'dynamic'
+    try:
+        expected = normalize_ip(row.get('expected_exit_ip', ''))
+    except ValueError:
+        return 'unrecorded'
+    return 'matched' if expected == geo['ip'] and not conflicting else 'mismatch'
+
+
+def network_check(row, probe=probe_url, progress=None, *, exit_ready=None, cancelled=None):
     if row.get('restart_required'):
         error = ('环境重启未完成，请重试。' if row.get('restart_failed') else
                  '此环境的代理设置已更改。请重启此环境后重新检测。')
         return {'status': 'restart_required', 'error': error, 'probes': {}}
     proxy = row.get('proxy', '').strip()
     direct = proxy in ('', 'direct')
-    probes, geo, source, rank = {}, {}, '', float('inf')
-    responded = False
+    expected_version = None
+    if not direct and row.get('ip_mode') != 'dynamic':
+        try:
+            expected_version = ipaddress.ip_address(normalize_ip(row.get('expected_exit_ip'))).version
+        except ValueError:
+            pass
+    started = time.monotonic()
+    deadline = started + CHECK_BUDGET
+    probes, exits, pending = {}, {}, {}
+    responded = fallback = retry_started = resolved = False
 
-    def publish():
-        if progress:
-            progress({'geo': dict(geo), 'exit_ip': geo.get('ip', ''),
-                      'ip_source': source, 'probes': {k: dict(v) for k, v in probes.items()}})
+    def submit(pool, kind, name, url, order=0):
+        def run():
+            if time.monotonic() >= deadline or (cancelled and cancelled.is_set()):
+                return {'ok': False, 'error': 'Timeout'}
+            return probe(proxy, url)
+        pending[pool.submit(run)] = (kind, name, url, order)
 
-    def batch(sources, sites=(), attempt=1):
-        nonlocal geo, source, rank, responded
-        # Only this environment is queried. Alternate services use the same route;
-        # a failed proxy is never retried through a direct/system connection.
-        with ThreadPoolExecutor(max_workers=3 if attempt == 2 else 8) as pool:
-            futures = {pool.submit(probe, proxy, url): ('site', name, url) for name, url in sites}
-            futures.update({pool.submit(probe, proxy, url): ('exit', name, index)
-                            for index, (name, url) in enumerate(sources)})
-            for future in as_completed(futures):
-                kind, name, priority = futures[future]
+    def submit_exits(sources):
+        for rank, (name, url) in enumerate(sources):
+            submit(_EXIT_POOL, 'exit', name, url, rank)
+
+    def snapshot():
+        # Resolve deterministically, irrespective of response order. Never mix
+        # one address's geography with a second address on a multi-exit route.
+        observations = sorted(exits.values(), key=lambda o: (o[2]['version'] != expected_version, o[0]))
+        source = observations[0][1] if observations else ''
+        geo = {}
+        sources = []
+        for _, name, data in observations:
+            sources.append({'source': name, 'ip': data['ip'], 'version': data['version'],
+                            'latency_ms': data.get('latency_ms')})
+            if not geo or data['ip'] == geo['ip']:
+                for field, value in data.items():
+                    geo.setdefault(field, value)
+        families = {}
+        for observation in sources:
+            families.setdefault(observation['version'], set()).add(observation['ip'])
+        return {'geo': geo, 'exit_ip': geo.get('ip', ''), 'ip_source': source,
+                'exit_sources': sources, 'ip_conflict': any(len(s) > 1 for s in families.values()),
+                'probes': {name: dict(value) for name, value in probes.items()}}
+
+    def collect(kind, name, url, order, reply):
+        nonlocal responded
+        responded = responded or bool(reply.get('reachable') or reply.get('ok') or reply.get('status'))
+        if kind == 'exit':
+            found = exit_result(reply)
+            if found:
+                exits[name] = (order, name, found)
+            return
+        previous = probes.get(name, {})
+        item = {k: reply[k] for k in ('ok', 'reachable', 'error', 'status', 'latency_ms') if k in reply}
+        item.update(attempts=2 if kind == 'retry' else 1,
+                    reachable=bool(reply.get('reachable') or reply.get('ok') or reply.get('status')))
+        if kind == 'retry':
+            item.update(first_error=previous.get('error', ''), first_latency_ms=previous.get('latency_ms'),
+                        recovered=bool(reply.get('ok')))
+            if url == SITE_FALLBACKS.get(name):
+                item['probe_host'] = urlsplit(url).hostname
+        probes[name] = item
+
+    submit_exits(EXIT_SOURCES)
+    for name, url in SITES:
+        submit(_SITE_POOL, 'site', name, url)
+    try:
+        while pending:
+            if cancelled and cancelled.is_set():
+                return {'status': 'cancelled', 'allowed': False}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                for future, item in pending.items():
+                    future.cancel()
+                    collect(*item, {'ok': False, 'error': 'Timeout', 'status': 0})
+                pending.clear()
+                break
+            done, _ = wait(pending, timeout=min(remaining, .35), return_when=FIRST_COMPLETED)
+            if not done:
+                continue
+            for future in done:
+                item = pending.pop(future)
                 try:
                     reply = future.result()
                     if not isinstance(reply, dict):
                         raise ValueError('invalid probe result')
                 except Exception as exc:
                     reply = {'ok': False, 'error': type(exc).__name__, 'status': 0}
-                responded = responded or bool(reply.get('reachable') or reply.get('ok'))
-                if kind == 'site':
-                    previous = probes.get(name, {})
-                    probes[name] = {k: v for k, v in reply.items() if k != 'body'}
-                    probes[name]['attempts'] = attempt
-                    if attempt == 2:
-                        probes[name].update(first_error=previous.get('error', ''),
-                                            first_latency_ms=previous.get('latency_ms'),
-                                            recovered=bool(reply.get('ok')))
-                        if priority == SITE_FALLBACKS.get(name):
-                            probes[name]['probe_host'] = urlsplit(priority).hostname
+                collect(*item, reply)
+            if not resolved and not any(task[0] == 'exit' for task in pending.values()):
+                if not exits and not fallback:
+                    fallback = True
+                    submit_exits(EXIT_FALLBACKS)
                 else:
-                    found = exit_result(reply)
-                    if found and priority < rank:
-                        geo, source, rank = found, name, priority
-                publish()
-
-    batch(EXIT_SOURCES, SITES)
-    if not geo:
-        batch(EXIT_FALLBACKS)
-    # The first connections may race proxy/DNS/TLS warm-up. Once this route has
-    # responded, verify only connection failures once, using the same route and
-    # at most three concurrent requests. Never rerun successful/restricted sites,
-    # IP lookups, other environments, or fall back to a direct connection.
-    retry_sites = []
-    if geo or responded:
-        for name, url in SITES:
-            reply = probes.get(name, {})
-            fallback = SITE_FALLBACKS.get(name)
-            if fallback and reply.get('error') == 'SSLError':
-                retry_sites.append((name, fallback))
-            elif transient_site_failure(reply):
-                retry_sites.append((name, url))
-    if retry_sites:
-        for name, _ in retry_sites:
-            probes[name]['retrying'] = True
-        publish()
-        time.sleep(0.25)
-        batch((), retry_sites, attempt=2)
-    connected = bool(geo) or responded
-    result = {'geo': geo, 'probes': probes, 'exit_ip': geo.get('ip', ''), 'ip_source': source,
-              'network_status': 'online' if connected else 'unreachable', 'checking_network': False,
+                    resolved = True
+                    if exits and exit_ready:
+                        ready = snapshot()
+                        status = _exit_decision(row, ready['geo'], ready['ip_conflict'])
+                        exit_ready({**ready, 'status': status, 'network_status': 'online',
+                                    'allowed': status in ('direct', 'matched', 'dynamic')})
+            # Only transient failures are retried, once, along the same route.
+            if responded and not retry_started and len(probes) == len(SITES):
+                retry_started = True
+                retry = []
+                for name, url in SITES:
+                    site = probes[name]
+                    if SITE_FALLBACKS.get(name) and site.get('error') == 'SSLError':
+                        retry.append((name, SITE_FALLBACKS[name]))
+                    elif transient_site_failure(site):
+                        retry.append((name, url))
+                if retry:
+                    for name, _ in retry:
+                        probes[name]['retrying'] = True
+                    if progress:
+                        progress(snapshot())
+                    delay = min(.25, max(0, deadline - time.monotonic()))
+                    if cancelled is not None:
+                        if cancelled.wait(delay):
+                            return {'status': 'cancelled', 'allowed': False}
+                    else:
+                        time.sleep(delay)
+                    for name, url in retry:
+                        submit(_RETRY_POOL, 'retry', name, url)
+            if progress:
+                progress(snapshot())
+    finally:
+        for future in pending:
+            future.cancel()
+    connected = bool(exits) or responded
+    result = {**snapshot(), 'network_status': 'online' if connected else 'unreachable',
+              'checking_network': False, 'checked_at': time.time(),
+              'elapsed_ms': round((time.monotonic() - started) * 1000),
               'expected_exit_ip': row.get('expected_exit_ip', '')}
-    if not geo:
-        # A website can be reachable while every IP service is blocked. Distinguish
-        # that case from all probes failing, and never fabricate an address.
+    if not exits:
         message = ('网络已连通，但出口 IP 查询服务暂不可用，请重新检测。' if connected else
                    '当前环境的网络检测未能连通，无法取得出口 IP，请检查网络后重试。')
         result.update(ip_error='ip_lookup_failed' if connected else 'network_unreachable')
         if direct:
             return {**result, 'status': 'direct', 'allowed': True, 'warning': message}
         return {**result, 'status': 'error', 'error': message, 'allowed': False}
-    if direct:
-        return {**result, 'status': 'direct', 'allowed': True}
-    expected = row.get('expected_exit_ip', '')
-    if row.get('ip_mode') == 'dynamic':
-        status = 'dynamic'
-    elif not expected:
-        status = 'unrecorded'
-    else:
-        try:
-            status = 'matched' if normalize_ip(expected) == geo['ip'] else 'mismatch'
-        except ValueError:
-            status = 'unrecorded'
-    return {**result, 'status': status, 'allowed': status in ('matched', 'dynamic')}
+    status = _exit_decision(row, result['geo'], result['ip_conflict'])
+    return {**result, 'status': status, 'allowed': status in ('direct', 'matched', 'dynamic')}
 
 
 class StartupChecks:
@@ -266,6 +396,10 @@ class StartupChecks:
         self.command = command or self._command
         self.probe = probe
         self.lock = threading.RLock()
+        self.changed = threading.Condition(self.lock)
+        # Serialize launch, approval and closure per environment. Never block
+        # unrelated status requests on Chromium IPC or filesystem I/O.
+        self.operations = [threading.RLock() for _ in range(64)]
         self.jobs = {}
         if account_store is None:
             import env_cli
@@ -311,19 +445,20 @@ class StartupChecks:
         # account, otherwise a child session could enumerate sibling accounts.
         if owner != env:
             rows = [a for a in rows if a.get('session_env_id') == env]
-        # Reuse the product's vendored icons; no third-party image requests.
-        source = Path(__file__).with_name('lan_seats') / 'lib/client.js'
-        try:
-            match = re.search(r'const PLATFORM_ICONS = (\{.*?\});', source.read_text(encoding='utf-8'), re.S)
-            icons = json.loads(match.group(1)) if match else {}
-        except (OSError, ValueError):
-            icons = {}
+        # The installed icons do not change during a service's lifetime.
+        icons = platform_icons()
         public = []
         from environment_accounts import catalog
         platforms = {p['name'].lower(): p for p in catalog()}
         for account in rows:
             item = {k: account.get(k, '') for k in
                     ('account_id', 'platform_id', 'platform', 'username', 'login', 'label', 'url', 'site')}
+            status = account.get('status')
+            item['status'] = status if status in ('user_confirmed', 'login_required',
+                                                   'verification_required', 'saved') else 'unknown'
+            recorded = account.get('status_at')
+            if isinstance(recorded, (int, float)) and 0 < recorded <= time.time() + 60:
+                item['status_at'] = recorded
             inferred = platforms.get(str(item['platform']).lower(), {})
             icon = item['platform_id'] if item['platform_id'] in icons and item['platform_id'] != 'custom' else inferred.get('id', 'custom')
             item.update(has_password=bool(account.get('has_password')),
@@ -388,7 +523,8 @@ class StartupChecks:
             return None
         with self.lock:
             parents = [(k, v) for k, v in self.jobs.items()
-                       if k[0] == owner and v['result'].get('unlocked')]
+                       if k[0] == owner and v['result'].get('unlocked') and
+                       v['result'].get('exit_ip') and not v['result'].get('ip_conflict')]
         for (parent, key), job in reversed(parents):
             try:
                 current = self.inspect(parent, key)
@@ -401,7 +537,7 @@ class StartupChecks:
                       if k not in ('unlocked', 'decision', 'auto_open_url')}
             proxy = row.get('proxy', '')
             status = 'direct' if proxy in ('', 'direct') else 'dynamic' if row.get('ip_mode') == 'dynamic' else 'matched'
-            if status == 'matched' and row.get('expected_exit_ip') != result.get('exit_ip'):
+            if status == 'matched' and _exit_decision(row, result['geo']) != 'matched':
                 if job['result'].get('decision') != 'continue_once':
                     continue
                 status = 'mismatch'
@@ -421,178 +557,275 @@ class StartupChecks:
         import env_cli
         return env_cli.send(env_cli.resolve_profile_dir(self.profile), payload, 6)
 
-    def inspect(self, env, key):
+    def inspect(self, env, key, recheck=False):
         from local_account_vault import valid_env_id
-        if not valid_env_id(env) or not isinstance(key, str) or not 24 <= len(key) <= 128:
+        if (not valid_env_id(env) or not isinstance(key, str) or
+                not re.fullmatch(r'[a-zA-Z0-9_-]{24,128}', key)):
             raise ValueError('检测入口无效，请重新启动此环境。')
-        row = self.command({'command': 'startup-check', 'action': 'inspect', 'env_id': env, 'key': key})
-        if not row.get('ok'):
-            raise ValueError(row.get('error', '检测入口已过期，请重新启动此环境。'))
+        request = {'command': 'startup-check', 'action': 'inspect', 'env_id': env, 'key': key}
+        if recheck:
+            request['recheck'] = True
+        row = self.command(request)
+        if not row.get('ok') and row.get('error') not in ('startup_check_expired', 'expired'):
+            raise OSError('浏览器暂时未响应，请稍后重试。')
+        if not row.get('ok') or row.get('env_id') != env:
+            raise ValueError('检测入口已过期，请重新启动此环境。')
         return row
 
-    def start(self, env, key, force=False):
-        row = self.inspect(env, key)
+    def _operation(self, env):
+        return self.operations[hash(str(env)) % len(self.operations)]
+
+    def _notify(self, job):
+        job['revision'] += 1
+        self.changed.notify_all()
+
+    def _discard(self, identity):
+        job = self.jobs.pop(identity, None)
+        if job:
+            job['cancelled'].set()
+            self._notify(job)
+
+    @staticmethod
+    def _state(row):
         if row.get('restarting'):
-            return {'ok': True, 'status': 'restarting'}
+            return {'ok': True, 'status': 'restarting', 'display_name': row.get('display_name')}
         if row.get('restart_required'):
-            return {'ok': True, **network_check(row)}
+            return {'ok': True, **network_check(row), 'display_name': row.get('display_name')}
+
+    def _cached(self, row, now):
+        env = row['env_id']
+        try:
+            path = self.profile / 'env-check' / f'{env}.json'
+            if path.stat().st_size > 65536:
+                return None
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            if (isinstance(saved, dict) and saved.get('check_version') == VERSION and
+                    saved.get('env_id') == env and saved.get('signature') == report_signature(row) and
+                    not saved.get('checking_network') and saved.get('unlocked') is True and
+                    0 <= now - float(saved.get('checked_at', 0)) <= 300 and
+                    saved.get('decision') in ('pass', 'continue_once', 'dynamic', 'baseline') and
+                    saved.get('status') in ('direct', 'dynamic', 'matched', 'mismatch', 'unrecorded') and
+                    isinstance(saved.get('probes'), dict) and isinstance(saved.get('geo'), dict)):
+                keys = ('status', 'geo', 'probes', 'exit_ip', 'decision', 'ip_source', 'exit_sources',
+                        'network_status', 'warning', 'ip_error', 'ip_conflict', 'checked_at', 'elapsed_ms')
+                return {**{k: saved[k] for k in keys if k in saved}, 'unlocked': True,
+                        'allowed': True, 'checking_network': False}
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
+    def start(self, env, key, force=False):
         identity = (env, key)
-        with self.lock:
-            # Expired capabilities never retain unbounded per-launch history.
+        with self._operation(env):
+            row = self.inspect(env, key)
             now = time.time()
-            self.jobs = {k: v for k, v in self.jobs.items()
-                         if now - v['created_at'] < 3600 or v['result']['status'] == 'checking'}
-            previous = self.jobs.get(identity)
-            if previous and previous['signature'] == signature(row) and (previous['result']['status'] == 'checking' or previous['result'].get('checking_network')):
-                return self.public(previous)
-            if not force and row.get('unlocked'):
-                if previous and previous['signature'] == signature(row) and previous['result'].get('unlocked'):
+            with self.lock:
+                for other, job in list(self.jobs.items()):
+                    if ((other[0] == env and other != identity) or
+                            (now - job['created_at'] >= 3600 and not job['result'].get('checking_network'))):
+                        self._discard(other)
+                state = self._state(row)
+                if state:
+                    self._discard(identity)
+                    return state
+                previous = self.jobs.get(identity)
+                if (previous and signature(row) == previous['signature'] and
+                        previous['result'].get('status') not in ('error', 'stale') and
+                        (not previous['result'].get('unlocked') or row.get('unlocked')) and
+                        (previous['result'].get('checking_network') or
+                         (not force and now - previous['created_at'] < 300))):
+                    previous['row']['display_name'] = row.get('display_name', env)
                     return self.public(previous)
-                try:
-                    saved = json.loads((self.profile / 'env-check' / f'{env}.json').read_text(encoding='utf-8'))
-                    if (saved.get('check_version') == VERSION and not saved.get('checking_network') and
-                            saved.get('decision') in ('pass', 'continue_once', 'dynamic', 'baseline')):
-                        cached = {k: saved[k] for k in ('status','geo','probes','exit_ip','decision','ip_source','network_status','warning','ip_error') if k in saved}
-                        cached.update(unlocked=True, allowed=True, expected_exit_ip=row.get('expected_exit_ip', ''))
-                        job = {'signature': signature(row), 'result': cached, 'row': row,
-                               'receipt': secrets.token_urlsafe(24), 'created_at': now}
-                        self.jobs[identity] = job
-                        return self.public(job)
-                except (OSError, ValueError):
-                    pass
-            job = {'signature': signature(row), 'result': {'status': 'checking'}, 'row': row,
-                   'receipt': secrets.token_urlsafe(24), 'created_at': time.time()}
-            self.jobs[identity] = job
-        threading.Thread(target=self._run, args=(identity, job), daemon=True, name='environment-startup-check').start()
-        return self.public(job)
+                self._discard(identity)
+            cached = self._cached(row, now) if row.get('unlocked') and not force else None
+            if not cached and row.get('unlocked') and row.get('proxy', '').strip() not in ('', 'direct'):
+                # A duplicate click while the platform checks finish must not
+                # revoke an approval with an identical check already in flight.
+                row = self.inspect(env, key, recheck=True)
+                state = self._state(row)
+                if state:
+                    return state
+            job = {'signature': signature(row), 'row': dict(row), 'revision': 1,
+                   'receipt': secrets.token_urlsafe(24), 'created_at': now, 'cancelled': threading.Event(),
+                   'result': cached or {'status': 'checking', 'checking_network': True}}
+            with self.lock:
+                self.jobs[identity] = job
+                first = self.public(job)
+            if not cached:
+                threading.Thread(target=self._run, args=(identity, job), daemon=True,
+                                 name='environment-startup-check').start()
+            return first
 
     @staticmethod
     def public(job):
         row = job['row']
-        return {'ok': True, 'env_id': row['env_id'], 'display_name': row.get('display_name', row['env_id']),
+        proxy = row.get('proxy', '').strip()
+        route = 'direct' if proxy in ('', 'direct') else 'system' if proxy == 'system' else 'proxy'
+        return {'ok': True, 'env_id': row['env_id'], 'display_name': row.get('display_name') or row['env_id'],
                 'ip_mode': row.get('ip_mode', 'static'), 'expected_exit_ip': row.get('expected_exit_ip', ''),
+                'route': route, 'sites': [name for name, _ in SITES], 'revision': job['revision'],
                 'receipt': job['receipt'], **job['result']}
 
     def _report(self, env, job):
-        atomic_json(self.profile / 'env-check' / f'{env}.json', {
-            'env_id': env, 'reported_at': time.time(), 'check_version': VERSION,
-            'ip_mode': job['row'].get('ip_mode', 'static'), **job['result']})
+        # Never persist a launch key, a destination, a proxy URL or account data.
+        with self.lock:
+            report = {k: v for k, v in job['result'].items() if k not in ('auto_open_url', 'inherited')}
+        if report.get('checking_network') or not report.get('unlocked'):
+            return
+        try:
+            atomic_json(self.profile / 'env-check' / f'{env}.json', {
+                'env_id': env, 'reported_at': time.time(), 'check_version': VERSION,
+                'signature': report_signature(job['row']),
+                'ip_mode': job['row'].get('ip_mode', 'static'), **report})
+        except OSError:
+            with self.lock:
+                job['result']['warning'] = '已放行，但本次检测记录未能保存。'
+                self._notify(job)
 
     def _run(self, identity, job):
         env, key = identity
+        cancelled = job['cancelled']
+        original = dict(job['row'])
         try:
-            proxy = job['row'].get('proxy', '').strip()
+            proxy = original.get('proxy', '').strip()
             if urlsplit(proxy).hostname == '127.0.0.1':
-                # The browser can enter this check without going through the
-                # management UI, including after a managed relay has exited.
                 from env_cli import resolve_profile_dir
                 from environment_proxy import ProxySettings
                 ProxySettings(resolve_profile_dir(self.profile)).restore([proxy])
-            inherited = self.inherited_check(env, job['row'])
-            direct = proxy in ('', 'direct')
-            if direct and not inherited:
-                # Displaying direct-network information must not add a startup
-                # gate or a static-IP risk decision to direct browsing.
-                with self.lock:
-                    job['result'] = {'status': 'direct', 'allowed': True, 'checking_network': True}
-                self.decide(env, key, 'pass', job['receipt'], navigate=False)
+
             def progress(partial):
                 with self.lock:
                     if self.jobs.get(identity) is job:
                         job['result'].update(partial, checking_network=True)
-            result = network_check(job['row'], self.probe, progress)
-            # Reuse the parent's approval only if this session independently
-            # sees the same exit. Keep the account's own probe results.
-            if inherited and result.get('exit_ip') and result['exit_ip'] == inherited.get('exit_ip'):
-                result.update(allowed=True, inherited=True, auto_open_url=inherited['auto_open_url'])
-            current = self.inspect(env, key)
-            if current.get('restart_required') or current.get('restarting') or signature(current) != job['signature']:
-                raise ValueError('环境代理或 IP 设置已改变，请重新检测。')
-            with self.lock:
-                if self.jobs.get(identity) is not job:
+                        self._notify(job)
+
+            def ready(partial):
+                if cancelled.is_set():
                     return
-                early_unlock = direct and job['result'].get('unlocked')
-                job['result'] = result
-                if early_unlock:
-                    job['result'].update(unlocked=True, decision='pass')
-                    try:
-                        self._report(env, job)
-                    except OSError:
-                        job['result']['warning'] = '检测已完成，但本次检测记录未能保存。'
-            if result.get('allowed') and not early_unlock:
-                self.decide(env, key, 'continue_once' if result['status'] == 'mismatch' else 'pass', job['receipt'], navigate=False)
+                # Child sessions still probe their own exit. Never copy a
+                # parent's approval onto another exit or an ambiguous route.
+                inherited = None
+                if partial.get('exit_ip') and not partial.get('ip_conflict'):
+                    inherited = self.inherited_check(env, original)
+                if inherited and inherited.get('exit_ip') == partial['exit_ip']:
+                    partial.update(allowed=True, inherited=True, auto_open_url=inherited['auto_open_url'])
+                with self._operation(env):
+                    if cancelled.is_set():
+                        return
+                    progress(partial)
+                    if partial.get('allowed') and not job['result'].get('unlocked'):
+                        action = 'continue_once' if partial['status'] == 'mismatch' else 'pass'
+                        self.decide(env, key, action, job['receipt'], navigate=False)
+
+            if proxy in ('', 'direct'):
+                ready({'status': 'direct', 'allowed': True})
+            result = network_check(original, self.probe, progress, exit_ready=ready, cancelled=cancelled)
+            with self._operation(env):
+                if cancelled.is_set():
+                    return
+                if result.get('allowed') and not job['result'].get('unlocked'):
+                    ready(result.copy())
+                current = self.inspect(env, key)
+                if (current.get('restart_required') or current.get('restarting') or
+                        signature(current) != job['signature'] or
+                        (job['result'].get('unlocked') and not current.get('unlocked'))):
+                    raise ValueError('环境代理或 IP 设置已改变，请重新检测。')
+                with self.lock:
+                    if self.jobs.get(identity) is not job:
+                        return
+                    result.pop('expected_exit_ip', None)
+                    job['result'].update(result)
+                    if job['result'].get('unlocked'):
+                        job['result']['allowed'] = True
+                self._report(env, job)
+                with self.lock:
+                    self._notify(job)
         except Exception as exc:
             with self.lock:
                 if self.jobs.get(identity) is job:
-                    job['result'] = {'status': 'error', 'error': str(exc)}
+                    job['result'] = {'status': 'error', 'checking_network': False,
+                                     'error': '检测服务暂时不可用，或环境设置已改变，请重新检测。'}
+                    self._notify(job)
 
-    def status(self, env, key):
-        current = self.inspect(env, key)
-        if current.get('restarting'):
-            return {'ok': True, 'status': 'restarting'}
-        if current.get('restart_required'):
-            return {'ok': True, **network_check(current)}
-        with self.lock:
-            job = self.jobs.get((env, key))
-            if not job:
-                return {'ok': True, 'status': 'idle', 'display_name': current.get('display_name', env)}
-            if signature(current) != job['signature']:
-                return {'ok': True, 'status': 'stale', 'error': '环境配置已改变，请重新检测。'}
-            return self.public(job)
+    def status(self, env, key, revision=None, receipt=''):
+        identity = (env, key)
+        if isinstance(revision, int) and isinstance(env, str) and isinstance(key, str):
+            with self.changed:
+                job = self.jobs.get(identity)
+                if (job and job['receipt'] == receipt and job['result'].get('checking_network')
+                        and job['revision'] == revision):
+                    self.changed.wait_for(lambda: job['revision'] != revision, timeout=1.5)
+        with self._operation(env):
+            current = self.inspect(env, key)
+            state = self._state(current)
+            if state:
+                return state
+            with self.lock:
+                job = self.jobs.get(identity)
+                if not job:
+                    return {'ok': True, 'status': 'idle', 'display_name': current.get('display_name', env)}
+                if (signature(current) != job['signature'] or
+                        (job['result'].get('unlocked') and not current.get('unlocked'))):
+                    self._discard(identity)
+                    return {'ok': True, 'status': 'stale', 'error': '环境配置已改变，请重新检测。'}
+                return self.public(job)
 
     def decide(self, env, key, action, receipt='', navigate=True):
-        row = self.inspect(env, key)
-        if action in ('close', 'restart'):
-            if action == 'restart' and not (row.get('restart_required') or row.get('restarting')):
-                raise ValueError('当前环境代理已生效，请重新检测。')
-            reply = self.command({'command': 'startup-check', 'env_id': env, 'key': key, 'action': action})
-            if action == 'restart' and not reply.get('ok'):
-                raise ValueError('当前内核暂不支持单独重启环境，请重启蓝豆浏览器。')
-            return reply
-        if row.get('restart_required') or row.get('restarting'):
-            raise ValueError('请完成环境重启后重新检测。')
-        with self.lock:
-            job = self.jobs.get((env, key))
-            if not job or not secrets.compare_digest(str(receipt), job['receipt']):
-                raise ValueError('检测结果已过期，请重新检测。')
-            if signature(row) != job['signature'] or time.time() - job['created_at'] > 300:
-                raise ValueError('检测结果或环境配置已改变，请重新检测。')
-            result = job['result']
-            permitted = {'matched': ('pass',), 'dynamic': ('pass',), 'direct': ('pass',),
-                         'mismatch': ('continue_once', 'dynamic'), 'unrecorded': ('baseline', 'dynamic')}
-            if action not in permitted.get(result.get('status'), ()):
-                raise ValueError('当前检测结果不允许此操作，请重试检测或关闭环境。')
+        with self._operation(env):
+            row = self.inspect(env, key)
+            if action in ('close', 'restart'):
+                if action == 'restart' and not (row.get('restart_required') or row.get('restarting')):
+                    raise ValueError('当前环境代理已生效，请重新检测。')
+                reply = self.command({'command': 'startup-check', 'env_id': env, 'key': key, 'action': action})
+                if not reply.get('ok'):
+                    raise ValueError('未能完成操作，请重新启动此环境。')
+                with self.lock:
+                    self._discard((env, key))
+                return {'ok': True}
+            if row.get('restart_required') or row.get('restarting'):
+                raise ValueError('请完成环境重启后重新检测。')
+            with self.lock:
+                job = self.jobs.get((env, key))
+                if (not job or not isinstance(receipt, str) or not receipt.isascii() or
+                        not secrets.compare_digest(receipt, job['receipt'])):
+                    raise ValueError('检测结果已过期，请重新检测。')
+                if signature(row) != job['signature'] or time.time() - job['created_at'] > 300:
+                    raise ValueError('检测结果或环境配置已改变，请重新检测。')
+                result = job['result']
+                permitted = {'matched': ('pass',), 'dynamic': ('pass',), 'direct': ('pass',),
+                             'mismatch': ('continue_once', 'dynamic'), 'unrecorded': ('baseline', 'dynamic')}
+                if (result.get('unlocked') or action not in permitted.get(result.get('status'), ()) or
+                        (action == 'baseline' and result.get('ip_conflict'))):
+                    raise ValueError('当前检测结果不允许此操作，请重新检测或关闭环境。')
             reply = self.command({'command': 'startup-check', 'env_id': env, 'key': key,
                                   'action': 'unlock', 'decision': action, 'navigate': False,
-                                  'exit_ip': result.get('exit_ip', ''),
+                                  'exit_ip': result.get('exit_ip', ''), 'ip_mode': row.get('ip_mode', 'static'),
                                   'proxy': row.get('proxy', ''), 'expected_exit_ip': row.get('expected_exit_ip', '')})
             if not reply.get('ok'):
-                raise ValueError(reply.get('error', '操作失败，请重新检测。'))
-            if action == 'dynamic':
-                job['row']['ip_mode'] = 'dynamic'
-            if action == 'baseline':
-                job['row']['expected_exit_ip'] = result['exit_ip']
-                job['result']['expected_exit_ip'] = result['exit_ip']
-            job['signature'] = signature(job['row'])
-            job['result']['unlocked'] = True
-            job['result']['decision'] = action
-            # Reports contain no proxy credentials or gate capability.
-            warning = ''
-            try:
-                self._report(env, job)
-            except OSError:
-                warning = '已放行，但本次检测记录未能保存。'
-            return {'ok': True, 'allowed': True, 'destination': row.get('destination', '') if navigate else '', 'warning': warning}
+                raise ValueError('检测结果或环境配置已改变，请重新检测。')
+            with self.lock:
+                if action == 'dynamic':
+                    job['row']['ip_mode'] = 'dynamic'
+                elif action == 'baseline':
+                    job['row']['expected_exit_ip'] = result['exit_ip']
+                job['signature'] = signature(job['row'])
+                result.update(unlocked=True, allowed=True, decision=action)
+                self._notify(job)
+            self._report(env, job)
+            return {'ok': True, 'allowed': True, 'destination': row.get('destination', '') if navigate else '',
+                    'warning': result.get('warning', '')}
 
 
 def make_server(profile, port=0, command=None, probe=probe_url, account_store=None, account_command=None):
     checks = StartupChecks(profile, command, probe, account_store, account_command)
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 12
+
         def handle(self):
             try:
                 super().handle()
-            except ConnectionError:
+            except (ConnectionError, TimeoutError):
                 pass  # A closed environment may reset an idle browser connection.
 
         def log_message(self, *args):
@@ -625,19 +858,31 @@ def make_server(profile, port=0, command=None, probe=probe_url, account_store=No
             query = parse_qs(parsed.query)
             env, key = query.get('env', [''])[0], query.get('key', [''])[0]
             try:
-                if parsed.path == '/':
+                if parsed.path in ('/check', '/'):
+                    if parsed.path == '/check':
+                        if parsed.query:
+                            return self.send({'ok': False}, 400)
+                        env = self.headers.get('X-BlueBean-Environment', '')
+                        key = self.headers.get('X-BlueBean-Check', '')
+                    # The old entry point is accepted for installations being
+                    # upgraded. New windows never put launch data in the URL.
                     checks.inspect(env, key)
-                    return self.send(Path(__file__).with_name('env_check.html').read_bytes(), html=True)
-                if parsed.path == '/status':
-                    return self.send(checks.status(env, key))
+                    page = Path(__file__).with_name('env_check.html').read_bytes()
+                    context = (f'<meta id="check-context" data-env="{escape(env, quote=True)}" '
+                               f'data-key="{escape(key, quote=True)}">').encode('ascii')
+                    return self.send(page.replace(b'<!--CHECK_CONTEXT-->', context, 1), html=True)
                 self.send({'ok': False, 'error': 'not found'}, 404)
-            except (ValueError, OSError) as exc:
+            except ValueError as exc:
                 self.send({'ok': False, 'error': str(exc)}, 409)
+            except OSError:
+                self.send({'ok': False, 'error': '检测服务暂时不可用，请刷新页面。'}, 503)
 
         def do_POST(self):
             origin = f'http://127.0.0.1:{self.server.server_port}'
             if self.headers.get('Host') != urlsplit(origin).netloc or self.headers.get('Origin') != origin:
                 return self.send({'ok': False, 'error': 'origin rejected'}, 403)
+            if self.headers.get_content_type() != 'application/json':
+                return self.send({'ok': False}, 415)
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if not 0 < length <= 8192:
@@ -648,15 +893,21 @@ def make_server(profile, port=0, command=None, probe=probe_url, account_store=No
                 env, key = data.get('env', ''), data.get('key', '')
                 if self.path == '/check':
                     return self.send(checks.start(env, key, force=data.get('force') is True))
+                if self.path == '/status':
+                    return self.send(checks.status(env, key, data.get('revision'), data.get('receipt', '')))
                 if self.path == '/decision':
                     return self.send(checks.decide(env, key, data.get('action'), data.get('receipt', '')))
                 if self.path == '/accounts':
                     return self.send(checks.accounts(env, key))
                 if self.path == '/account':
+                    if not isinstance(data.get('account_id'), str):
+                        raise ValueError('请选择当前环境的账号。')
                     return self.send(checks.account_action(env, key, data.get('action'), data.get('account_id'), data.get('field', 'password')))
                 self.send({'ok': False}, 404)
-            except (ValueError, OSError) as exc:
+            except ValueError as exc:
                 self.send({'ok': False, 'error': str(exc)}, 409)
+            except (OSError, RuntimeError):
+                self.send({'ok': False, 'error': '本地检测服务暂时不可用，请稍后重试。'}, 503)
 
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.daemon_threads = True

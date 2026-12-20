@@ -1,7 +1,7 @@
 // Private headless browser + disposable vault. Never touch the user's browser.
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
 const {spawn}=require('node:child_process');
-const {chromium,request}=require('C:/Users/Administrator/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const {chromium,request}=require(process.env.BLUEBEAN_TEST_PLAYWRIGHT||'playwright');
 const ROOT=path.resolve(__dirname,'..'),OUT=path.join(ROOT,'.work/environment-startup-check/accounts-ui');
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
@@ -13,7 +13,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
   const fixture=JSON.parse(fs.readFileSync(info,'utf8')),base='http://127.0.0.1:'+fixture.port;
   fs.mkdirSync(OUT,{recursive:true});api=await request.newContext();
   const control=async data=>(await(await api.post(base+'/__test/control',{data})).json()).counts;
-  browser=await chromium.launch({executablePath:'E:/chromium/src/out/Release-pgo/chrome.exe',headless:true,args:['--no-first-run','--disable-extensions']});
+  browser=await chromium.launch({executablePath:process.env.BLUEBEAN_TEST_CHROME||'E:/chromium/src/out/Release-pgo/chrome.exe',headless:true,args:['--no-first-run','--disable-extensions']});
   const page=await browser.newPage({viewport:{width:1280,height:960}});page.setDefaultTimeout(12000);page.on('pageerror',e=>errors.push(e.message));
   // Keep acceptance tests off the user's actual Windows clipboard.
   await page.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async value=>{window.fixtureClipboard=value;}}}));
@@ -46,7 +46,14 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
   checks.push('full wrapping login copy and aligned fixed field/button columns');
   await page.waitForFunction(()=>[...document.querySelectorAll('.account-login-copy')].every(el=>el.textContent==='复制'));
   await page.screenshot({path:path.join(OUT,'portal-desktop.png'),animations:'disabled'});
-  await page.locator('.account-panel').screenshot({path:path.join(OUT,'account-panel.png'),animations:'disabled'});
+  await page.locator('.accounts').screenshot({path:path.join(OUT,'account-panel.png'),animations:'disabled'});
+  assert.match(await first.locator('.login-state').innerText(),/上次已确认登录.*\d+:\d+/);
+  await page.locator('#account-search').fill('Instagram');
+  assert.equal(await page.locator('.account:visible').count(),1);
+  assert.match(await page.locator('.account:visible .login-state').innerText(),/需验证/);
+  await page.locator('#account-search').fill('');
+  assert.equal(await page.locator('.account:visible').count(),3);
+  checks.push('search and recorded login state independent of site connectivity');
   await first.getByRole('button',{name:'显示或隐藏 Facebook 密码'}).click();
   await first.locator('.credential-value').filter({hasText:'fixture-local-password'}).waitFor();
   await first.getByRole('button',{name:'复制 Facebook 密码',exact:true}).click();
@@ -80,7 +87,7 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
   checks.push('TOTP failure has explicit retry and recovers');
   const empty=page.locator('[data-account="'+fixture.empty_account_id+'"]');
   assert.match(await empty.innerText(),/未保存/);assert.match(await empty.innerText(),/未设置/);
-  for(const width of [800,480]){
+  for(const width of [1040,800,360,480]){
    await page.setViewportSize({width,height:960});
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'no horizontal overflow at '+width);
    await page.screenshot({path:path.join(OUT,'portal-'+width+'.png'),animations:'disabled',fullPage:true});

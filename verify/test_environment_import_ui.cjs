@@ -47,7 +47,11 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
   await page.getByRole('button',{name:'批量新建 / 导入',exact:true}).click();
   await page.locator('.lm-import-steps [aria-current=step]').first().waitFor();
   const batch=page.getByRole('region',{name:'批量新建与导入'});
-  await batch.getByLabel('名称前缀 *',{exact:true}).fill('运营-');
+  const prefix=batch.getByLabel('名称前缀（选填）',{exact:true});
+  assert.equal(await prefix.inputValue(),'');
+  assert(await batch.getByLabel('起始编号',{exact:true}).isDisabled());
+  await prefix.fill('运营-');
+  assert(await batch.getByLabel('起始编号',{exact:true}).isEnabled());
   await batch.getByLabel('新建数量（1–200）',{exact:true}).fill('3');
   for(const radio of await batch.getByRole('radio').all()){
    const rect=await radio.boundingBox();assert.ok(rect.width<=20&&rect.height<=20,'global input styles must not stretch method radio buttons');

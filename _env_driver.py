@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import json
 import os
-import os
 import shutil
 import socket
 import subprocess
@@ -35,6 +34,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 
@@ -107,7 +107,11 @@ class Cdp:
     def __init__(self, ws_url: str, open_timeout: float = 8.0):
         if ws_sync is None:
             raise RuntimeError("websockets is not installed (pip install websockets)")
+        # Repeated DOM probes stay on the local machine. Compressing every
+        # expression and reply costs more than the loopback transfer saves.
+        local = urlsplit(ws_url).hostname in ("127.0.0.1", "localhost", "::1")
         self._ws = ws_sync.connect(ws_url, open_timeout=open_timeout,
+                                   compression=None if local else "deflate",
                                    close_timeout=2, max_size=1 << 22)
         self._id = 0
         self._events = []

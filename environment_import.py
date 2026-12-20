@@ -207,7 +207,7 @@ class EnvironmentImports:
         return rows
 
     def preview(self, payload, token):
-        from env_management import definition, revision, validate_definition
+        from env_management import new_environment_code, revision, validate_definition
         kind = payload.get('kind')
         if kind not in HEADERS: raise ValueError('请选择批量操作类型')
         if payload.get('generate'):
@@ -218,13 +218,14 @@ class EnvironmentImports:
             if type(count) is not int or not 1 <= count <= LIMIT or type(start) is not int or not 0 <= start <= 999999:
                 raise ValueError(f'数量须为 1–{LIMIT}，起始编号须为 0–999999 的整数')
             prefix = g.get('prefix', '')
-            if not isinstance(prefix, str) or not prefix.strip(): raise ValueError('请填写名称前缀')
+            if not isinstance(prefix, str): raise ValueError('名称前缀格式无效')
+            prefix = prefix.strip()
             proxies = g.get('proxies', '')
             if not isinstance(proxies, str) or len(proxies.encode('utf-8')) > 1024 * 1024:
                 raise ValueError('代理列表格式无效或超过1MB')
             proxies = [p.strip() for p in proxies.splitlines() if p.strip()]
             if proxies and len(proxies) != count: raise ValueError('代理行数必须与新建数量一致；按顺序一对一分配')
-            source = [(i + 1, {'display_name': prefix.strip() + str(start + i).zfill(3),
+            source = [(i + 1, {'display_name': prefix + str(start + i).zfill(3) if prefix else '',
                        'group': g.get('group', ''), 'locale': g.get('locale', ''),
                        'start_url': g.get('start_url', ''), 'proxy': proxies[i] if proxies else 'direct'})
                       for i in range(count)]
@@ -232,7 +233,12 @@ class EnvironmentImports:
         manager = self.manager
         with manager.lock:
             internal_ids = manager.internal_session_ids()
-            current = [r for r in manager._state()['envs'] if r['env_id'] not in internal_ids]
+            rows = manager._state()['envs']
+            current = [r for r in rows if r['env_id'] not in internal_ids]
+            if kind == 'environments':
+                reserved = manager.reserved_environment_names(rows)
+                # Reserve even the last explicit CSV name before drawing the first random one.
+                reserved.update(values['display_name'].casefold() for _, values in source)
             metadata = manager._workspace().metadata() if kind == 'accounts' else {}
         by_id = {r['env_id']: r for r in current}
         by_name = {}
@@ -245,7 +251,9 @@ class EnvironmentImports:
             row = {'line': line, 'label': f'第 {line} 行', 'status': 'pending'}
             try:
                 if kind == 'environments':
-                    config = validate_definition({**values, 'env_id': 'env-' + secrets.token_hex(12),
+                    code = new_environment_code(reserved)
+                    config = validate_definition({**values, 'env_id': code,
+                                                  'display_name': values['display_name'] or code,
                                                   'fingerprint_seed': secrets.token_hex(32)})
                     key = config['display_name'].casefold()
                     if key in seen or key in known_names: raise ValueError('环境名称重复，请修改名称')

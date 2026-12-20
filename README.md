@@ -12,6 +12,10 @@
 
 当前版本为 **1.1.3**，支持 Agent 按页面调度、多标签并行、任务状态标记、可选的 DOM/无障碍/同步视觉观察，以及输入结果读回核验。卸载会保留用户数据。
 
+打开环境后可查看落地 IP、网站连通性和账号上次确认状态。在 `chrome://extensions/` 的「应用环境」中可为单个扩展选择使用范围。详见[环境检测与扩展设置](docs/environment-checks.md)。
+
+「我的环境 → 拓展插件」集中管理 DSH Skill、MCP 和浏览器扩展。可查看关联、选择一起卸载的项目，并与原生扩展页同步启停状态和应用环境。DSH 也可通过 `browser_extensions` 查询和管理扩展。详见[拓展插件使用说明](docs/environment-addons.md)。
+
 ## 从源码构建
 
 仓库不含 Chromium 内核源码。构建内核需要单独取得 Chromium 158.0.8122.0 源码和 Windows 构建工具，并按 Chromium 要求保留第三方声明。复制 `chromium-src.example.json` 为未跟踪的 `chromium-src.json`，填写本机源码路径，并把源码目录连接到仓库的 `chromium` 路径。运行 `patches/manage.ps1 -Action restore` 应用补丁，再按 Chromium 官方文档生成 Release 构建。

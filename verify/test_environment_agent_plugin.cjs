@@ -29,8 +29,10 @@ const { tmpdir } = require('node:os')
     const agent = { session: { id: 'plugin-session' } }
     const exec = (id) => ({ agent, callId: id, signal: new AbortController().signal })
     const run = (name,args,id) => registry.get(name).execute(args,exec(id))
-    assert.equal(registry.size,24);count++
+    assert.equal(registry.size,25);assert(registry.has('browser_extensions'));count++
     assert(prompt.text({agent}).replace(/\s+/g,'').includes('不能改用shell'));count++
+    writeFileSync(path.join(configHome,'.session-browser-scopes.json'),JSON.stringify({sessions:{'plugin-session':{env_ids:['assigned']}}}))
+    assert(prompt.text({agent}).includes('assigned') && prompt.text({agent}).includes('browser_extensions'))
     assert(prompt.text({agent}).includes('PAGE_CONDITION_TIMEOUT'))
     assert(prompt.text({agent}).includes('wait_for'))
     assert(registry.get('browser_task').description.includes('wait_for'));count++
@@ -38,6 +40,8 @@ const { tmpdir } = require('node:os')
     assert(registry.get('browser_task').description.includes('visual:true'))
     assert(prompt.text({agent}).includes('不猜测e0'))
     assert(prompt.text({agent}).includes('不要轮询整页'));count++
+    assert(registry.get('browser_task').description.includes('target代替id'))
+    assert(prompt.text({agent}).includes('唯一控件全名'));count++
     const visualOutput = registry.get('browser_task').output.render({}, {
       ok:true, per_page:{tab:{results:[{
         visual_status:'captured', visual:{data:'/9j/test-image',mimeType:'image/jpeg'},
@@ -59,6 +63,21 @@ const { tmpdir } = require('node:os')
     assert.deepEqual(pageTasks.map(({ session_id, task }) => [session_id, task.mode]), [
       ['plugin-session', 'parallel'], ['plugin-session', 'sequential'],
     ])
+    assert.equal(pageTasks[0].task.response_format,'compact')
+    await run('browser_task', { response_format:'full', steps:[{observe:{limit:120}}] }, 'detail')
+    assert.equal(pageTasks[2].task.response_format,'full')
+    count++
+    let requests = 0
+    global.fetch = async () => { requests++;throw new Error('connection lost') }
+    const uncertain = await run('browser_task',{steps:[{act:{id:'observed'}}]},'lost')
+    assert.equal(uncertain.outcome_unknown,true)
+    assert.equal(uncertain.error_code,'TASK_RESPONSE_LOST')
+    assert.equal(requests,1)
+    const cancelledBrowser = await registry.get('browser_task').execute({steps:[{observe:{}}]},
+      {...exec('cancelled'),signal:AbortSignal.abort()})
+    assert.equal(cancelledBrowser.action_sent,false)
+    assert.equal(requests,1)
+    count++
     global.fetch = realFetch;count++
     const catalog = await run('environment_catalog',{},'catalog')
     assert.equal(catalog.ok,true,JSON.stringify(catalog));assert.equal(catalog.tools.length,22);count++
@@ -69,6 +88,7 @@ const { tmpdir } = require('node:os')
     const list = await run('environment_list',{},'list')
     assert.equal(list.envs.length,4);count++
     let row = list.envs.find(r=>r.display_name==='Plugin create')
+    assert.match(row.env_id,/^[A-Z](?=.*[0-9])[A-Z0-9]{7}$/)
     const rejected = await run('environment_delete',{env_id:row.env_id,revision:row.revision},'denied')
     assert.equal(rejected.approval_outcome,'rejected');assert.equal(rejected.ok,false);assert.equal(asks.length,1)
     assert.equal(asks[0].agent,agent);assert.equal(asks[0].toolName,'environment_delete')
@@ -83,6 +103,10 @@ const { tmpdir } = require('node:os')
     approvalOutcome='allowed-once'
     assert.equal((await run('environment_delete',{env_id:row.env_id,revision:row.revision},'approved')).ok,true)
     assert.equal((await run('environment_list',{},'list2')).envs.length,3);count++
+    const named = await run('environment_save',{},'auto-name')
+    assert.match(named.env_id,/^[A-Z](?=.*[0-9])[A-Z0-9]{7}$/)
+    assert.equal(named.environment.display_name,named.env_id)
+    assert.equal((await run('environment_save',{},'auto-name')).env_id,named.env_id);count++
     const account=await run('environment_accounts',{env_id:'fb-008',action:'save',accounts:[{platform_id:'facebook',login:'test@example.test',password:'sensitive-plugin-secret'}]},'account')
     const aid=account.results[0].account.account_id
     const credential=await run('environment_accounts',{env_id:'fb-008',action:'credential',account_id:aid,field:'password'},'credential')

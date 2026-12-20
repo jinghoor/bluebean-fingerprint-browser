@@ -1,4 +1,4 @@
-"""Local environment management. No page activation, cookie reads or storage deletion.
+"""Local environment management without cookie reads or storage deletion.
 
 Native envs.json is owned by Chromium. All definition writes use its command
 channel; versioned management metadata is separate so native saves cannot erase it.
@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import string
 import tempfile
 import threading
 import time
@@ -41,6 +42,19 @@ class ManagementError(ValueError):
         self.reply = {'ok': False, 'error': message, 'field_errors': fields or {}, **details}
 
 
+def new_environment_code(reserved):
+    """Reserve one 8-character name/ID in a case-folded set shared by this batch."""
+    letters = string.ascii_uppercase
+    alphabet = letters + string.digits
+    for _ in range(64):
+        code = secrets.choice(letters) + ''.join(secrets.choice(alphabet) for _ in range(7))
+        key = code.casefold()
+        if key not in reserved and any(c.isdigit() for c in code):
+            reserved.add(key)
+            return code
+    raise ManagementError('暂时无法生成可用的环境编号，请重试', 503)
+
+
 def definition(row):
     return {key: str(row.get(key) or ('static' if key == 'ip_mode' else '')) for key in FIELDS}
 
@@ -56,6 +70,22 @@ def ip_key(value):
 def revision(row):
     return hashlib.sha256(json.dumps(definition(row), sort_keys=True,
                                     ensure_ascii=False).encode()).hexdigest()[:24]
+
+
+def session_owners(accounts, *, strict=False):
+    """Resolve current and retained account partitions using public metadata only."""
+    owners = {}
+    for parent, bucket in accounts.items():
+        sessions = [a.get('session_env_id') for a in bucket.get('accounts', [])]
+        sessions.extend(bucket.get('retained_sessions', []))
+        for child in sessions:
+            if not child or child == parent:
+                continue
+            if strict and (not valid_env_id(child) or not child.startswith('acct-')
+                           or child in accounts or owners.get(child, parent) != parent):
+                raise ManagementError('账号会话的归属不明确，请先检查账号配置', 409)
+            owners[child] = parent
+    return owners
 
 
 def atomic_json(path, value):
@@ -163,6 +193,7 @@ class EnvironmentManagement(WorkspaceServices):
         self._live_error = False
         self._live_generation = 0
         self._pending_proxy_tests = {}
+        self._close_previews = {}
         from environment_status import ProxyHealth
         self.proxy_health = ProxyHealth(probe or self.probe_proxy_health)
         from environment_import import EnvironmentImports
@@ -204,7 +235,8 @@ class EnvironmentManagement(WorkspaceServices):
         # live tab. The regular `list` response includes every URL/title/DevTools
         # target and is needlessly expensive for indicator refreshes.
         try:
-            runtime = self.bridge.backend.runtime_state(max_age=1)
+            fresh = isinstance(payload, dict) and payload.get('fresh') is True
+            runtime = self.bridge.backend.runtime_state(max_age=0 if fresh else 1)
             live_status = 'ready'
             known = True
             active_session = runtime.get('active', '')
@@ -214,9 +246,7 @@ class EnvironmentManagement(WorkspaceServices):
             known = False
             active_session = ''
             running_ids = set()
-        parents = {a['session_env_id']: env for env, bucket in accounts.items()
-                   for a in bucket.get('accounts', []) if a.get('session_env_id')}
-        parents.update({child: env for env, bucket in accounts.items() for child in bucket.get('retained_sessions', [])})
+        parents = session_owners(accounts)
         tracker = getattr(self.bridge, 'agent_activity', None)
         # Preserve Agent completion markers locally; a refresh must not scan all
         # live environments merely to decide which historical markers to prune.
@@ -341,6 +371,24 @@ class EnvironmentManagement(WorkspaceServices):
             raise ManagementError('环境文件格式损坏，未执行写入', 409)
         return state
 
+    def reserved_environment_names(self, rows):
+        # Removed environments can still own local data. Keep their IDs unavailable.
+        meta = self._meta()
+        used = {key.casefold() for key in meta['envs']}
+        used.update(event['env_id'].casefold() for event in meta['events']
+                    if event.get('action') == 'remove_definition' and event.get('env_id'))
+        for row in rows:
+            used.add(row['env_id'].casefold())
+            used.add((row.get('display_name') or '').strip().casefold())
+        return used
+
+    def suggest_name(self):
+        """Preview only. The caller retains the chosen ID through drafts and retries."""
+        with self.lock:
+            used = self.reserved_environment_names(self._state()['envs'])
+            code = new_environment_code(used)
+            return {'ok': True, 'env_id': code, 'display_name': code}
+
     def _proxy_node_status(self):
         from proxy_node_library import NodeImportError
         try:
@@ -363,9 +411,10 @@ class EnvironmentManagement(WorkspaceServices):
                            '浏览器暂时未响应，当前显示本地配置；连接恢复后会自动更新')
             else:
                 live_rows = {e['env_id']: e for e in live.get('envs', [])}
-            internal = self.internal_session_ids()
-            ids = [e['env_id'] for e in disk['envs'] if e['env_id'] not in internal]
             accounts_v2 = self._workspace().metadata()
+            owners = session_owners(accounts_v2)
+            internal = owners.keys() - accounts_v2.keys()
+            ids = [e['env_id'] for e in disk['envs'] if e['env_id'] not in internal]
             account_warning = ''
             try:
                 accounts = self.bridge.account_vault.summaries(ids)
@@ -376,15 +425,21 @@ class EnvironmentManagement(WorkspaceServices):
             proxy_entries = self.proxy_settings.read()
             proxy_nodes, proxy_warning = self._proxy_node_status()
             active_session = live.get('active', disk.get('active', ''))
-            active = self.session_parent(active_session)
+            active = owners.get(active_session, active_session)
             for entry in disk['envs']:
                 if entry['env_id'] in internal: continue
                 row = {**live_rows.get(entry['env_id'], {}), **definition(entry)}
+                # Management and the sidebar only need counts. Titles, URLs and
+                # target IDs stay in the bridge and never enter the catalog.
+                row['tab_count'] = len(row.pop('tabs', []) or [])
                 row.update(accounts.get(entry['env_id'], {'has_account': False}))
                 row['accounts'] = [self._workspace().public(a) for a in accounts_v2.get(entry['env_id'], {}).get('accounts', [])]
                 row['account_count'] = len(row['accounts'])
                 row['has_account'] = bool(row['accounts'])
-                row.update(meta['envs'].get(entry['env_id'], {}))
+                # Prior configurations can be much larger than the list itself.
+                # Only the dedicated history call needs those snapshots.
+                row.update({k: v for k, v in meta['envs'].get(entry['env_id'], {}).items()
+                            if k != 'versions'})
                 restart_fields = row.get('restart_pending_fields', RESTART_FIELDS)
                 restart_in_process = bool(row.get('restart_pending_pid') and
                                           row['restart_pending_pid'] == self._browser_pid())
@@ -420,25 +475,42 @@ class EnvironmentManagement(WorkspaceServices):
                     'active': active, 'envs': rows,
                     'environment_layout': meta.get('environment_layout', {}),
                     'warning': '；'.join(filter(None, (warning, proxy_warning))),
+                    'proxy_warning': proxy_warning,
                     'account_warning': account_warning, 'live_status': live_status,
                     'workspace_version':3,'platforms': __import__('environment_accounts').catalog(),
                     'capabilities': {'proxy_test': ['http', 'https','socks4','socks5'], 'proxy_auth': True,
-                                     'proxy_node_library': True,
+                                     'proxy_node_library': True, 'close_environments': True,
+                                     'group_depth': 2,
                                      'account_encryption': 'Windows DPAPI', 'cloud_sync': False}}
 
+    def resources(self, payload):
+        from environment_library import EnvironmentLibrary
+        with self.lock, self._workspace().lock:
+            return EnvironmentLibrary(self, self._state()).dispatch(payload)
+
+    def resolve_proxy_input(self, payload, original):
+        if 'proxy_route' in payload:
+            return self.proxy_settings.normalize_route(payload, original, self.proxy_nodes,
+                                                       environment_id=payload.get('env_id'))
+        if 'proxy_fields' in payload:
+            return self.proxy_settings.normalize(payload['proxy_fields'], original)
+        return None
+
     def save(self, payload):
+        if 'resources' in payload:
+            from environment_library import EnvironmentLibrary
+            with self.lock, self._workspace().lock:
+                self._meta()
+                return EnvironmentLibrary(self, self._state()).save_environment(payload)
+        return self._save_definition(payload)
+
+    def _save_definition(self, payload, *, resolved=None, preserve_proxy=True, profiles=None):
         with self.lock:
             self._meta()  # Reject unknown metadata versions before native writes.
             state = self._state()
             current = next((e for e in state['envs'] if e['env_id'] == payload.get('env_id')), None)
             original = (current or {}).get('proxy') or payload.get('proxy') or 'direct'
-            if 'proxy_route' in payload:
-                settings = self.proxy_settings.normalize_route(payload, original, self.proxy_nodes,
-                                                               environment_id=payload.get('env_id'))
-            elif 'proxy_fields' in payload:
-                settings = self.proxy_settings.normalize(payload['proxy_fields'], original)
-            else:
-                settings = None
+            settings = resolved if resolved is not None else self.resolve_proxy_input(payload, original)
             if settings is not None:
                 payload = {**payload, 'proxy': settings.get('proxy', original)}
             row = validate_definition(payload, current)
@@ -475,6 +547,16 @@ class EnvironmentManagement(WorkspaceServices):
             if settings is not None:
                 row['proxy'] = self.proxy_settings.prepare(settings)
                 changed = [key for key in FIELDS if row[key] != definition(current or {}).get(key)]
+            if (preserve_proxy and current and 'proxy' in changed and
+                    current.get('proxy') not in (None, '', 'direct', 'system')):
+                # Also retain legacy routes replaced by history, restore, or an
+                # older client. Shared profile edits handle their own rollback.
+                if profiles is None:
+                    from proxy_profiles import ProxyProfiles
+                    owners = session_owners(self._workspace().metadata(), strict=True)
+                    visible = {e['env_id']: e for e in state['envs'] if e['env_id'] not in owners}
+                    profiles = ProxyProfiles(self, visible)
+                profiles.preserve(row['env_id'])
             if changed:
                 try:
                     reply = self._send({'command': 'create', **row})
@@ -491,7 +573,8 @@ class EnvironmentManagement(WorkspaceServices):
                 self._invalidate_live()
             result = {'ok': True, 'config_saved': True, 'env_id': row['env_id'],
                       'config_changed': bool(changed),
-                      'revision': revision(persisted), 'restart_required': sorted(RESTART_FIELDS.intersection(changed)),
+                      'revision': revision(persisted),
+                      'restart_required': sorted(RESTART_FIELDS.intersection(changed)) if current else [],
                       'account_saved': account is None}
             if changed:
                 meta = self._meta()
@@ -576,8 +659,25 @@ class EnvironmentManagement(WorkspaceServices):
                 raise ManagementError('环境不存在', 404)
             if state.get('active') == row['env_id']:
                 raise ManagementError('请先切换到其他环境，再移除此环境')
+            owners = session_owners(self._workspace().metadata(), strict=True)
+            if row['env_id'] in owners:
+                raise ManagementError('不能单独移除内部账号会话', 409)
+            children = {child for child, parent in owners.items() if parent == row['env_id']}
+            if children:
+                try:
+                    live = self.bridge.backend.runtime_state(max_age=0)
+                    if live.get('ok') is False or not isinstance(live['running_envs'], list):
+                        raise ValueError()
+                except Exception as exc:
+                    raise ManagementError('暂时无法确认账号页面状态，请稍后重试', 503) from exc
+                if children.intersection(live['running_envs']):
+                    raise ManagementError('此环境还有账号页面在运行，请先关闭环境', 409)
             if payload.get('revision') != revision(row):
                 raise ManagementError('环境已更新，请刷新列表后再移除', 409)
+            if row.get('proxy') not in ('', 'direct', 'system', None):
+                from proxy_profiles import ProxyProfiles
+                visible = {e['env_id']: e for e in state['envs'] if e['env_id'] not in owners}
+                ProxyProfiles(self, visible).preserve(row['env_id'])
             backup = self.backup({'reason': 'before-remove'})
             try:
                 reply = self._send({'command': 'delete', 'env_id': row['env_id']})
@@ -603,6 +703,12 @@ class EnvironmentManagement(WorkspaceServices):
                         'created_at': time.time(), 'reason': str(payload.get('reason', 'manual'))[:80],
                         'includes': 'configuration-only',
                         'envs': [definition(e) for e in self._state()['envs'] if e['env_id'] not in internal]}
+            layout = self._meta().get('environment_layout')
+            if layout:
+                public_ids = {row['env_id'] for row in document['envs']}
+                if 'order' in layout:
+                    layout['order'] = [env for env in layout['order'] if env in public_ids]
+                document['environment_layout'] = layout
             backup_id = time.strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(4)
             path = self.backup_dir / (backup_id + '.json')
             atomic_json(path, document)
@@ -634,13 +740,43 @@ class EnvironmentManagement(WorkspaceServices):
                 raise ManagementError('备份内存在重复编号，未执行恢复')
             seen.add(row['env_id'])
             rows.append(row)
-        return rows
+        layout = self._validate_layout(document.get('environment_layout', {}))
+        if any(env not in seen for env in layout.get('order', [])):
+            raise ManagementError('备份的排序中包含未知环境')
+        return rows, layout
+
+    def _merge_restored_layout(self, current, existing, incoming, rows, restored):
+        """A partial restore can add a branch but must not rename local groups."""
+        if not incoming or not restored:
+            return existing
+        if not current and not existing and len(restored) == len(rows):
+            return incoming
+        protected = set(existing.get('groups', [])) | {row.get('group') for row in current.values()}
+        branches = {row['group'] for row in rows if row['env_id'] in restored and row['group']}
+        parents = incoming.get('group_parents', {})
+        branches.update(parents[k] for k in list(branches) if k in parents)
+        additions = [key for key in incoming.get('groups', []) if key in branches and key not in protected]
+        if not additions:
+            return existing
+        merged = copy.deepcopy(existing)
+        merged.setdefault('groups', []).extend(additions)
+        for key in additions:
+            if key in parents:
+                parent = parents[key]
+                if parent not in merged['groups']:
+                    merged['groups'].append(parent)
+                merged.setdefault('group_parents', {})[key] = parent
+            if key in incoming.get('group_labels', {}):
+                merged.setdefault('group_labels', {})[key] = incoming['group_labels'][key]
+        return self._validate_layout(merged)
 
     def restore(self, payload):
         with self.lock:
-            rows = self._backup_document(payload)
+            rows, incoming = self._backup_document(payload)
             current = {e['env_id']: e for e in self._state()['envs']}
-            digest = hashlib.sha256(json.dumps([rows, sorted((k, revision(v)) for k, v in current.items())],
+            existing_layout = self._meta().get('environment_layout', {})
+            digest = hashlib.sha256(json.dumps([rows, incoming, existing_layout,
+                                                sorted((k, revision(v)) for k, v in current.items())],
                                               sort_keys=True).encode()).hexdigest()
             changes = [{'env_id': row['env_id'], 'display_name': row['display_name'],
                         'action': 'update' if row['env_id'] in current else 'create',
@@ -657,6 +793,10 @@ class EnvironmentManagement(WorkspaceServices):
             if (not isinstance(selected, list) or not selected or
                     not all(isinstance(item, str) for item in selected) or not set(selected) <= change_ids):
                 raise ManagementError('请在预览中选择要恢复的环境')
+            selected = set(selected)
+            # Resolve conflicting labels and invalid parent chains before any
+            # native definition changes, including on a partial restore.
+            self._merge_restored_layout(current, existing_layout, incoming, rows, selected)
             before = self.backup({'reason': 'before-restore'})
             results = []
             for row in rows:
@@ -672,8 +812,12 @@ class EnvironmentManagement(WorkspaceServices):
                 except Exception:
                     results.append({'env_id': row['env_id'], 'ok': False, 'error': '恢复未确认，请检查环境详情'})
                     break
+            restored = {r['env_id'] for r in results if r['ok']}
+            updated_layout = self._merge_restored_layout(current, existing_layout, incoming, rows, restored)
+            if updated_layout != existing_layout:
+                self.save_layout(updated_layout)
             self._record('restore', results=results, backup_id=before['backup']['id'])
-            return {'ok': len(results) == len(set(selected)) and all(r['ok'] for r in results),
+            return {'ok': len(restored) == len(selected),
                     'results': results, 'before_backup': before['backup'], 'storage_preserved': True,
                     'active_preserved': True, 'restart_required': True}
 
@@ -768,6 +912,14 @@ class EnvironmentManagement(WorkspaceServices):
                 runtime_error = '环境正在运行，但当前页面暂时无法读取实时指纹'
 
         browser_runtime = (runtime or {}).get('_browser', {})
+        configured_agent = row.get('user_agent', '')
+        if not runtime and not configured_agent and row.get('ua_token'):
+            try:
+                live = self.bridge.backend.live_state(max_age=3)
+                configured_agent = next((e.get('user_agent', '') for e in live.get('envs', [])
+                                         if e.get('env_id') == env_id), '')
+            except (OSError, ValueError, RuntimeError, AttributeError, TimeoutError):
+                pass
         runtime_ua_data = (runtime or {}).get('user_agent_data') or {}
         if not isinstance(runtime_ua_data, dict):
             runtime_ua_data = {}
@@ -810,7 +962,8 @@ class EnvironmentManagement(WorkspaceServices):
                 'product': '蓝豆指纹浏览器',
                 'kernel': 'Chromium',
                 'kernel_version': kernel_version or '启动环境后读取',
-                'user_agent': (runtime or {}).get('user_agent') or browser_runtime.get('user_agent') or '启动环境后读取',
+                'user_agent': (runtime or {}).get('user_agent') or configured_agent or '启动环境后读取',
+                'ua_token': row.get('ua_token', ''),
                 'platform': runtime_platform,
                 'os': f'{os_name} ({host_platform.version()})',
                 'architecture': runtime_ua_data.get('architecture') or host_platform.machine(),
@@ -855,7 +1008,14 @@ class EnvironmentManagement(WorkspaceServices):
     def test_proxy(self, payload):
         from lan_bridge import validate_proxy_config
         proxy = validate_proxy_config(str(payload.get('proxy', '')).strip())
-        if 'proxy_route' in payload:
+        if payload.get('proxy_ref') is not None:
+            from environment_library import EnvironmentLibrary
+            with self.lock, self._workspace().lock:
+                library = EnvironmentLibrary(self, self._state())
+                target = payload.get('env_id') or payload.get('draft_env_id') or 'proxy-check'
+                settings = library.settings_for(payload['proxy_ref'], target, proxy)
+            proxy = self.proxy_settings.prepare(settings)
+        elif 'proxy_route' in payload:
             settings = self.proxy_settings.normalize_route(payload, proxy, self.proxy_nodes,
                                                            environment_id=payload.get('env_id') or payload.get('draft_env_id'))
             proxy = self.proxy_settings.prepare(settings)
@@ -875,7 +1035,7 @@ class EnvironmentManagement(WorkspaceServices):
         if proxy in ('', 'direct', 'system'):
             return {'ok': False, 'status': 'not_required', 'proxy': proxy, 'at': time.time(),
                     'error': '直连或系统代理不执行远端出口检测'}
-        if 'proxy_route' not in payload and 'proxy_fields' not in payload:
+        if 'proxy_route' not in payload and 'proxy_fields' not in payload and not payload.get('proxy_ref'):
             # A saved environment stores the local endpoint. Recreate a managed
             # listener before an explicit retest if its process has exited.
             self.proxy_settings.restore([proxy])
@@ -1087,25 +1247,190 @@ class EnvironmentManagement(WorkspaceServices):
             self._restart_environment_network(env_id, row.get('proxy', ''))
             return {'ok': True, 'message': '正在重启此环境，重启后会自动重新检测。'}
 
-    def save_layout(self, payload):
+    def _close_plan(self, ids):
+        rows = {row['env_id']: row for row in self._state()['envs']}
+        owners = session_owners(self._workspace().metadata(), strict=True)
+        if not ids <= rows.keys() or ids.intersection(owners):
+            raise ManagementError('请选择列表中的环境，无法单独关闭内部账号会话', 409)
+        sessions = ids.union(child for child, parent in owners.items() if parent in ids and child in rows)
+        tracker = getattr(self.bridge, 'agent_activity', None)
+        agents = tracker.snapshot(None) if tracker else {}
+        if (getattr(getattr(self.bridge, 'sessions', None), 'turn_started', None) or
+                any(agents.get(env, {}).get('state') == 'running' or agents.get(env, {}).get('active_count')
+                    for env in sessions)):
+            raise ManagementError('DSH 正在执行任务，请等任务结束后再关闭环境', 409)
+        try:
+            live = self.bridge.backend.live_state(max_age=0)
+            current = {item['env_id']: item for item in live['envs']}
+            if (live.get('ok') is False or len(current) != len(live['envs']) or
+                    not sessions <= current.keys()):
+                raise ValueError()
+            targets = {}
+            for env in sorted(sessions):
+                tabs = current[env]['tabs']
+                if not isinstance(tabs, list):
+                    raise ValueError()
+                for tab in tabs:
+                    key = tab['target_id']
+                    if not isinstance(key, str) or not key or key in targets:
+                        raise ValueError()
+                    targets[key] = env
+        except Exception as exc:
+            raise ManagementError('无法确认浏览器的页面归属，暂未关闭环境，请刷新后重试', 503) from exc
+        if any(current[env].get('proxy_restarting') for env in sessions):
+            raise ManagementError('环境网络正在重启，请稍后重试', 409)
+        running = set(targets.values())
+        if ids != {owners.get(env, env) for env in running}:
+            raise ManagementError('部分环境已关闭，请刷新列表后重新选择', 409)
+        # Include idle sessions as well. The native command must also reject a
+        # newly opened account tab that did not exist at confirmation time.
+        snapshot = [(env, owners.get(env, env), revision(rows[env])) for env in sorted(sessions)]
+        digest = hashlib.sha256(json.dumps([snapshot, targets], sort_keys=True).encode()).digest()
+        return digest, owners, sorted(sessions), sorted(targets), len(running - ids)
+
+    def close_environments(self, payload):
+        requested = payload.get('env_ids')
+        action = payload.get('action')
+        if (action not in ('preview', 'apply') or not isinstance(requested, list)
+                or not 1 <= len(requested) <= 5000 or not all(map(valid_env_id, requested))
+                or len(set(requested)) != len(requested)):
+            raise ManagementError('请选择要关闭的环境')
+        ids = set(requested)
+        lock = getattr(self.bridge, 'execution_lock', None)
+        if lock is not None and not lock.acquire(blocking=False):
+            raise ManagementError('浏览器正在执行操作，请稍后再关闭环境', 409)
+        try:
+            with self.lock, self._workspace().lock:
+                now = time.monotonic()
+                self._close_previews = {k: v for k, v in self._close_previews.items() if v[0] > now}
+                if action == 'apply':
+                    token = payload.get('preview_token')
+                    saved = self._close_previews.pop(token, None) if isinstance(token, str) else None
+                    if not saved:
+                        raise ManagementError('关闭确认已过期，请重新确认', 409)
+                digest, owners, sessions, targets, accounts = self._close_plan(ids)
+                counts = {'environment_count': len(ids), 'tab_count': len(targets),
+                          'account_session_count': accounts}
+                if action == 'preview':
+                    token = secrets.token_urlsafe(24)
+                    if len(self._close_previews) >= 64:
+                        self._close_previews.pop(next(iter(self._close_previews)))
+                    self._close_previews[token] = (time.monotonic() + 90, digest)
+                    return {'ok': True, 'preview_token': token, **counts}
+                if saved[1] != digest:
+                    raise ManagementError('环境或页面已变化，请重新确认关闭范围', 409)
+                try:
+                    result = self._send({'command': 'close-environments',
+                                         'env_ids': sessions, 'target_ids': targets})
+                except ManagementError:
+                    raise
+                except Exception as exc:
+                    raise ManagementError('关闭请求未得到响应，请刷新查看实际状态', 503,
+                                          outcome_unknown=True) from exc
+                finally:
+                    self._invalidate_live()
+                if not result.get('ok'):
+                    if result.get('error') == 'environment_restart_in_progress':
+                        raise ManagementError('环境网络正在重启，请稍后重试', 409)
+                    if result.get('error') == 'environment_tabs_changed':
+                        raise ManagementError('页面已变化或暂时不能关闭，请重新确认', 409)
+                    raise ManagementError('浏览器未接受关闭请求，请检查内核版本和运行状态', 503)
+                # A page can defer or cancel closing in its unload handler. Read
+                # back the lightweight native status, never replay a close.
+                deadline = time.monotonic() + 1.5
+                try:
+                    while True:
+                        status = self.bridge.backend.runtime_state(max_age=0)
+                        if status.get('ok') is False or not isinstance(status['running_envs'], list):
+                            raise ValueError()
+                        remaining = set(status['running_envs'])
+                        closed = remaining.isdisjoint(sessions) and status.get('active', '') not in sessions
+                        if closed or time.monotonic() >= deadline:
+                            break
+                        time.sleep(.08)
+                except Exception as exc:
+                    raise ManagementError('无法核实关闭结果，请刷新查看实际状态', 503,
+                                          outcome_unknown=True) from exc
+                active = status.get('active', '')
+                tracker = getattr(self.bridge, 'agent_activity', None)
+                if tracker:
+                    tracker.snapshot(remaining)
+                if not closed:
+                    raise ManagementError('仍有页面未关闭，请回到浏览器检查是否有未保存的内容', 409,
+                                          pending=True, outcome_unknown=True)
+                warning = ''
+                try:
+                    self._record('close', next(iter(ids)) if len(ids) == 1 else '', **counts)
+                except (OSError, ManagementError, ValueError):
+                    warning = '环境已关闭，但未能保存操作记录'
+                return {'ok': True, 'active': owners.get(active, active), 'active_session': active,
+                        'warning': warning, 'storage_preserved': True, **counts}
+        finally:
+            if lock is not None:
+                lock.release()
+
+    @staticmethod
+    def _validate_layout(value):
+        """Keep native group strings stable, even when an entire branch is renamed.
+
+        A legacy group containing '/' is still a single root. Only an explicit
+        parent relationship creates a second level.
+        """
         limits = {'groups': 80, 'collapsed': 80, 'order': 64}
-        if not payload or not payload.keys() <= limits.keys():
+        if not isinstance(value, dict) or value.keys() - limits.keys() - {'group_parents', 'group_labels'}:
             raise ManagementError('环境布局参数无效')
-        for key, values in payload.items():
-            if (not isinstance(values, list) or len(values) > 20000 or
-                    any(not isinstance(value, str) or len(value) > limits[key] or
-                        value != value.strip() or (not value and key != 'collapsed')
-                        for value in values)):
+
+        def valid(text, limit=80, allow_empty=False):
+            return (isinstance(text, str) and len(text) <= limit and (allow_empty or bool(text))
+                    and text == text.strip() and not re.search(r'[\x00-\x1f\x7f]', text))
+
+        layout = {}
+        for key, limit in limits.items():
+            if key not in value:
+                continue
+            entries = value[key]
+            if (not isinstance(entries, list) or len(entries) > 20000 or
+                    any(not valid(item, limit, key == 'collapsed') for item in entries)):
                 raise ManagementError('环境布局参数无效')
+            layout[key] = list(dict.fromkeys(entries))
+        groups = set(layout.get('groups', []))
+        for key in ('group_parents', 'group_labels'):
+            if key not in value:
+                continue
+            mapping = value[key]
+            if (not isinstance(mapping, dict) or not mapping.keys() <= groups or
+                    any(not valid(name) for name in mapping.values())):
+                raise ManagementError('分组名称或层级无效，请刷新后重试')
+            layout[key] = dict(mapping)
+        parents = layout.get('group_parents', {})
+        if any(parent not in groups or parent in parents for parent in parents.values()):
+            raise ManagementError('只支持一级和二级分组，请选择有效的一级分组')
+        labels = layout.get('group_labels', {})
+        names = {(parents.get(key), labels.get(key, key)) for key in groups}
+        if len(names) != len(groups):
+            raise ManagementError('同一层级下已有这个分组名称')
+        return layout
+
+    def save_layout(self, payload):
+        if not isinstance(payload, dict) or not payload:
+            raise ManagementError('环境布局参数无效')
         with self.lock:
             meta = self._meta()
-            layout = meta.setdefault('environment_layout', {})
-            layout.update({key: list(dict.fromkeys(values)) for key, values in payload.items()})
+            before = meta.get('environment_layout', {})
+            updates = dict(payload)
+            if updates.pop('expected_layout', before) != before:
+                raise ManagementError('分组或排序已变化，请刷新后再操作', 409)
+            layout = self._validate_layout({**before, **updates})
+            if 'groups' in updates:
+                removed = set(before.get('groups', [])) - set(layout['groups'])
+                if removed and any(row.get('group') in removed for row in self._state()['envs']):
+                    raise ManagementError('分组中还有环境，请先将它们移动到其他分组', 409)
+            meta['environment_layout'] = layout
             self._write_meta(meta)
             return {'ok': True, 'environment_layout': layout}
 
     def dispatch(self, action, payload):
-        methods = {'list': self.list, 'maintenance': self.maintenance,
+        methods = {'list': self.list, 'maintenance': self.maintenance, 'suggest-name': self.suggest_name,
                    'save': self.save, 'account': self.account, 'remove': self.remove,
                    'backup': self.backup, 'restore': self.restore, 'proxy-test': self.test_proxy,
                    'proxy-job': self.job,'accounts':self.account_services,'draft':self.draft,
@@ -1113,8 +1438,9 @@ class EnvironmentManagement(WorkspaceServices):
                    'proxy-attach':self.attach_proxy_test,'status':self.runtime_status,
                    'proxy-library': self.proxy_library, 'restart-environment': self.restart_environment,
                    'fingerprint': self.fingerprint, 'layout': self.save_layout,
+                   'close': self.close_environments, 'resources': self.resources,
                    'import':self.imports.dispatch}
         method = methods.get(action)
         if method is None:
             raise ManagementError('接口不存在', 404)
-        return method(payload) if action == 'status' else method() if action in ('list', 'maintenance') else method(payload)
+        return method() if action in ('list', 'maintenance', 'suggest-name') else method(payload)

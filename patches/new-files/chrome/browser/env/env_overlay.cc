@@ -48,6 +48,7 @@
 #include "url/origin.h"
 #include "media/capture/mojom/video_capture_buffer.mojom.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "net/http/http_response_headers.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkColorSpace.h"
 #include "third_party/skia/include/core/SkPath.h"
@@ -62,6 +63,8 @@
 #include "cc/paint/paint_flags.h"
 #include "ui/events/event.h"
 #include "ui/events/event_handler.h"
+#include "ui/display/display.h"
+#include "ui/display/screen.h"
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/scoped_canvas.h"
 #include "ui/gfx/font_list.h"
@@ -81,6 +84,7 @@
 #include "ui/views/view_targeter_delegate.h"
 #include "ui/views/widget/widget.h"
 #include "url/gurl.h"
+#include "url/url_constants.h"
 
 namespace env {
 
@@ -599,6 +603,64 @@ namespace {
 const char kAssistantContentsKey = 0;
 const char kAssistantAuxiliaryContentsKey = 0;
 
+// Only the product's local DSH launcher uses this route. Other overlay URLs
+// (including deep links) must retain their exact navigation semantics.
+bool IsWorkbenchLaunch(const GURL& url) {
+  return url.SchemeIs("http") && url.host() == "127.0.0.1" && url.has_port() &&
+         !url.has_username() && !url.has_password() && url.path() == "/" &&
+         url.query().starts_with("token=") && url.query().size() > 6 &&
+         url.query().find('&') == std::string_view::npos && !url.has_ref();
+}
+
+// A separate, browser-owned surface. The plugin mounts its own React root in
+// the named, same-origin blank window. There is no Browser or TabStripModel to
+// merge into an environment when the user opens the first page.
+class EnvironmentWindowView : public views::WebView {
+  METADATA_HEADER(EnvironmentWindowView, views::WebView)
+
+ public:
+  explicit EnvironmentWindowView(content::BrowserContext* context)
+      : views::WebView(context) {}
+
+  void CloseContents(content::WebContents* source) override {
+    if (GetWidget() && source == web_contents()) {
+      // Closing the widget destroys its WebContents. Leave the delegate call
+      // before destroying either object.
+      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce(&views::Widget::Close,
+                                    GetWidget()->GetWeakPtr()));
+    }
+  }
+
+  void SetContentsBounds(content::WebContents* source,
+                         const gfx::Rect& requested) override {
+    if (GetWidget() && source == web_contents() && !requested.IsEmpty()) {
+      gfx::Rect area =
+          display::Screen::Get()->GetDisplayMatching(requested).work_area();
+      gfx::Rect bounds(requested);
+      bounds.set_width(std::max(560, bounds.width()));
+      bounds.set_height(std::max(420, bounds.height()));
+      bounds.AdjustToFit(area);
+      GetWidget()->SetBounds(bounds);
+    }
+  }
+
+  void DidStartNavigation(content::NavigationHandle* handle) override {
+    // Only the opener's initial document belongs in this frameless window.
+    if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument() &&
+        handle->GetURL() != GURL(url::kAboutBlankURL)) {
+      CloseContents(web_contents());
+    }
+  }
+
+  void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override {
+    CloseContents(web_contents());
+  }
+};
+
+BEGIN_METADATA(EnvironmentWindowView)
+END_METADATA
+
 // WebView's default delegate drops window.open(). DSH preopens about:blank
 // synchronously, then navigates that SAME window after auth_init completes.
 // Retain the supplied contents, rather than reopening its initial blank URL.
@@ -610,6 +672,46 @@ class AssistantWebView : public views::WebView {
                    BrowserWindowInterface* browser,
                    base::RepeatingClosure on_open)
       : views::WebView(context), browser_(browser), on_open_(std::move(on_open)) {}
+
+  void CloseWorkspace() {
+    workspace_.reset();
+  }
+
+  void PositionWorkspace(bool enlarged) {
+    views::Widget* owner = GetWidget();
+    if (!owner || !workspace_ || workspace_->IsClosed()) {
+      return;
+    }
+    const gfx::Rect browser = owner->GetWindowBoundsInScreen();
+    const gfx::Rect work =
+        display::Screen::Get()->GetDisplayMatching(browser).work_area();
+    // Size and center in screen DIPs, including the DSH rail and dock. A
+    // partially off-screen owner should not put the close control out of reach.
+    gfx::Rect bounds = browser;
+    if (enlarged) {
+      bounds = work;
+      bounds.Inset(8);
+    } else {
+      bounds.ClampToCenteredSize(gfx::Size(
+          std::clamp(browser.width() - 112, 880, 1440),
+          std::clamp(browser.height() - 96, 560, 940)));
+    }
+    bounds.AdjustToFit(work);
+    workspace_->SetBounds(bounds);
+    workspace_->Show();
+    workspace_->Activate();
+    if (auto* contents = workspace_->GetContentsView()) {
+      contents->RequestFocus();
+    }
+  }
+
+  std::string WorkspaceGeometry() const {
+    if (!workspace_ || workspace_->IsClosed() || !GetWidget()) {
+      return " workspace=closed";
+    }
+    return " workspace=" + workspace_->GetWindowBoundsInScreen().ToString() +
+           " owner=" + GetWidget()->GetWindowBoundsInScreen().ToString();
+  }
 
   content::WebContents* AddNewContents(
       content::WebContents* source,
@@ -626,6 +728,47 @@ class AssistantWebView : public views::WebView {
         *was_blocked = true;
       }
       return nullptr;
+    }
+    // Match only the plugin window. In particular, a blank sign-in popup uses
+    // the existing separate authorization path and keeps its own WindowProxy.
+    if (source && source == web_contents() &&
+        source->GetLastCommittedURL().SchemeIs("http") &&
+        source->GetLastCommittedURL().host() == "127.0.0.1" &&
+        (target_url.is_empty() || target_url == GURL(url::kAboutBlankURL)) &&
+        new_contents->GetOpener() == source->GetPrimaryMainFrame() &&
+        new_contents->GetPrimaryMainFrame()->GetFrameName() ==
+            "BlueBeanEnvironmentWorkspace") {
+      views::Widget* owner = GetWidget();
+      if (!owner || owner->IsClosed()) {
+        if (was_blocked) {
+          *was_blocked = true;
+        }
+        return nullptr;
+      }
+      CloseWorkspace();
+      views::Widget::InitParams params(
+          views::Widget::InitParams::CLIENT_OWNS_WIDGET,
+          views::Widget::InitParams::TYPE_WINDOW_FRAMELESS);
+      params.name = "BlueBeanEnvironmentWorkspace";
+      params.SetParent(owner);
+      params.activatable = views::Widget::InitParams::Activatable::kYes;
+      params.rounded_corners = gfx::RoundedCornersF(16);
+      params.shadow_type = views::Widget::InitParams::ShadowType::kDrop;
+      workspace_ = std::make_unique<views::Widget>(std::move(params));
+      workspace_->MakeCloseSynchronous(base::BindOnce(
+          &AssistantWebView::OnWorkspaceClosed, weak_factory_.GetWeakPtr()));
+      new_contents->SetUserData(&kAssistantAuxiliaryContentsKey,
+                                std::make_unique<base::SupportsUserData::Data>());
+      auto* opened = new_contents.get();
+      auto view = std::make_unique<EnvironmentWindowView>(
+          source->GetBrowserContext());
+      view->SetOwnedWebContents(std::move(new_contents));
+      workspace_->SetContentsView(std::move(view));
+      PositionWorkspace(false);
+      if (was_blocked) {
+        *was_blocked = false;
+      }
+      return opened;
     }
     // Conversation links suppress the opener. Start their navigation directly
     // in the hosting window and use the selected environment from the start.
@@ -671,8 +814,12 @@ class AssistantWebView : public views::WebView {
   }
 
  private:
+  void OnWorkspaceClosed(views::Widget::ClosedReason) { CloseWorkspace(); }
+
   raw_ptr<BrowserWindowInterface> browser_;
   base::RepeatingClosure on_open_;
+  std::unique_ptr<views::Widget> workspace_;
+  base::WeakPtrFactory<AssistantWebView> weak_factory_{this};
 };
 
 BEGIN_METADATA(AssistantWebView)
@@ -727,9 +874,10 @@ class EnvOverlayHost : public views::View,
   void OnViewBoundsChanged(views::View* observed_view) override;
   void OnViewHierarchyWillBeDeleted(views::View* observed_view) override;
 
-  // Reapply the compositor transparency after the embedded workbench creates
-  // or replaces its renderer view during a navigation.
+  void DidStartNavigation(content::NavigationHandle* handle) override;
   void DidFinishNavigation(content::NavigationHandle* navigation_handle) override;
+  void DidFirstVisuallyNonEmptyPaint() override;
+  void PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) override;
 
   void InstallClickAway(aura::Window* event_window);
   void SetPageWindow(aura::Window* page_window) { page_window_ = page_window; }
@@ -752,15 +900,11 @@ class EnvOverlayHost : public views::View,
   // A restarted workbench has a new port and token, so an existing layer has to follow the new URL instead of
   // keeping a dead page (measured: after a workbench restart the layer showed a blank page).
   void NavigateTo(const GURL& url) {
-    if (url_ == url || !web_view_ || !web_view_->GetWebContents()) {
+    if (!url.is_valid() || (url_ == url && !load_failed_) || !web_contents()) {
       return;
     }
     url_ = url;
-    bootstrap_visible_ = true;
-    LayoutContents();
-    web_view_->GetWebContents()->GetController().LoadURL(
-        url, content::Referrer(), ui::PAGE_TRANSITION_AUTO_TOPLEVEL, std::string());
-    LOG(ERROR) << "ENVOVERLAY: navigated to " << url.spec().substr(0, 70);
+    StartWorkbench();
   }
   bool IsLayerShown() const { return web_view_ && web_view_->GetVisible() && !shrunk_; }
 
@@ -843,6 +987,9 @@ class EnvOverlayHost : public views::View,
 
   bool docked_right() const { return docked_right_; }
   bool fixed_right() const { return fixed_right_; }
+  bool ShouldHandleClickAway() const {
+    return IsLayerShown() && !fixed_right_ && FullViewportVisible();
+  }
 
   void SetShrunk(bool shrunk);
   // Clicking the page no longer hides the layer: it folds back to the session rail, and whatever is running keeps
@@ -859,6 +1006,13 @@ class EnvOverlayHost : public views::View,
 
  private:
   void LayoutContents();
+  void StartWorkbench();
+  void BeginLoading();
+  void LoadLaunchUrl();
+  void ReportSlowLoad();
+  void ShowLoadFailure();
+  void RevealPage();
+  void RetryOrReveal();
   gfx::PointF PagePointToViewPoint(const gfx::PointF& point) const {
     if (!cursor_view_ || !browser_view_) {
       return point;
@@ -898,9 +1052,9 @@ class EnvOverlayHost : public views::View,
                        int conversation_width, bool fixed_right,
                        bool docked_left,
                        bool shell_ready,
-                       bool modal_visible);
+                       std::optional<bool> modal_visible);
   bool FullViewportVisible() const {
-    return bootstrap_visible_ || modal_visible_ || !collapsed_;
+    return !loading_ && (bootstrap_visible_ || modal_visible_ || !collapsed_);
   }
 
   bool DoesIntersectRect(const views::View* target,
@@ -924,7 +1078,7 @@ class EnvOverlayHost : public views::View,
 
   raw_ptr<BrowserView> browser_view_ = nullptr;
   raw_ptr<views::View> content_area_ = nullptr;
-  raw_ptr<views::WebView> web_view_ = nullptr;
+  raw_ptr<AssistantWebView> web_view_ = nullptr;
   // BrowserView owns both siblings. Raising the cursor changes their deletion
   // order, so the cursor may already be gone when this host tears down.
   base::WeakPtr<EnvAutomationCursorView> cursor_view_;
@@ -939,6 +1093,17 @@ class EnvOverlayHost : public views::View,
   std::unique_ptr<EnvOverlayClickAway> click_away_;
   bool shrunk_ = false;
   bool collapsed_ = true;
+  // A wide renderer is required for desktop layout. Until it has real content
+  // only a native sidebar is painted and receives input.
+  bool loading_ = true;
+  bool load_failed_ = false;
+  bool slow_load_ = false;
+  bool visually_ready_ = false;
+  bool checking_home_ = false;
+  bool awaiting_commit_ = true;
+  raw_ptr<views::MdTextButton> retry_button_ = nullptr;
+  base::OneShotTimer load_timer_;
+  base::OneShotTimer paint_timer_;
   // First-run login/setup must remain visible before the normal shell mounts.
   bool bootstrap_visible_ = true;
   bool modal_visible_ = false;
@@ -954,7 +1119,7 @@ class EnvOverlayHost : public views::View,
   DockRegions dock_regions_;
   GURL url_;
   base::WeakPtrFactory<EnvOverlayHost> weak_factory_{this};
-  base::WeakPtrFactory<EnvOverlayHost> dock_regions_weak_factory_{this};
+  base::WeakPtrFactory<EnvOverlayHost> document_weak_factory_{this};
 };
 
 // A mouse press outside the layer, on the page, hides it. Registered as a pre-target handler on the browser
@@ -968,12 +1133,9 @@ class EnvOverlayClickAway : public ui::EventHandler {
     if (event->type() != ui::EventType::kMousePressed || !host_) {
       return;
     }
-    if (!host_->IsLayerShown()) {
-      return;
-    }
-    // Fixed insertion is a persistent layout mode. Page presses must remain
-    // ordinary page input and must never fold the conversation away.
-    if (host_->fixed_right()) {
+    // Ordinary page clicks must not re-collapse an already narrow sidebar,
+    // force a synchronous disk write or dismiss a pending workbench.
+    if (!host_->ShouldHandleClickAway()) {
       return;
     }
     if (host_->PressLandedOnLayer(*event)) {
@@ -1024,8 +1186,6 @@ EnvOverlayHost::EnvOverlayHost(content::BrowserContext* context,
   auto contents = content::WebContents::Create(content::WebContents::CreateParams(context));
   contents->SetUserData(&kAssistantContentsKey,
                        std::make_unique<base::SupportsUserData::Data>());
-  contents->GetController().LoadURL(url, content::Referrer(),
-                                    ui::PAGE_TRANSITION_AUTO_TOPLEVEL, std::string());
   // The normal overlay is opaque. Dock mode switches this to transparent so
   // the single WebContents can expose the browser page through its middle
   // column while keeping its own sidebar and conversation surfaces opaque.
@@ -1033,14 +1193,18 @@ EnvOverlayHost::EnvOverlayHost(content::BrowserContext* context,
   web_view_->SetOwnedWebContents(std::move(contents));
   Observe(web_view_->GetWebContents());
   url_ = url;
+  retry_button_ = AddChildView(std::make_unique<views::MdTextButton>(
+      base::BindRepeating(&EnvOverlayHost::RetryOrReveal,
+                          weak_factory_.GetWeakPtr()), u"重试"));
+  retry_button_->SetVisible(false);
 
   browser_view_->AddObserver(this);
   if (content_area_) {
     content_area_->AddObserver(this);
   }
   SetBoundsRect(ContentAreaInParent());
-  LayoutContents();
-  LOG(ERROR) << "ENVOVERLAY: attached url=" << url.spec().substr(0, 70);
+  StartWorkbench();
+  LOG(ERROR) << "ENVOVERLAY: attached";
 }
 
 EnvOverlayHost::~EnvOverlayHost() {
@@ -1091,18 +1255,151 @@ void EnvOverlayHost::OnViewHierarchyWillBeDeleted(views::View* observed_view) {
   }
 }
 
-void EnvOverlayHost::DidFinishNavigation(
-    content::NavigationHandle* navigation_handle) {
-  if (!navigation_handle || !navigation_handle->IsInPrimaryMainFrame()) {
+void EnvOverlayHost::StartWorkbench() {
+  // A running DSH normally already knows this browser. Let Chromium perform
+  // ordinary first-party navigation. Only an explicit 401 from that exact
+  // home page warrants one trip through the official sign-in URL.
+  checking_home_ = IsWorkbenchLaunch(url_);
+  if (url_.is_valid() && web_contents()) {
+    // DidStartNavigation owns the transition to the loading rail.
+    web_contents()->GetController().LoadURL(
+        checking_home_ ? url_.GetWithEmptyPath() : url_, content::Referrer(),
+        ui::PAGE_TRANSITION_AUTO_TOPLEVEL, std::string());
+  } else {
+    BeginLoading();
+  }
+}
+
+void EnvOverlayHost::BeginLoading() {
+  web_view_->CloseWorkspace();
+  document_weak_factory_.InvalidateWeakPtrs();
+  paint_timer_.Stop();
+  loading_ = true;
+  load_failed_ = slow_load_ = visually_ready_ = false;
+  awaiting_commit_ = true;
+  bootstrap_visible_ = true;
+  resizing_conversation_ = modal_visible_ = false;
+  retry_button_->SetVisible(false);
+  web_view_->SetCanProcessEventsWithinSubtree(false);
+  load_timer_.Start(FROM_HERE, base::Seconds(12), this,
+                    &EnvOverlayHost::ReportSlowLoad);
+  if (browser_view_) {
+    browser_view_->InvalidateLayout();
+  }
+  LayoutContents();
+  SchedulePaint();
+}
+
+void EnvOverlayHost::LoadLaunchUrl() {
+  if (web_contents() && browser_view_) {
+    web_contents()->GetController().LoadURL(
+        url_, content::Referrer(), ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
+        std::string());
+  }
+}
+
+void EnvOverlayHost::ReportSlowLoad() {
+  if (!loading_ || !browser_view_) {
     return;
   }
-  if (navigation_handle->HasCommitted() && !navigation_handle->IsSameDocument()) {
-    dock_regions_weak_factory_.InvalidateWeakPtrs();
-    ApplyDockRegions({});
+  slow_load_ = true;
+  retry_button_->SetText(!url_.is_valid() ? u"收起助手"
+                         : visually_ready_ ? u"显示页面" : u"重试");
+  retry_button_->SetVisible(true);
+  LayoutContents();
+  SchedulePaint();
+}
+
+void EnvOverlayHost::ShowLoadFailure() {
+  load_timer_.Stop();
+  paint_timer_.Stop();
+  checking_home_ = false;
+  visually_ready_ = false;
+  load_failed_ = true;
+  ReportSlowLoad();
+}
+
+void EnvOverlayHost::RetryOrReveal() {
+  if (visually_ready_) {
+    RevealPage();
+  } else if (url_.is_valid()) {
+    StartWorkbench();
+  } else {
+    SetOverlayVisible(false);
+  }
+}
+
+void EnvOverlayHost::RevealPage() {
+  if (!loading_ || !browser_view_ || load_failed_ || awaiting_commit_) {
+    return;
+  }
+  loading_ = false;
+  slow_load_ = false;
+  load_timer_.Stop();
+  paint_timer_.Stop();
+  retry_button_->SetVisible(false);
+  web_view_->SetCanProcessEventsWithinSubtree(true);
+  browser_view_->InvalidateLayout();
+  LayoutContents();
+  SchedulePaint();
+}
+
+void EnvOverlayHost::DidStartNavigation(content::NavigationHandle* handle) {
+  if (handle->IsInPrimaryMainFrame() && !handle->IsSameDocument()) {
+    BeginLoading();
+  }
+}
+
+void EnvOverlayHost::DidFinishNavigation(content::NavigationHandle* handle) {
+  if (!handle->IsInPrimaryMainFrame() || handle->IsSameDocument() ||
+      !handle->HasCommitted()) {
+    return;
+  }
+  document_weak_factory_.InvalidateWeakPtrs();
+  ApplyDockRegions({});
+  const auto* headers = handle->GetResponseHeaders();
+  const int status = headers ? headers->response_code() : 0;
+  const bool try_login = checking_home_ && status == 401 &&
+                         handle->GetURL() == url_.GetWithEmptyPath() &&
+                         handle->GetRedirectChain().size() == 1;
+  checking_home_ = false;
+  if (try_login) {
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&EnvOverlayHost::LoadLaunchUrl,
+                                  document_weak_factory_.GetWeakPtr()));
+    return;
+  }
+  awaiting_commit_ = false;
+  if (handle->IsErrorPage() || (status >= 400 && IsWorkbenchLaunch(url_))) {
+    ShowLoadFailure();
+    return;
   }
   SetPageBackground(docked_right_);
-  resizing_conversation_ = false;
   LayoutContents();
+}
+
+void EnvOverlayHost::DidFirstVisuallyNonEmptyPaint() {
+  if (!loading_ || awaiting_commit_ || load_failed_) {
+    return;
+  }
+  visually_ready_ = true;
+  if (slow_load_) {
+    ReportSlowLoad();
+  }
+  // Standalone pages do not run the seat plugin. Prefer its layout signal
+  // when present, otherwise expose painted content after a short grace period.
+  if (!IsWorkbenchLaunch(url_)) {
+    paint_timer_.Start(FROM_HERE, base::Milliseconds(400), this,
+                       &EnvOverlayHost::RevealPage);
+  }
+}
+
+void EnvOverlayHost::PrimaryMainFrameRenderProcessGone(
+    base::TerminationStatus status) {
+  if (browser_view_ && web_contents() && !web_contents()->IsBeingDestroyed()) {
+    BeginLoading();
+    ShowLoadFailure();
+  }
 }
 
 gfx::Rect EnvOverlayHost::ContentAreaInParent() const {
@@ -1210,6 +1507,9 @@ bool EnvOverlayHost::IsInteractivePoint(const gfx::Point& point) const {
 }
 
 bool EnvOverlayHost::IntersectsInteractiveRegion(const gfx::Rect& rect) const {
+  if (loading_) {
+    return GetLocalBounds().Intersects(rect);
+  }
   // Login and permission dialogs can cover the transparent middle. The
   // conversation divider also needs input across it during a live drag.
   if ((bootstrap_visible_ || modal_visible_ || resizing_conversation_) &&
@@ -1279,7 +1579,8 @@ void EnvOverlayHost::LayoutContents() {
           ? width_override_ : content.width() * 2 / 3 - kMargin * 2 - kColumnGap));
   const int height = std::max(1, content.height() - kMargin * 2);
   const int visible_width = FullViewportVisible() ? viewport_width
-                                                  : std::min(sidebar_width_, viewport_width);
+      : std::min(sidebar_width_, loading_ ? std::max(0, available - 200)
+                                         : viewport_width);
   // Dock mode keeps the one WebContents over the full content area. Its page
   // background is transparent and only the two DSH columns are painted, so
   // the browser page remains visible and interactive in the middle.
@@ -1291,8 +1592,14 @@ void EnvOverlayHost::LayoutContents() {
                          content.height()));
   web_view_->SetBounds(kMargin, kMargin, shrunk_ ? 2 : viewport_width,
                        shrunk_ ? 2 : height);
+  // An empty Aura clip disables clipping. Keep one pixel for the compositor
+  // while the real WebContents stays visible, wide and unthrottled.
   web_view_->holder()->SetNativeViewClipRect(
-      gfx::Rect(0, 0, shrunk_ ? 2 : host_width, shrunk_ ? 2 : height));
+      loading_ ? gfx::Rect(0, 0, 1, 1)
+               : gfx::Rect(0, 0, shrunk_ ? 2 : host_width, shrunk_ ? 2 : height));
+  if (retry_button_ && retry_button_->GetVisible()) {
+    retry_button_->SetBounds(18, 100, std::min(108, std::max(0, host_width - 36)), 32);
+  }
   web_view_->holder()->SetNativeViewCornerRadii(
       docked_right_ ? gfx::RoundedCornersF()
       : !FullViewportVisible() ? gfx::RoundedCornersF()
@@ -1314,6 +1621,23 @@ void EnvOverlayHost::OnPaint(gfx::Canvas* canvas) {
   flags.setAntiAlias(true);
   flags.setStyle(cc::PaintFlags::kFill_Style);
   flags.setColor(GetColorProvider()->GetColor(kColorToolbar));
+  if (loading_) {
+    canvas->DrawRect(gfx::RectF(GetLocalBounds()), flags);
+    const SkColor foreground = GetColorProvider()->GetColor(kColorToolbarText);
+    const gfx::FontList font;
+    flags.setColor(SkColorSetRGB(55, 125, 237));
+    canvas->DrawCircle(gfx::PointF(23, 28), 5, flags);
+    canvas->DrawStringRect(u"蓝豆助手", font.DeriveWithSizeDelta(2), foreground,
+                           gfx::Rect(38, 14, std::max(0, width() - 44), 28));
+    const auto* status = load_failed_ ? u"DSH 连接失败"
+                        : slow_load_ ? u"正在等待 DSH 响应…"
+                                     : u"正在启动 DSH…";
+    canvas->DrawStringRect(status, font, foreground,
+                           gfx::Rect(18, 49, std::max(0, width() - 24), 23));
+    canvas->DrawStringRect(u"您可以继续浏览网页", font, foreground,
+                           gfx::Rect(18, 72, std::max(0, width() - 24), 22));
+    return;
+  }
   if (docked_right_ && FullViewportVisible()) {
     // Keep the middle transparent. The DSH stylesheet supplies the card
     // surfaces and shadow inside these two native regions.
@@ -1344,6 +1668,9 @@ bool EnvOverlayHost::AllowsNativeEvent(gfx::NativeView child,
   if (!container || !(child == container || container->Contains(child))) {
     return true;
   }
+  if (loading_) {
+    return false;
+  }
   gfx::Point point(root_point);
   views::View::ConvertPointToTarget(GetWidget()->GetRootView(), this, &point);
   return IsInteractivePoint(point);
@@ -1358,7 +1685,8 @@ void EnvOverlayHost::OnDidAddMessageToConsole(
     const std::optional<std::u16string>& untrusted_stack_trace) {
   // One-way UI notifications from this embedded workbench only. No file-channel
   // race, repeated HTTP poll, navigation, or script execution in the renderer.
-  if (!web_contents() || source_frame != web_contents()->GetPrimaryMainFrame() ||
+  if (awaiting_commit_ || load_failed_ || !browser_view_ || !web_contents() ||
+      source_frame != web_contents()->GetPrimaryMainFrame() ||
       source_frame->GetLastCommittedOrigin() != url::Origin::Create(url_)) {
     return;
   }
@@ -1374,6 +1702,11 @@ void EnvOverlayHost::OnDidAddMessageToConsole(
   }
   const auto& value = parsed->GetDict();
   const std::string* action = value.FindString("action");
+  if (action && (*action == "workspace-center" ||
+                 *action == "workspace-enlarge")) {
+    web_view_->PositionWorkspace(*action == "workspace-enlarge");
+    return;
+  }
   if (action && *action == "dock-regions") {
     const int width = value.FindInt("viewport_width").value_or(0);
     const int height = value.FindInt("viewport_height").value_or(0);
@@ -1400,7 +1733,7 @@ void EnvOverlayHost::OnDidAddMessageToConsole(
     }
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&EnvOverlayHost::ApplyDockRegions,
-                                  dock_regions_weak_factory_.GetWeakPtr(),
+                                  document_weak_factory_.GetWeakPtr(),
                                   regions));
     return;
   }
@@ -1418,11 +1751,11 @@ void EnvOverlayHost::OnDidAddMessageToConsole(
   const bool docked_left = value.FindBool("docked_left").value_or(false);
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(&EnvOverlayHost::ApplyPageAction,
-                               weak_factory_.GetWeakPtr(), *action,
+                               document_weak_factory_.GetWeakPtr(), *action,
                                sidebar_width, conversation_width,
                                fixed_right, docked_left,
                                value.FindBool("shell_ready").value_or(false),
-                               value.FindBool("modal_visible").value_or(false)));
+                               value.FindBool("modal_visible")));
 }
 
 void EnvOverlayHost::ApplyDockRegions(DockRegions regions) {
@@ -1444,7 +1777,10 @@ void EnvOverlayHost::ApplyPageAction(std::string action, int sidebar_width,
                                      int conversation_width, bool fixed_right,
                                      bool docked_left,
                                      bool shell_ready,
-                                     bool modal_visible) {
+                                     std::optional<bool> modal_visible) {
+  if (!browser_view_) {
+    return;
+  }
   if (action == "dock-resize" || action == "dock-resize-start" ||
       action == "dock-resize-end") {
     if (action == "dock-resize-end") {
@@ -1461,12 +1797,19 @@ void EnvOverlayHost::ApplyPageAction(std::string action, int sidebar_width,
   if (shell_ready) {
     bootstrap_visible_ = false;
   }
-  modal_visible_ = modal_visible;
+  // Layout-only messages do not carry modal state. A dock update arriving
+  // after the login dialog mounts must not clip it or reopen a hidden host.
+  if (modal_visible.has_value()) {
+    modal_visible_ = *modal_visible;
+  }
   // DSH's own collapsed sidebar is 56 DIP; both sidebar states reserve space.
   if (sidebar_width >= 32 && sidebar_width <= 480 &&
       sidebar_width_ != sidebar_width) {
     sidebar_width_ = sidebar_width;
     browser_view_->InvalidateLayout();
+  }
+  if (shell_ready || modal_visible_) {
+    RevealPage();
   }
   if (action == "collapse") {
     CollapseToRail();
@@ -1474,10 +1817,8 @@ void EnvOverlayHost::ApplyPageAction(std::string action, int sidebar_width,
     ExpandFromRail();
   } else if (action == "dock" || action == "dock-mode") {
     SetDocked(true, conversation_width, fixed_right, docked_left);
-    SetOverlayVisible(true);
   } else if (action == "undock") {
     SetDocked(false, conversation_width, false);
-    SetOverlayVisible(true);
   } else {
     LayoutContents();
     SchedulePaint();
@@ -1533,6 +1874,10 @@ void EnvOverlayHost::WriteLayerStateFile() {
 
 void EnvOverlayHost::CollapseToRail() {
   resizing_conversation_ = false;
+  if (loading_) {
+    collapsed_ = true;
+    return;
+  }
   if (bootstrap_visible_ || modal_visible_) {
     // A modal must remain fully visible when shown, but may not trap the
     // browser. Hide the whole host without cancelling/reloading its dialog.
@@ -1540,7 +1885,6 @@ void EnvOverlayHost::CollapseToRail() {
     return;
   }
   collapsed_ = true;
-  WriteLayerStateFile();
   LayoutContents();               // the clip changes here, in the same frame as the click
   SchedulePaint();
   SetOverlayVisible(true);                // stays on screen: the sidebar must stay visible
@@ -1549,7 +1893,6 @@ void EnvOverlayHost::CollapseToRail() {
 
 void EnvOverlayHost::ExpandFromRail() {
   collapsed_ = false;
-  WriteLayerStateFile();
   LayoutContents();
   SchedulePaint();
   SetOverlayVisible(true);
@@ -1618,12 +1961,16 @@ std::string EnvOverlayHost::Describe() const {
                      " visible=" + base::NumberToString(GetVisible() ? 1 : 0) +
                      " layer=" + base::NumberToString(IsLayerShown() ? 1 : 0) +
                      " collapsed=" + base::NumberToString(collapsed_ ? 1 : 0) +
+                     " loading=" + base::NumberToString(loading_ ? 1 : 0) +
+                     " load_failed=" + base::NumberToString(load_failed_ ? 1 : 0) +
+                     " slow_load=" + base::NumberToString(slow_load_ ? 1 : 0) +
                      " bootstrap=" + base::NumberToString(bootstrap_visible_ ? 1 : 0) +
                      " modal=" + base::NumberToString(modal_visible_ ? 1 : 0);
   text += " docked_right=" + base::NumberToString(docked_right_ ? 1 : 0) +
           " fixed_right=" + base::NumberToString(fixed_right_ ? 1 : 0) +
           " conversation_width=" + base::NumberToString(conversation_width_);
   if (web_view_) {
+    text += web_view_->WorkspaceGeometry();
     text += " webview=" + web_view_->bounds().ToString();
     text += " card=" + VisibleCardBounds().ToString();
     text += " native_clip=" + web_view_->holder()->GetNativeViewClipRect().ToString();
@@ -1725,6 +2072,9 @@ bool ShowOverlay(BrowserWindowInterface* window, const GURL& url, std::string* e
   }
   if (EnvOverlayHost* existing = Find(window)) {
     existing->NavigateTo(url);
+    if (existing->IsShrunk()) {
+      existing->SetShrunk(false);
+    }
     existing->SetOverlayVisible(true);
     LOG(ERROR) << "ENVOVERLAY: reused existing host " << existing->Describe();
     return true;

@@ -33,6 +33,8 @@ class StartupTests(unittest.TestCase):
         self.commands.append(copy.deepcopy(payload))
         if payload.get('key') != KEY or payload.get('env_id') != 'test-env':
             return {'ok': False, 'error': 'expired'}
+        if payload.get('recheck'):
+            self.row['unlocked'] = False
         if payload['action'] == 'unlock':
             self.row['unlocked'] = True
             if payload['decision'] == 'dynamic':
@@ -441,7 +443,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(first['receipt'], second['receipt'])
         released.set()
         deadline = time.monotonic() + 3
-        while time.monotonic() < deadline and not self.checks.status('test-env', KEY).get('unlocked'):
+        while time.monotonic() < deadline and self.checks.status('test-env', KEY).get('checking_network'):
             time.sleep(.01)
         self.assertEqual(len(self.calls), PROBE_COUNT)
 
@@ -470,6 +472,256 @@ class StartupTests(unittest.TestCase):
             self.assertIn('text/javascript', response.getheader('Content-Type'))
             connection.close()
         finally:
+            server.shutdown();server.server_close();thread.join()
+
+    def test_ip_metadata_is_parsed_and_never_mixed_between_exits(self):
+        def probe(proxy, url):
+            if url == EXIT_SOURCES[0][1]:
+                data = {'ip':'203.0.113.1', 'org':'AS64500 Example Network',
+                        'loc':'37.7749,-122.4194', 'postal':'94103', 'timezone':'America/Los_Angeles'}
+                return {'ok':True, 'body':json.dumps(data), 'latency_ms':26}
+            return {'ok':True, 'body':'当前IP：203.0.113.2 来自于：中国 江苏 南京 电信'}
+        result = network_check(self.row, probe)
+        self.assertEqual(result['geo']['asn'], 'AS64500')
+        self.assertEqual(result['geo']['provider'], 'Example Network')
+        self.assertEqual(result['geo']['longitude'], -122.4194)
+        self.assertNotIn('country', result['geo'])
+        self.assertTrue(result['ip_conflict'])
+        self.assertEqual(result['status'], 'mismatch')
+        self.assertFalse(result['allowed'])
+        self.assertEqual(len(result['exit_sources']), 2)
+
+    def test_matching_sources_fill_missing_fields_only(self):
+        def probe(proxy, url):
+            if url == EXIT_SOURCES[0][1]:
+                return {'ok':True, 'body':'{"ip":"203.0.113.1","org":"AS64500 Example","loc":"91,20"}'}
+            return {'ok':True, 'body':'当前IP：203.0.113.1 来自于：中国 江苏 南京 电信'}
+        result = network_check(self.row, probe)
+        self.assertEqual(result['geo']['region'], '江苏')
+        self.assertEqual(result['geo']['city'], '南京')
+        self.assertEqual(result['geo']['org'], 'AS64500 Example')
+        self.assertNotIn('latitude', result['geo'])
+        self.assertFalse(result['ip_conflict'])
+        self.assertTrue(result['allowed'])
+
+    def test_dual_stack_compares_the_family_of_the_saved_address(self):
+        addresses = ['2001:db8::1', '203.0.113.1']
+        for index in range(2):
+            def probe(proxy, url):
+                return {'ok':True, 'body':addresses[0 if url == EXIT_SOURCES[0][1] else 1]}
+            result = network_check({**self.row,'expected_exit_ip':addresses[index]}, probe)
+            self.assertFalse(result['ip_conflict'])
+            self.assertEqual(result['exit_ip'], addresses[index])
+            self.assertTrue(result['allowed'])
+
+    def test_ip_result_rejects_local_or_malformed_addresses(self):
+        for ip in ['::', '127.0.0.1', '::1', 'fe80::1', '2001:db8::1%3', 'ff02::1',
+                   '0.0.0.0', '255.255.255.256', '::ffff:127.0.0.1', '::ffff:10.0.0.1',
+                   'fd01::1', '192.168.0.1', '172.16.0.2', '100.64.0.1', '255.255.255.255']:
+            self.assertIsNone(exit_result({'ok':True,'body':json.dumps({'ip':ip})}), ip)
+
+    def test_mapped_ipv4_is_compared_to_the_same_exit_without_a_false_conflict(self):
+        def probe(proxy, url):
+            return {'ok': True, 'body': ('::ffff:' if url == EXIT_SOURCES[0][1] else '') + '203.0.113.1'}
+        result = network_check(self.row, probe)
+        self.assertEqual(result['exit_ip'], '203.0.113.1')
+        self.assertEqual(result['geo']['version'], 4)
+        self.assertTrue(result['allowed'])
+        self.assertFalse(result['ip_conflict'])
+
+    def test_only_exit_queries_read_bodies_and_all_responses_are_closed(self):
+        from unittest.mock import MagicMock, patch
+        from env_startup_check import probe_url
+        session = MagicMock()
+        session.__enter__.return_value = session
+        response = session.get.return_value
+        response.status_code = 403
+        response.iter_content.side_effect = TimeoutError
+        with patch('requests.Session', return_value=session):
+            site = probe_url('direct', SITES[0][1])
+            self.assertTrue(site['reachable'])
+            self.assertEqual(site['status'], 403)
+            response.iter_content.assert_not_called()
+            response.close.assert_called_once()
+            response.status_code = 200
+            failed = probe_url('direct', EXIT_SOURCES[0][1])
+            self.assertFalse(failed['ok'])
+            self.assertEqual(response.close.call_count, 2)
+            response.iter_content.side_effect = None
+            response.iter_content.return_value = [b'203.0.113.1']
+            self.assertEqual(probe_url('direct', EXIT_SOURCES[0][1])['body'], '203.0.113.1')
+            self.assertEqual(response.close.call_count, 3)
+
+    def test_blocked_site_does_not_delay_exit_approval_or_trigger_second_job(self):
+        release = threading.Event()
+        def probe(proxy, url):
+            if url == SITES[0][1]:
+                release.wait(2)
+            return self.probe(proxy, url)
+        self.checks.probe = probe
+        first = self.checks.start('test-env', KEY)
+        try:
+            deadline = time.monotonic() + 1
+            while not self.row.get('unlocked') and time.monotonic() < deadline:
+                time.sleep(.01)
+            state = self.checks.status('test-env', KEY)
+            self.assertTrue(state['unlocked'])
+            self.assertTrue(state['checking_network'])
+            again = self.checks.start('test-env', KEY, force=True)
+            self.assertEqual(first['receipt'], again['receipt'])
+            self.assertFalse(any(c.get('recheck') for c in self.commands))
+        finally:
+            release.set()
+        self.assertTrue(self.start()['unlocked'])
+        self.assertEqual(len(self.calls), PROBE_COUNT)
+        self.assertEqual(sum(c['action']=='unlock' for c in self.commands),1)
+
+    def test_manual_choice_while_sites_are_busy_is_preserved(self):
+        self.row['expected_exit_ip'] = ''
+        release = threading.Event()
+        def probe(proxy, url):
+            if url == SITES[0][1]:
+                release.wait(2)
+            return self.probe(proxy, url)
+        self.checks.probe = probe
+        first = self.checks.start('test-env', KEY)
+        try:
+            deadline = time.monotonic()+1
+            while time.monotonic() < deadline:
+                if self.checks.status('test-env', KEY)['status']=='unrecorded':
+                    break
+                time.sleep(.01)
+            self.checks.decide('test-env', KEY, 'baseline', first['receipt'])
+            with self.assertRaises(ValueError):
+                self.checks.decide('test-env', KEY, 'dynamic', first['receipt'])
+        finally:
+            release.set()
+        result = self.start()
+        self.assertEqual(result['decision'], 'baseline')
+        self.assertEqual(result['expected_exit_ip'], result['exit_ip'])
+        self.assertTrue(result['unlocked'])
+        self.assertTrue(result['allowed'])
+        self.assertEqual(sum(c['action']=='unlock' for c in self.commands),1)
+
+    def test_closing_cancels_late_results(self):
+        entered, release = threading.Event(), threading.Event()
+        def slow(proxy, url):
+            entered.set()
+            release.wait(2)
+            return self.probe(proxy,url)
+        self.checks.probe = slow
+        self.checks.start('test-env',KEY)
+        self.assertTrue(entered.wait(1))
+        job = self.checks.jobs[('test-env',KEY)]
+        try:
+            self.checks.decide('test-env',KEY,'close')
+            self.assertTrue(job['cancelled'].is_set())
+        finally:
+            release.set()
+        time.sleep(.1)
+        self.assertNotIn(('test-env',KEY),self.checks.jobs)
+        self.assertFalse(self.row.get('unlocked'))
+        self.assertFalse(any(c['action']=='unlock' for c in self.commands))
+
+    def test_force_revokes_previous_approval_and_old_receipt(self):
+        first = self.start()
+        def changed(proxy,url):
+            return {'ok':True,'body':'203.0.113.4'}
+        self.checks.probe = changed
+        row = self.checks.start('test-env',KEY,force=True)
+        self.assertTrue(any(c.get('recheck') for c in self.commands))
+        self.assertFalse(self.row['unlocked'])
+        self.assertNotEqual(first['receipt'],row['receipt'])
+        current = self.start()
+        self.assertEqual(current['status'],'mismatch')
+        with self.assertRaises(ValueError):
+            self.checks.decide('test-env',KEY,'continue_once',first['receipt'])
+        self.assertFalse(self.row['unlocked'])
+
+    def test_stored_report_is_bound_to_live_approval_and_network_settings(self):
+        self.start()
+        path = Path(self.temp.name)/'env-check/test-env.json'
+        content = path.read_text('utf8')
+        self.assertNotIn(self.row['proxy'], content)
+        self.assertNotIn(KEY, content)
+        saved=json.loads(content)
+        self.assertNotIn('receipt',saved)
+        self.assertNotIn('auto_open_url',saved)
+        self.row['expected_exit_ip']='203.0.113.99'
+        self.checks=StartupChecks(self.temp.name,self.command,self.probe)
+        self.assertEqual(self.start()['status'],'mismatch')
+        self.assertFalse(self.row.get('unlocked'))
+        self.assertEqual(len(self.calls),PROBE_COUNT*2)
+        self.row['expected_exit_ip']='203.0.113.1'
+        self.row['unlocked']=False
+        self.checks=StartupChecks(self.temp.name,self.command,self.probe)
+        self.assertTrue(self.start()['unlocked'])
+        self.assertEqual(len(self.calls),PROBE_COUNT*3)
+
+    def test_conflicting_new_route_cannot_be_saved_as_a_baseline(self):
+        self.row['expected_exit_ip']=''
+        self.checks.probe=lambda p,u:{'ok':True,'body':'203.0.113.1' if u==EXIT_SOURCES[0][1] else '203.0.113.2'}
+        row = self.start()
+        self.assertTrue(row['ip_conflict'])
+        with self.assertRaises(ValueError):
+            self.checks.decide('test-env',KEY,'baseline',row['receipt'])
+        self.assertFalse(self.row.get('unlocked'))
+
+    def test_deadline_cancels_slow_responses_without_fabricating_a_success(self):
+        from unittest.mock import patch
+        release=threading.Event()
+        def probe(proxy,url):
+            release.wait(2)
+            return self.probe(proxy,url)
+        try:
+            start=time.monotonic()
+            with patch('env_startup_check.CHECK_BUDGET',.1):
+                row=network_check(self.row,probe)
+            self.assertLess(time.monotonic()-start,.8)
+            self.assertFalse(row['allowed'])
+            self.assertEqual(row['status'],'error')
+            self.assertFalse(row['checking_network'])
+            self.assertTrue(all(site.get('error')=='Timeout' for site in row['probes'].values()))
+        finally:
+            release.set()
+
+    def test_short_http_entry_requires_valid_native_headers_and_same_origin_for_status(self):
+        server=make_server(self.temp.name,command=self.command,probe=self.probe)
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        conn=http.client.HTTPConnection('127.0.0.1',server.server_port)
+        headers={'X-BlueBean-Environment':'test-env','X-BlueBean-Check':KEY}
+        post={'Content-Type':'application/json','Origin':f'http://127.0.0.1:{server.server_port}'}
+        try:
+            for path,request_headers,code in (
+                ('/check',{},409),('/check?env=test-env&key='+KEY,headers,400),
+                ('/check',{**headers,'X-BlueBean-Check':'z'*32},409),('/check',headers,200)):
+                conn.request('GET',path,headers=request_headers)
+                response=conn.getresponse()
+                body=response.read()
+                self.assertEqual(response.status,code)
+                if code==200:
+                    self.assertIn(b'data-env="test-env"',body)
+                    self.assertEqual(response.getheader('Referrer-Policy'),'no-referrer')
+                    self.assertEqual(response.getheader('Cache-Control'),'no-store')
+                else:
+                    self.assertNotIn(KEY.encode(),body)
+            payload=json.dumps({'env':'test-env','key':KEY})
+            conn.request('GET','/status?env=test-env&key='+KEY)
+            resp=conn.getresponse();resp.read()
+            self.assertEqual(resp.status,404)
+            conn.request('POST','/status',payload,headers={**post,'Origin':'https://foreign.invalid'})
+            resp=conn.getresponse();resp.read()
+            self.assertEqual(resp.status,403)
+            conn.request('POST','/status',payload,headers=post)
+            resp=conn.getresponse();body=resp.read()
+            self.assertEqual(resp.status,200)
+            self.assertNotIn(KEY.encode(),body)
+            conn.request('POST','/status',json.dumps({'env':[],'key':{},'revision':1}),headers=post)
+            resp=conn.getresponse();resp.read()
+            self.assertEqual(resp.status,409)
+        finally:
+            conn.close()
             server.shutdown();server.server_close();thread.join()
 
     def test_ip_mode_validation_and_legacy_default(self):

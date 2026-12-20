@@ -43,6 +43,9 @@ class ImportTests(unittest.TestCase):
         j = self.preview(generate={'prefix': '运营-', 'start': 20, 'count': 6})
         self.assertEqual(self.bridge.backend.env_state(), self.baseline)
         raw = self.service.jobs[j['id']]['rows']
+        self.assertEqual([r['label'] for r in raw], ['运营-' + str(i).zfill(3) for i in range(20, 26)])
+        for row in raw:
+            self.assertRegex(row['env_id'], r'^[A-Z](?=.*[0-9])[A-Z0-9]{7}$')
         self.assertEqual(len({r['config']['env_id'] for r in raw}), 6)
         self.assertEqual(len({r['config']['fingerprint_seed'] for r in raw}), 6)
         self.assertTrue(all(len(r['config']['fingerprint_seed']) == 64 for r in raw))
@@ -54,6 +57,33 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(self.apply(j)['done'], 6)
         self.assertEqual(self.bridge.backend.env_state(), state)
         self.assertEqual(self.m.dispatch('import', {'job_id': j['id']})['job']['status'], 'complete')
+
+    def test_random_batch_reserved_once_and_preserved_across_reload_and_apply(self):
+        job = self.preview(generate={'count': 200})
+        names = [r['label'] for r in job['rows']]
+        self.assertEqual(len(set(names)), 200)
+        self.assertEqual(names, [r['env_id'] for r in job['rows']])
+        for name in names:
+            self.assertRegex(name, r'^[A-Z](?=.*[0-9])[A-Z0-9]{7}$')
+        reloaded = EnvironmentImports(self.m)
+        self.assertEqual(reloaded.dispatch({'action': 'preview', 'request_id': job['id']})['job']['rows'],
+                         job['rows'])
+        self.assertEqual(self.bridge.backend.env_state(), self.baseline)
+        small = self.preview(generate={'count': 4, 'prefix': '  '})
+        self.assertEqual(self.apply(small)['done'], 4)
+        self.assertEqual([r['display_name'] for r in self.bridge.backend.env_state()['envs'][3:]],
+                         [r['env_id'] for r in small['rows']])
+
+    def test_csv_blank_names_skip_later_explicit_names_and_batch_collisions(self):
+        draws = 'KEEP0001' 'FREE0002' 'FREE0002' 'FREE0003' 'FREE0004'
+        with patch('env_management.secrets.choice', side_effect=draws):
+            job = self.preview(text='环境名称,分组\n,第一组\n ,第二组\nkeep0001,第三组\n')
+        self.assertEqual(job['invalid'], 0)
+        self.assertEqual([r['env_id'] for r in job['rows']], ['FREE0002', 'FREE0003', 'FREE0004'])
+        names = ['FREE0002', 'FREE0003', 'keep0001']
+        self.assertEqual([r['label'] for r in job['rows']], names)
+        self.assertEqual(self.apply(job)['done'], 3)
+        self.assertEqual([r['display_name'] for r in self.bridge.backend.env_state()['envs'][3:]], names)
 
     def test_csv_tsv_bom_quotes_and_validation(self):
         j = self.preview(text='\ufeff环境名称,分组,代理\n"运营,甲",销售,direct\n运营乙,销售,system\n')

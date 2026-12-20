@@ -61,7 +61,18 @@ def atomic_text(path: Path, value: str) -> None:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(value)
-        os.replace(temporary, path)
+        # A Windows reader can briefly open the old file without delete sharing.
+        # Retry only the rename, keeping the old file intact until it succeeds.
+        delays = iter((.015, .035, .075, .15))
+        while True:
+            try:
+                os.replace(temporary, path)
+                break
+            except OSError as exc:
+                delay = next(delays, None)
+                if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
     finally:
         temporary.unlink(missing_ok=True)
 

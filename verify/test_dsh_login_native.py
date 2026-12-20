@@ -29,8 +29,14 @@ PROFILE = OUT / 'Profile'
 source = (ROOT / 'lan_seats/lib/client.js').read_text(encoding='utf-8')
 handler = source[source.index('    function installOverlayHost(ctx) {'):source.index('    function apply(ctx) {')]
 # Read the installed vendor implementation unchanged; never patch DSH's auth code.
-vendor = (ROOT / '.work/dsh-asar/dsh-client-ui-settings-account/lib_client.js').read_text(encoding='utf-8')
-login_class = vendor[vendor.index('var BrowserLogin = class {'):vendor.index('\n\t\t//#endregion', vendor.index('var BrowserLogin = class {'))]
+vendor = Path(os.environ.get('BLUEBEAN_AUTH_TEST_CLIENT',
+    ROOT / '.work/dsh-asar/dsh-client-ui-settings-account/lib_client.js')).read_text(encoding='utf-8')
+# DSH 0.3 ships a minified account bundle, earlier builds used region markers.
+start = re.search(r'var BrowserLogin\s*=\s*class\s*\{', vendor)
+assert start, "Missing vendor BrowserLogin"
+end = re.search(r'\n\s*//#endregion|;var SignInDialog_module_css_default\s*=', vendor[start.end():])
+assert end, "Unrecognized vendor BrowserLogin boundary"
+login_class = vendor[start.start():start.end()+end.start()] + ';'
 fixture = ("""<!doctype html><html><head><meta charset="utf-8"><style>
 body{margin:0}.shell{display:flex;height:100vh}.mP3x-q_sidebarCol{width:280px;flex-shrink:0;background:#eff4ff}
 .mP3x-q_centerCol{flex:1;background:#fff;padding:20px}button{margin:12px;padding:12px}
@@ -230,6 +236,14 @@ try:
         report['checks'].append('login_window_automatically_reveals_authorization_without_overlay')
         assert evaluate(popup, 'document.body.textContent.includes("Authorization")')
         report['checks'].append('authorization_bypasses_environment_startup_gate_in_own_context')
+        if report['empty_environment_catalog']:
+            assert env_cli.send(PROFILE / 'Default', {'command':'list'}, 5).get('envs') == []
+            command(command='create', env_id='first-env', proxy='direct', start_url=base+'/page')
+            command(command='activate', env_id='first-env')
+            assert any(t.get('id') == popup['id'] and t.get('url') == base+'/authorize?attempt=1'
+                       for t in targets()), 'first environment closed the DSH sign-in window'
+            assert evaluate(panel, '!!browser.popup && !browser.popup.closed')
+            report['checks'].append('first_environment_keeps_pending_authorization_alive')
         command(command='overlay', on=True)
         wait(lambda: 'modal=1' in geometry() and 'layer=1' in geometry())
         command(command='overlay', mode='rail')

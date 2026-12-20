@@ -103,11 +103,11 @@
         "properties": {
           "env_id": {
             "type": "string",
-            "description": "环境编号；新建时可省略，自动生成独立编号"
+            "description": "环境编号，新建时默认随机生成 8 位大写字母和数字，首位是字母"
           },
           "display_name": {
             "type": "string",
-            "description": "环境名称"
+            "description": "环境名称，新建时留空自动生成"
           },
           "group": {
             "type": "string",
@@ -532,7 +532,7 @@
             "properties": {
               "prefix": {
                 "type": "string",
-                "description": ""
+                "description": "留空随机生成 8 位名称，填写后按前缀和起始编号顺序命名"
               },
               "start": {
                 "type": "integer",
@@ -562,7 +562,6 @@
               }
             },
             "required": [
-              "prefix",
               "count"
             ],
             "additionalProperties": false
@@ -953,7 +952,8 @@
                 "remove",
                 "restore",
                 "save",
-                "status"
+                "status",
+                "suggest-name"
               ]
             }
           }
@@ -1080,17 +1080,17 @@
     {
       "name": "environment_save",
       "action": "save",
-      "description": "新建或编辑环境。新建可省略编号，自动生成独立指纹；新建同时添加账号用initial_accounts数组，一次调用完成。编辑必须提供env_id及当前revision。只写配置，不打开环境；账号部分失败会保留环境并返回逐项结果。",
+      "description": "新建或编辑环境。新建时省略编号和名称可自动生成同一随机码，指纹独立。新建同时添加账号用initial_accounts数组，一次调用完成。编辑必须提供env_id及当前revision。只写配置，不打开环境。账号部分失败会保留环境并返回逐项结果。",
       "parameters": {
         "type": "object",
         "properties": {
           "env_id": {
             "type": "string",
-            "description": "环境编号；新建时可省略，自动生成独立编号"
+            "description": "环境编号，新建时默认随机生成 8 位大写字母和数字，首位是字母"
           },
           "display_name": {
             "type": "string",
-            "description": "环境名称"
+            "description": "环境名称，新建时留空自动生成"
           },
           "group": {
             "type": "string",
@@ -1506,7 +1506,7 @@
     {
       "name": "environment_import",
       "action": "import",
-      "description": "批量新建环境、导入代理、多账号。生成示例：{action:preview,kind:environments,generate:{prefix:运营,start:1,count:4,group:海外}}；直连不用提供proxies。CSV预览传kind和text。预览校验后用{action:apply,job_id:预览返回编号}；小批次通常直接完成，仍运行按next_action查询。每批最多200行，保留已成功条目。",
+      "description": "批量新建环境、导入代理、多账号。用{action:preview,kind:environments,generate:{count:4}}随机命名，直连不用提供proxies。CSV预览传kind和text，环境名称列留空自动命名。预览校验后用{action:apply,job_id:预览返回编号}。仍运行按next_action查询。每批最多200行，保留已成功条目。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1540,7 +1540,7 @@
             "properties": {
               "prefix": {
                 "type": "string",
-                "description": ""
+                "description": "留空随机生成 8 位名称，填写后按前缀和起始编号顺序命名"
               },
               "start": {
                 "type": "integer",
@@ -1570,7 +1570,6 @@
               }
             },
             "required": [
-              "prefix",
               "count"
             ],
             "additionalProperties": false

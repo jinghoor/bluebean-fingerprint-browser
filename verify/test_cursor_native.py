@@ -3,7 +3,10 @@
 Use a disposable private Windows desktop. Set BLUEBEAN_TEST_CHROME to the
 compiled browser. BLUEBEAN_TEST_WINDOW_CYCLES=N runs only the window regression
 N times. The full test also covers closing a temporary window and continuing
-Agent work in the original one.
+Agent work in the original one. BLUEBEAN_TEST_BRIDGE_SAMPLES=N instead
+exercises the DSH plugin, local HTTP server and browser together. Set
+BLUEBEAN_TEST_NODE to the bundled Node executable for that test. In the full
+test, BLUEBEAN_TEST_PREVIEW_CYCLES repeats scrolls after page-initiated resets.
 """
 from __future__ import annotations
 
@@ -22,16 +25,21 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-import env_cli
-from browser_backend import BrowserBackend
-from _browser_launch import compatible_browser_argv
-from _env_driver import Cdp
-
 OUT = Path(os.environ.get("BLUEBEAN_TEST_OUT", ROOT / ".work" / "cursor-native")) / (
     "native-" + time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6])
 PROFILE = OUT / "Profile"
 (PROFILE / "Default").mkdir(parents=True)
+SAMPLES = int(os.environ.get("BLUEBEAN_TEST_BRIDGE_SAMPLES", "0"))
+SOURCE = Path(os.environ.get("BLUEBEAN_TEST_SOURCE", ROOT)).resolve()
+if SAMPLES or SOURCE != ROOT:
+    os.environ.update(BLUEBEAN_HOME=str(SOURCE), BLUEBEAN_DATA=str(OUT),
+                      BLUEBEAN_PROFILE_ROOT=str(OUT), BLUEBEAN_PROFILE=str(PROFILE),
+                      DSH_HOME=str(OUT / "DSH"))
+sys.path[:0] = [str(SOURCE), str(ROOT)]
+import env_cli
+from browser_backend import BrowserBackend
+from _browser_launch import compatible_browser_argv
+from _env_driver import Cdp
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -43,6 +51,9 @@ class Fixture(BaseHTTPRequestHandler):
 <style>body { min-height: 1900px; } form { position: fixed; top: 60px; left: 36px; }</style>
 <form><button type="button" id="target" onclick="this.dataset.clicked='yes'">Test click</button>
 <input id="field" aria-label="Test input"></form>"""
+        if SAMPLES:
+            body = (ROOT / "verify/browser_tasks_fixture.html").read_bytes()
+            body += b"<script>reset('form')</script>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -291,8 +302,16 @@ try:
     backend.KERNEL_TOKEN_FILE = OUT / "automation-token"
     backend.KERNEL_PORT_FILE.write_text(str(automation_port), encoding="utf-8")
     backend.KERNEL_TOKEN_FILE.write_text(automation_token, encoding="utf-8")
-    backend.live_state = lambda **kwargs: env_cli.send(
-        PROFILE / "Default", {"command": "list"}, 5)
+    if SAMPLES:
+        from verify.browser_plugin_roundtrip import run
+        run(backend, selected, background, OUT, SOURCE, SAMPLES, report)
+        close_browser()
+        report["passed"] = True
+        sys.exit(0)
+
+    # Use the real discovery/cache logic with the disposable browser profile.
+    import browser_backend
+    browser_backend.PROFILE = PROFILE
 
     cursor_durations = []
     send_native_task = backend.kernel_task
@@ -421,11 +440,32 @@ try:
         elapsed_ms = round((time.monotonic() - started) * 1000)
         report["preview_refresh"] = {"frames": frame_count - first_frame, "elapsed_ms": elapsed_ms}
         assert elapsed_ms < 1150, report["preview_refresh"]
-        tab.evaluate("scrollTo(0, 0)")
-        with backend.step_context():
-            result = backend.scroll("cursor-env", delta_y=640, x=450, y=350)
-        assert result.get("ok"), result.get("render_settled")
-        assert abs(result["render_settled"]["scroll_y"] - 640) <= 2
+        # A click can reset the offset before the compositor has painted it.
+        # Do not insert sleeps or frame waits between the reset and scroll.
+        tab.evaluate("document.querySelector('#target').onclick = () => scrollTo(0, 0); void 0")
+        count = int(os.environ.get("BLUEBEAN_TEST_PREVIEW_CYCLES", "4"))
+        assert count > 0
+        report["preview_scroll"] = []
+        for index in range(count):
+            if index % 2:
+                controls = backend.observe("cursor-env")["elements"]
+                button = next(item for item in controls if item["name"] == "Test click")
+                with backend.step_context():
+                    action = backend.act("cursor-env", button["id"])
+                assert action.get("action") == "click", action
+            else:
+                tab.evaluate("scrollTo(0, 0)")
+            assert tab.evaluate("scrollY") == 0
+            start = time.monotonic()
+            with backend.step_context():
+                result = backend.scroll("cursor-env", delta_y=640, x=450, y=350)
+            settled = result.get("render_settled", {})
+            row = {"trigger": "click" if index % 2 else "script",
+                   "elapsed_ms": round(1000 * (time.monotonic() - start)),
+                   "actual": tab.evaluate("scrollY"), "reported": settled.get("scroll_y")}
+            report["preview_scroll"].append(row)
+            assert result.get("ok"), result.get("error_code") or settled
+            assert abs(row["actual"] - 640) <= 2 and abs(row["reported"] - 640) <= 2, row
         wait(lambda: preview_frames(preview_geometry()) > frame_count, timeout=2)
     activity_file.unlink()
     wait(lambda: "preview_visible=0" in preview_geometry(), timeout=4)

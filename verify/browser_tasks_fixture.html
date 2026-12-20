@@ -1,0 +1,191 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local browser bridge fixtures</title>
+<style>
+  body { font: 16px sans-serif; margin: 16px }
+  input, button, summary, [role=switch], [role=tab] { padding: 6px }
+  #list > * { display: block; margin-bottom: 4px }
+  #wide { width: 300px; height: 50px }
+  #veil { position:absolute; left:130px; top:0; width:40px; height:54px; background:gray }
+</style>
+<main id="root"></main>
+<script>
+const root = document.getElementById('root')
+const byId = id => document.getElementById(id)
+const form = '<label for="field">描述</label><input id="field" aria-label="描述">' +
+  '<input type="checkbox" id="flag" aria-label="启用">' +
+  '<button id="submit">保存</button><p id="status"></p>'
+function reset(kind) {
+  window.eventsSeen = []
+  window.scrollTo(0, 0)
+  root.replaceChildren()
+  if (kind === 'form') {
+    root.innerHTML = form
+    byId('submit').onclick = e => {
+      eventsSeen.push([byId('field').value, byId('flag').checked, e.isTrusted])
+      setTimeout(() => { byId('status').textContent = '已保存' }, 35)
+    }
+  } else if (kind === 'large') {
+    root.innerHTML = '<div id="list">' +
+      Array.from({length:1200}, (_,i) => '<button id="row-' + i + '">记录 ' + i + '</button>').join('') +
+      '<label for="last">项目编号</label><input id="last" name="project_code"></div>'
+  } else if (kind === 'semantic') {
+    root.innerHTML = '<label for="address">收货地址</label><input id="address" name="ship">' +
+      '<span id="region">配送</span> <span id="type">方式</span><input aria-labelledby="region type" id="delivery">' +
+      '<button id="picture"><img alt="图库"></button>' +
+      '<div role="switch" aria-checked="false" id="toggle">通知</div>' +
+      '<div role="tab" id="news" aria-selected="false">动态</div>' +
+      '<details><summary id="more">展开更多</summary>详情</details>' +
+      '<div contenteditable="plaintext-only" aria-label="笔记" id="notes">原文</div>'
+    byId('toggle').addEventListener('click', e => {
+      e.target.setAttribute('aria-checked', String(e.target.getAttribute('aria-checked') !== 'true'))
+      eventsSeen.push(e.isTrusted)
+    })
+    byId('news').addEventListener('click', e => e.target.setAttribute('aria-selected','true'))
+  } else if (kind === 'context') {
+    root.innerHTML = '<div id="shell"></div><button id="under">外部</button>'
+    const outer = byId('shell').attachShadow({mode:'open'})
+    outer.innerHTML = '<iframe id="frame" style="border:17px solid;width:540px;height:160px;transform-origin:top left;transform:scale(.8)"></iframe>'
+    const doc = outer.querySelector('iframe').contentDocument
+    doc.body.innerHTML = '<div id="inner"></div>'
+    const inner = doc.querySelector('#inner').attachShadow({mode:'open'})
+    inner.innerHTML = '<button>甲</button><button>乙</button><input id="nested" aria-label="备注">'
+    inner.querySelectorAll('button').forEach(el => el.onclick = e => eventsSeen.push(e.target.innerText))
+    byId('under').onclick = () => eventsSeen.push('outer')
+  } else if (kind === 'partial') {
+    root.innerHTML = '<div style="position:relative"><button id="wide">部分遮挡</button><div id="veil"></div></div>'
+    byId('wide').onclick = () => eventsSeen.push('wide')
+    byId('veil').onclick = () => eventsSeen.push('veil')
+  } else if (kind === 'stale') {
+    root.innerHTML = '<button id="changed">旧操作</button>'
+    byId('changed').onclick = e => eventsSeen.push(e.target.innerText)
+  } else if (kind === 'check') {
+    root.innerHTML = '<input id="current" type="checkbox" aria-label="切换">'
+    byId('current').onchange = e => eventsSeen.push(e.target.checked)
+  } else if (kind === 'reject') {
+    root.innerHTML = form
+    byId('field').maxLength = 3
+    byId('submit').onclick = () => eventsSeen.push('submitted')
+  } else if (kind === 'rollback') {
+    root.innerHTML = form
+    byId('field').addEventListener('input', () => {
+      setTimeout(() => { byId('field').value = '' }, 8)
+    })
+    byId('submit').onclick = () => eventsSeen.push('submitted')
+  } else if (kind === 'switchFocus') {
+    root.innerHTML = '<input id="start" aria-label="起点"><input id="other" aria-label="终点">'
+    byId('start').oninput = () => byId('other').focus()
+  } else if (kind === 'replaceField') {
+    root.innerHTML = form
+    byId('field').addEventListener('input', e => {
+      e.target.setAttribute('aria-label','另一个字段')
+    })
+  } else if (kind === 'replaceCheck') {
+    root.innerHTML = '<input type="checkbox" id="box" aria-label="原始选项">'
+    byId('box').onchange = () => {
+      root.innerHTML = '<input type="checkbox" id="box" checked aria-label="另一个选项">'
+    }
+  } else if (kind === 'customChecks') {
+    root.innerHTML = '<input id="styled" hidden type="checkbox" aria-label="允许提醒">' +
+      '<label for="styled">提醒我</label>' +
+      '<label><input type="radio" id="styledRadio" style="opacity:0" value="one" name="mode">按月</label>' +
+      '<label><input type="checkbox" id="plain">普通复选</label>' +
+      '<input type="checkbox" hidden disabled id="disabledCheck"><label for="disabledCheck">锁定</label>' +
+      '<button aria-pressed="false" id="pinned">置顶</button>'
+    byId('styled').onchange = e => eventsSeen.push(e.target.checked)
+    byId('pinned').onclick = e => {
+      e.target.ariaPressed = String(e.target.ariaPressed !== 'true')
+      eventsSeen.push('toggle')
+    }
+  } else if (kind === 'changePrefix') {
+    root.innerHTML = '<input id="box" value="原文" aria-label="前缀">'
+    byId('box').oninput = e => { e.target.value = e.target.value.replace('原文', '改写') }
+  } else if (kind === 'article') {
+    root.innerHTML = '<article>' + '甲乙丙丁'.repeat(500) + '最后一段</article>'
+  } else if (kind === 'pointer') {
+    root.innerHTML = '<div class="card" style="cursor:pointer"><span class="caption">展开商品</span></div>' +
+      '<div style="cursor:pointer"><button>单个子按钮</button></div>' +
+      '<div class="static">展开商品</div>'
+    root.firstElementChild.addEventListener('click', e=>eventsSeen.push(e.isTrusted))
+  } else if (kind === 'links') {
+    root.innerHTML = '<article><a href="https://example.test/one">文档一</a>' +
+      '<a href="https://example.test/one">重复</a>' +
+      '<a href="mailto:irrelevant@example.test">邮件</a>' +
+      '<a href="https://example.test/hidden" hidden>隐藏</a>' +
+      '<a href="https://example.test/two"><img alt="文档二"></a></article>'
+  } else if (kind === 'spa') {
+    root.innerHTML = '<section id="result">正在加载</section>'
+    setTimeout(() => {
+      location.hash = 'orders?item=57'
+      byId('result').textContent = '已完成'
+    }, 90)
+  } else if (kind === 'grid') {
+    root.innerHTML = '<table><thead><tr><th>编号</th><th>操作</th></tr></thead><tbody>' +
+      Array.from({length:60},(_,i)=>'<tr><td>项目' + i + '</td><td><button>编辑</button></td></tr>').join('') +
+      '</tbody></table><button>编辑</button>'
+    root.querySelectorAll('tbody button').forEach(b=>b.onclick=()=>eventsSeen.push(b.closest('tr').cells[0].innerText))
+  } else if (kind === 'ariaGrid') {
+    root.innerHTML = '<div role="grid"><div role="row"><span role="columnheader">类别</span></div>' +
+      '<div role="row"><span role="gridcell">工具</span></div>' +
+      '<div role="row" hidden><span role="gridcell">隐藏</span></div></div>'
+  } else if (kind === 'modal') {
+    root.innerHTML = '<div id="list">' + '<button>操作</button>'.repeat(500) + '</div>' +
+      '<dialog><button id="close" onclick="this.closest(\'dialog\').close()">确认</button></dialog>'
+    root.querySelector('dialog').showModal()
+  } else if (kind === 'options') {
+    root.innerHTML = '<select id="cities" aria-label="城市">' +
+      Array.from({length:450},(_,i)=>'<option value="city'+i+'">城市 '+i+'</option>').join('') +
+      '<optgroup disabled label="禁用"><option value="blocked">不可选</option></optgroup>' +
+      '<option value="a">同名</option><option value="b">同名</option></select>'
+    byId('cities').onchange = e => eventsSeen.push(e.target.value)
+  } else if (kind === 'hover') {
+    root.innerHTML = '<button id="move">查看</button>'
+    byId('move').onmousemove = e => e.target.textContent='删除'
+    byId('move').onclick = e => eventsSeen.push(e.target.innerText)
+  } else if (kind === 'focus') {
+    root.innerHTML = '<input aria-label="原目标" id="first"><input id="wrong">'
+    byId('first').onclick = () => byId('wrong').focus()
+  } else if (kind === 'hidden') {
+    root.innerHTML = '<input type="password" id="private" value="TEST_ONLY_IGNORE">' +
+      '<input autocomplete="one-time-code" value="TEST_ONLY_IGNORE">'
+  } else if (kind === 'append') {
+    root.innerHTML = '<textarea id="box" style="width:60px" aria-label="正文">起始汉字 long initial text</textarea>'
+  } else if (kind === 'duplicate') {
+    root.innerHTML = '<button id="dup">左</button><button id="dup">右</button>'
+    root.querySelectorAll('button').forEach(b=>b.onclick=()=>eventsSeen.push(b.innerText))
+  } else if (kind === 'keyboard') {
+    root.innerHTML = '<button id="save">保存</button>'
+    byId('save').onclick = e=>eventsSeen.push(e.isTrusted)
+  } else if (kind === 'menus') {
+    root.innerHTML = '<button id="other">选择</button><button id="trigger" aria-controls="choices" ' +
+      'aria-expanded="false">选项</button><div id="choices" role="listbox" hidden>' +
+      '<div role="option">选择</div><div role="option">同名</div><div role="option">同名</div></div>'
+    byId('other').onclick = () => eventsSeen.push('wrong')
+    byId('trigger').onclick = e => {
+      e.target.ariaExpanded = 'true'
+      byId('choices').hidden = false
+    }
+    byId('choices').onclick = e => eventsSeen.push(e.target.innerText)
+  } else if (kind === 'rerender') {
+    root.innerHTML = '<button id="rerender" aria-label="保留">执行</button>'
+    window.remount = () => {
+      const old = byId('rerender')
+      old.remove()
+      setTimeout(() => {
+        root.innerHTML = old.outerHTML
+        byId('rerender').onclick = () => eventsSeen.push('mounted')
+      }, 90)
+    }
+  } else if (kind === 'coveredFrame') {
+    root.innerHTML = '<iframe id="frame"></iframe><div style="position:fixed;inset:0;background:gray"></div>'
+    byId('frame').contentDocument.body.innerHTML = '<button id="behind">遮挡按钮</button>'
+    root.lastElementChild.onclick = () => eventsSeen.push('covered')
+  } else if (kind === 'wait') {
+    root.innerHTML = '<div id="busy">加载中</div>'
+    setTimeout(() => {
+      root.innerHTML = '<button id="late" disabled>继续</button>'
+      setTimeout(() => { byId('late').disabled = false }, 70)
+    }, 80)
+  }
+}
+</script>

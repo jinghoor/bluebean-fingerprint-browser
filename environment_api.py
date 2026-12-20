@@ -12,7 +12,7 @@ def array(items, maximum=200): return {'type': 'array', 'items': items, 'maxItem
 ID = text('环境准确编号；不能用模糊名称代替', maxLength=64)
 IDS = array(ID, 1000)
 CONFIG = {key: text(label) for key, label in {
-    'env_id':'环境编号；新建时可省略，自动生成独立编号', 'display_name':'环境名称',
+    'env_id':'环境编号，新建时默认随机生成 8 位大写字母和数字，首位是字母', 'display_name':'环境名称，新建时留空自动生成',
     'group':'分组', 'tags':'逗号分隔的标签', 'notes':'备注',
     'proxy':'http(s)/socks4/socks5://主机:端口，或direct/system；当前不支持认证代理',
     'expected_exit_ip':'预期出口IP（选填）', 'locale':'区域语言，例如zh-CN',
@@ -48,7 +48,7 @@ TOOLS = [
  tool('environment_status','status','查看运行、当前环境、网络与Agent操作状态，不激活环境。'),
  tool('environment_fingerprint','fingerprint','读取单个环境的浏览器指纹信息：Windows/平台、Chromium内核、User-Agent、屏幕窗口、字体探测、语言时区、WebGL/GPU、硬件和代理出口落地信息。环境未运行时返回基于指纹种子的配置推算值；不读取或返回Cookie、密码、2FA或网站登录数据。',
       {'env_id':ID},['env_id']),
- tool('environment_save','save','新建或编辑环境。新建可省略编号，自动生成独立指纹；新建同时添加账号用initial_accounts数组，一次调用完成。编辑必须提供env_id及当前revision。只写配置，不打开环境；账号部分失败会保留环境并返回逐项结果。',
+ tool('environment_save','save','新建或编辑环境。新建时省略编号和名称可自动生成同一随机码，指纹独立。新建同时添加账号用initial_accounts数组，一次调用完成。编辑必须提供env_id及当前revision。只写配置，不打开环境。账号部分失败会保留环境并返回逐项结果。',
       {**CONFIG,'create_only':{'type':'boolean'},'revision':text('编辑前由environment_get读取'),
        'initial_accounts':array(INITIAL_ACCOUNT,100),
        'allow_duplicate_name':{'type':'boolean'},'relink_preserved':{'type':'boolean'}}),
@@ -62,12 +62,12 @@ TOOLS = [
       {'env_id':ID,'proxy':CONFIG['proxy'],'proxy_fields':PROXY_FIELDS,'expected_exit_ip':text(),'ip_mode':CONFIG['ip_mode']}),
  tool('environment_proxy_job','proxy-job','检测两个及以上环境的代理优先使用本工具。start传env_ids，status/cancel传job_id。自动短暂等待，小批次可直接返回最终结果；只检测不修改代理。仍运行时按next_action查询。',
       {'action':enum('start','status','cancel'),'env_ids':IDS,'job_id':text(),'request_id':text(),'wait_ms':WAIT}),
- tool('environment_import','import','批量新建环境、导入代理、多账号。生成示例：{action:preview,kind:environments,generate:{prefix:运营,start:1,count:4,group:海外}}；直连不用提供proxies。CSV预览传kind和text。预览校验后用{action:apply,job_id:预览返回编号}；小批次通常直接完成，仍运行按next_action查询。每批最多200行，保留已成功条目。',
+ tool('environment_import','import','批量新建环境、导入代理、多账号。用{action:preview,kind:environments,generate:{count:4}}随机命名，直连不用提供proxies。CSV预览传kind和text，环境名称列留空自动命名。预览校验后用{action:apply,job_id:预览返回编号}。仍运行按next_action查询。每批最多200行，保留已成功条目。',
       {'action':enum('preview','apply','status','history','cancel','retry','discard','source'),
        'kind':enum('environments','proxies','accounts'),'text':text('CSV/TSV文本，表头和必填项见environment_catalog'),
-       'generate':obj({'prefix':text(),'start':{'type':'integer','minimum':0,'maximum':999999},
+       'generate':obj({'prefix':text('留空随机生成 8 位名称，填写后按前缀和起始编号顺序命名'),'start':{'type':'integer','minimum':0,'maximum':999999},
           'count':{'type':'integer','minimum':1,'maximum':200},'group':text(),'locale':text(),'start_url':text(),
-          'proxies':text('每行一个代理，数量与环境数相等；留空直连')},['prefix','count']),
+          'proxies':text('每行一个代理，数量与环境数相等；留空直连')},['count']),
        'job_id':text(),'request_id':text('通常省略，由宿主自动生成；手动提供须32位十六进制'),'wait_ms':WAIT}),
  tool('environment_bulk_update','bulk','批量设置分组或标签。只修改明确列出的环境，返回逐行结果，不打开浏览器。',
       {'env_ids':IDS,'fields':obj({'group':text(),'tags':text()})},['env_ids','fields']),
@@ -123,7 +123,7 @@ def openapi():
                   'approval_grant':text('由可信工具宿主在用户批准后签名；不能用布尔确认代替')},['phase','session_id','request_id'])}}},
               'responses':{'200':{'description':'结构化结果、预览或风险提示'},'401':{'description':'需要本机Bearer令牌'},'409':{'description':'配置冲突，未覆盖'}}}},
               '/v1/lan/manage/{action}':{'post':{'summary':'已有管理页REST接口（本机可信客户端）',
-                 'parameters':[{'name':'action','in':'path','required':True,'schema':enum(*sorted({t['action'] for t in TOOLS}-{ 'catalog','get','operation'}))}],
+                 'parameters':[{'name':'action','in':'path','required':True,'schema':enum(*sorted({t['action'] for t in TOOLS}-{ 'catalog','get','operation'} | {'suggest-name'}))}],
                  'requestBody':{'content':{'application/json':{'schema':{'type':'object'}}}},
                  'responses':{'200':{'description':'各操作返回结构化结果'}}}}},
             'x-agent-tools':TOOLS,'x-risk-policy':catalogue()['risk_policy']}

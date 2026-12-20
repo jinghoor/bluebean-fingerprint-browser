@@ -132,6 +132,21 @@ class PayloadTests(unittest.TestCase):
     def test_clean_application_passes(self):
         self.assertTrue(assert_clean_payload(self.app)['passed'])
 
+    def test_offline_welcome_ships_in_new_build_and_refresh(self):
+        spec = importlib.util.spec_from_file_location('bluebean_installer_builder', ROOT / 'build-installer.py')
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        builder.copy_startup_assets(self.app)
+        page = self.app / 'assets/welcome.html'
+        logo = page.with_name('startup-logo-transparent.png')
+        self.assertEqual(logo.read_bytes(), (ROOT / 'assets' / logo.name).read_bytes())
+        self.assertIn('我的环境', page.read_text(encoding='utf-8'))
+        self.assertNotIn('<script', page.read_text(encoding='utf-8'))
+        page.write_text('previous welcome', encoding='utf-8')
+        builder.copy_startup_assets(self.app)
+        self.assertEqual(page.read_bytes(), (ROOT / 'assets' / page.name).read_bytes())
+        self.assertTrue(assert_clean_payload(self.app)['passed'])
+
     def test_personal_files_anywhere_in_runtime_are_rejected_without_deletion(self):
         for name in ('envs.json', 'proxies.json', 'Cookies', 'Login Data', 'env-accounts-v2.dpapi.json',
                      'env-management.json', '.deepseek-key', '.lan-bridge.json', '.session-browser-scopes.json'):

@@ -19,6 +19,8 @@ store = AccountStore(LocalAccountVault(root / 'env-account-vault.dpapi.json'))
 first = store.save('portal', {'platform_id':'facebook', 'username':'运营主账号',
     'login':'operator@example.test', 'password':'fixture-local-password', 'otp_secret':'JBSWY3DPEHPK3PXP'})
 second = store.save('portal', {'platform_id':'instagram', 'login':'second@example.test'})
+store.set_status('portal', first['account_id'], 'user_confirmed')
+store.set_status('portal', second['account_id'], 'verification_required')
 store.save('portal', {'platform_id':'tiktok', 'login':'very-long-account-name-for-layout-check@example.test',
     'password':'fixture-second-password', 'otp_secret':'JBSWY3DPEHPK3PXQ'})
 control = {'credential_delay':0, 'totp_delay':0, 'fail_totp':False,'network_mode':'china','network_delay':0}
@@ -47,7 +49,9 @@ def probe(proxy,url):
         time.sleep(control['network_delay'])
     if mode=='offline':return {'ok':False,'reachable':False,'status':0,'latency_ms':10}
     if mode=='usa' and 'ipinfo.io' in url:
-        return {'ok':True,'body':json.dumps({'ip':'203.0.113.1','country':'US','city':'Test City','timezone':'America/Los_Angeles'}),'latency_ms':13}
+        return {'ok':True,'body':json.dumps({'ip':'203.0.113.1','country':'US','region':'California',
+            'org':'AS64500 Example Networks','loc':'37.7749,-122.4194','postal':'94103',
+            'city':'San Francisco','timezone':'America/Los_Angeles'}),'latency_ms':13}
     if 'myip.ipip.net' in url and mode!='ip_unavailable':
         return {'ok':True,'body':'当前IP：180.101.49.12 来自于：中国 江苏 南京 电信','latency_ms':16}
     if 'baidu.com' in url:return {'ok':True,'reachable':True,'status':200,'latency_ms':12}
@@ -73,6 +77,12 @@ def action(*args, **kwargs):
 server.checks.account_action = action
 Base = server.RequestHandlerClass
 class Handler(Base):
+    def do_GET(self):
+        if self.path == '/check':
+            self.headers['X-BlueBean-Environment'] = 'portal'
+            self.headers['X-BlueBean-Check'] = KEY
+        return super().do_GET()
+
     def do_POST(self):
         if self.path == '/__test/control':
             data = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
@@ -88,7 +98,7 @@ class Handler(Base):
         return super().do_POST()
 server.RequestHandlerClass = Handler
 Path(sys.argv[1]).write_text(json.dumps({'port':server.server_port,
-    'url':f'http://127.0.0.1:{server.server_port}/?env=portal&key={KEY}',
+    'url':f'http://127.0.0.1:{server.server_port}/check',
     'account_id':first['account_id'], 'empty_account_id':second['account_id']}), encoding='utf-8')
 try:
     server.serve_forever()

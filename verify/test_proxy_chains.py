@@ -622,7 +622,7 @@ class ProxyChainTests(unittest.TestCase):
         saved = self.save_route(True, True)
         self.stop_relays(saved['proxy'])
         row = {'ok': True, 'env_id': saved['env_id'], 'proxy': saved['proxy'],
-               'expected_exit_ip': '127.0.0.3', 'ip_mode': 'static'}
+               'expected_exit_ip': '203.0.113.3', 'ip_mode': 'static'}
 
         def command(payload):
             if payload['action'] == 'unlock':
@@ -630,7 +630,11 @@ class ProxyChainTests(unittest.TestCase):
             return dict(row)
 
         def probe(proxy, _url):
-            return {'ok': True, 'status': 200, 'body': json.dumps({'ip': self.get(proxy)})}
+            # Keep the real loopback transport check. The IP service fixture
+            # reports a documentation address only for the correct landing.
+            landing = self.get(proxy)
+            observed = '203.0.113.3' if landing == '127.0.0.3' else landing
+            return {'ok': True, 'status': 200, 'body': json.dumps({'ip': observed})}
 
         checks = StartupChecks(self.root, command, probe)
         key = 'r' * 32
@@ -638,11 +642,14 @@ class ProxyChainTests(unittest.TestCase):
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             result = checks.status(saved['env_id'], key)
-            if result.get('unlocked') or result['status'] == 'error':
+            if not result.get('checking_network') and (result.get('unlocked') or result['status'] == 'error'):
                 break
             time.sleep(.03)
         self.assertTrue(result.get('unlocked'), result)
-        self.assertEqual(result['exit_ip'], '127.0.0.3')
+        self.assertFalse(result['checking_network'])
+        self.assertEqual(result['exit_ip'], '203.0.113.3')
+        self.assertTrue(self.exits)
+        self.assertTrue(all(ip == '127.0.0.3' for ip, _, _ in self.exits))
         self.assertEqual(self.landing_hits[-1][0], '127.0.0.2')
 
     def test_subscription_refresh_preserves_the_route_of_a_removed_node(self):
@@ -676,6 +683,44 @@ class ProxyChainTests(unittest.TestCase):
         renewed = self.save_route(True, True, node_id=node_id)
         self.assertEqual(renewed['proxy'], saved['proxy'])
         self.assertEqual(self.get(saved['proxy']), '127.0.0.3')
+        self.assertEqual(self.landing_hits[-1][0], '127.0.0.2')
+
+    def test_library_route_reuse_separates_environment_relays_and_keeps_remaining_route(self):
+        def catalog():
+            rows = self.manager.resources({})['proxies']
+            self.assertEqual(len(rows), 1)
+            return rows[0]
+
+        def ref(profile):
+            return {k: profile[k] for k in ('library_id', 'revision', 'usage_token')}
+
+        def bind(env_id, profile, approvals=None):
+            target = next(row for row in self.manager.list()['envs'] if row['env_id'] == env_id)
+            return self.manager.save({'env_id': env_id, 'revision': target['revision'],
+                'resources': {'proxy_ref': ref(profile), 'approvals': approvals or []}})
+
+        self.manager.resources({'action': 'save-proxy', 'name': 'Local chain',
+            'proxy_route': {'transit': True, 'node_id': self.node, 'landing': True},
+            'proxy_fields': {'scheme': 'socks5', 'host': '127.0.0.1', 'port': str(self.landing.server_address[1])}})
+        self.assertFalse(self.manager.proxy_settings.read())
+        profile = catalog()
+        self.assertFalse(profile['bindings'])
+        self.assertEqual(profile['proxy_route']['node_id'], self.node)
+        first = bind('fb-008', profile)
+        self.assertEqual(self.get(first['proxy']), '127.0.0.3')
+        self.assertEqual(self.landing_hits[-1][0], '127.0.0.2')
+        current = catalog()
+        with self.assertRaises(ManagementError) as pending:
+            bind('fb-012', current)
+        self.assertEqual(pending.exception.reply['usage_conflicts'][0]['bindings'][0]['env_id'], 'fb-008')
+        self.assertEqual(len(self.manager.proxy_settings.read()), 1)
+        second = bind('fb-012', current, [current['usage_token']])
+        self.assertNotEqual(first['proxy'], second['proxy'])
+        self.assertEqual(self.get(second['proxy']), '127.0.0.3')
+        self.assertEqual(len(catalog()['bindings']), 2)
+        self.manager.resources({'action': 'unbind-proxy', **ref(catalog()), 'env_id': 'fb-008'})
+        self.assertEqual([b['env_id'] for b in catalog()['bindings']], ['fb-012'])
+        self.assertEqual(self.get(second['proxy']), '127.0.0.3')
         self.assertEqual(self.landing_hits[-1][0], '127.0.0.2')
 
     def test_authenticated_landing_uses_transit_and_rejects_invalid_credentials(self):
@@ -761,14 +806,22 @@ class ProxyChainTests(unittest.TestCase):
         self.assertEqual(events, [('127.0.0.2', 'browser-proxy-fixture.invalid', self.destination.server_port)])
         self.assertEqual(self.exits, [('127.0.0.6', '/route', False)])
 
+    def isolated_browser(self, **kwargs):
+        # Parallel desktop tests and the installed browser own their own port
+        # records. Never claim their preferred port or replace their records.
+        from unittest.mock import patch
+        import _env_driver
+        self.enterContext(patch.object(_env_driver, 'DATA_ROOT', self.root))
+        return _env_driver.EnvBrowser(os.environ['BLUEBEAN_TEST_CHROME'],
+                                      cdp_port=_env_driver.free_port(), **kwargs)
+
     @unittest.skipUnless(os.environ.get('BLUEBEAN_TEST_CHROME'), 'set BLUEBEAN_TEST_CHROME to the browser under test')
     def test_chromium_startup_check_is_reachable_with_the_relay_stopped(self):
-        from _env_driver import EnvBrowser
 
         route = self.save_route(True, True)
         self.stop_relays(route['proxy'])
         startup_check = self.run_server(ThreadingHTTPServer(('127.0.0.1', 0), self.destination.RequestHandlerClass))
-        browser = EnvBrowser(os.environ['BLUEBEAN_TEST_CHROME'], user_data_dir=self.root / 'startup-browser',
+        browser = self.isolated_browser(user_data_dir=self.root / 'startup-browser',
                              log_file=self.root / 'startup-browser.log', extra_argv=[
                                  '--headless=new', '--disable-background-networking', '--disable-component-update',
                                  f'--lan-env-check-port={startup_check.server_port}',
@@ -777,7 +830,7 @@ class ProxyChainTests(unittest.TestCase):
         self.assertTrue(browser.start(), browser.startup_error)
         result = browser.activate('fixture-startup', proxy=route['proxy'])
         self.assertTrue(result.get('ok'), result)
-        target = browser.target_by_url(f'http://127.0.0.1:{startup_check.server_port}/?env=fixture-startup&')
+        target = browser.target_by_url(f'http://127.0.0.1:{startup_check.server_port}/check')
         self.assertIsNotNone(target)
         with browser.cdp_for(target) as cdp:
             deadline = time.monotonic() + 8
@@ -791,12 +844,11 @@ class ProxyChainTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('BLUEBEAN_TEST_CHROME') and os.environ.get('BLUEBEAN_TEST_RELAY_ONLY') == '1',
                          'requires Chromium with the current BlueBean network patch')
     def test_proxy_change_restarts_only_one_environment_and_preserves_cookies(self):
-        from _env_driver import EnvBrowser
         import env_cli
 
         first = self.save_route(True, True)['proxy']
         second = self.save_route(True, False, 'fb-012')['proxy']
-        browser = EnvBrowser(os.environ['BLUEBEAN_TEST_CHROME'], user_data_dir=self.root / 'restart-browser',
+        browser = self.isolated_browser(user_data_dir=self.root / 'restart-browser',
                              log_file=self.root / 'restart-browser.log', extra_argv=[
                                  '--headless=new', '--disable-background-networking', '--disable-component-update',
                              ])
@@ -861,7 +913,6 @@ class ProxyChainTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('BLUEBEAN_TEST_CHROME'), 'set BLUEBEAN_TEST_CHROME to the browser under test')
     def test_chromium_environment_uses_landing_and_stops_after_disconnect(self):
-        from _env_driver import EnvBrowser
         from tempfile import TemporaryDirectory
         from time import monotonic, sleep
 
@@ -893,7 +944,7 @@ class ProxyChainTests(unittest.TestCase):
             net_log = Path(temp) / 'network.json'
             if relay_only:
                 browser_args.append(f'--log-net-log={net_log}')
-            browser = EnvBrowser(os.environ['BLUEBEAN_TEST_CHROME'], user_data_dir=profile,
+            browser = self.isolated_browser(user_data_dir=profile,
                                  log_file=Path(temp) / 'chrome.log', extra_argv=browser_args)
             try:
                 self.assertTrue(browser.start(), browser.startup_error)

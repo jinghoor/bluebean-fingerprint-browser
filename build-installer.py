@@ -36,9 +36,10 @@ ENTRY_MODULES = {
     "env_seed.py", "env_cli.py", "_ensure_bridge.py", "_ensure_relays.py",
       "_dsh_web.py", "dsh_updater.py", "lan_bridge.py", "browser_backend.py", "dsh_sessions.py",
     "session_browser_scope.py", "dsh_client.py", "local_account_vault.py",
-    "environment_agent.py", "environment_api.py", "environment_accounts.py",
+    "environment_agent.py", "environment_api.py", "environment_accounts.py", "environment_addons.py",
     "environment_import.py", "environment_status.py",
     "environment_workspace.py", "environment_proxy.py", "environment_proxy_core.py",
+    "environment_library.py", "proxy_profiles.py",
     "proxy_node_library.py", "env_management.py", "fp_identity.py",
 }
 
@@ -335,6 +336,13 @@ def copy_installed_app(source: Path, destination: Path) -> None:
             shutil.copy2(child, destination / child.name)
 
 
+def copy_startup_assets(app: Path) -> None:
+    assets = app / "assets"
+    assets.mkdir(exist_ok=True)
+    for name in ("startup-logo-transparent.png", "welcome.html"):
+        shutil.copy2(ROOT / "assets" / name, assets / name)
+
+
 def copy_updated_product_sources(app: Path) -> None:
     shutil.copy2(ROOT / "bluebean_version.py", app / "bluebean_version.py")
     for name in local_python_modules():
@@ -351,11 +359,7 @@ def copy_updated_product_sources(app: Path) -> None:
             shutil.copytree(ROOT / name, target,
                              ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
     shutil.copy2(ROOT / "assets" / "landou-browser-v2.ico", app / "landou-browser.ico")
-    logo = ROOT / "assets" / "startup-logo-transparent.png"
-    if logo.exists():
-        assets = app / "assets"
-        assets.mkdir(exist_ok=True)
-        shutil.copy2(logo, assets / logo.name)
+    copy_startup_assets(app)
     shutil.copy2(ROOT / "LICENSE", app / "licenses" / "BlueBean-LICENSE")
     readme = ROOT / "opensource" / "README.md"
     shutil.copy2(readme if readme.is_file() else ROOT / "README.md",
@@ -534,11 +538,7 @@ def build() -> Path:
         if index % 1000 == 0:
             print(f"  copied {index}/{len(files)} browser files")
     shutil.copy2(ROOT / "assets" / "landou-browser-v2.ico", app / "landou-browser.ico")
-    logo = ROOT / "assets" / "startup-logo-transparent.png"
-    if logo.exists():
-        app_assets = app / "assets"
-        app_assets.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(logo, app_assets / logo.name)
+    copy_startup_assets(app)
 
     for name in local_python_modules():
         shutil.copy2(ROOT / name, app / name)

@@ -19,6 +19,7 @@ void SetHideCollapsedGroupHeaders(bool hide);
 // Groups created for environments: their headers are never drawn, so the strip looks like
 // a plain Chrome tab strip holding only the active environment's tabs.
 void RegisterEnvGroup(const tab_groups::TabGroupId& group);
+void UnregisterEnvGroup(const tab_groups::TabGroupId& group);
 bool IsEnvGroup(const tab_groups::TabGroupId& group);
 bool HideCollapsedGroupHeaders();
 // The diagnostics command pulls a live snapshot: a cached copy can lag behind the model because

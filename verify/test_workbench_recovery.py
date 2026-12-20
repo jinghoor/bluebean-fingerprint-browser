@@ -26,9 +26,10 @@ class WorkbenchRecoveryTests(unittest.TestCase):
         stack.enter_context(patch.object(dsh, "plugin_signature", return_value="plugins"))
         stack.enter_context(patch.object(dsh, "bridge_signature", return_value="bridge"))
         self.owned = stack.enter_context(patch.object(dsh, "owns_state", return_value=True))
-        self.probe = stack.enter_context(patch.object(dsh, "probe", return_value=(False, "TimeoutError: timed out")))
+        self.probe = stack.enter_context(patch.object(dsh, "probe", side_effect=AssertionError("unexpected login")))
+        self.listener = stack.enter_context(patch.object(dsh, "listener_status", return_value=(False, "TimeoutError")))
         self.start = stack.enter_context(patch.object(dsh, "start", return_value={"ok": True, "url": self.state["url"]}))
-        self.stop = stack.enter_context(patch.object(dsh, "stop"))
+        self.stop = stack.enter_context(patch.object(dsh, "stop", return_value={"ok": True}))
         self.bind = stack.enter_context(patch.object(dsh, "bind_overlay", return_value={"ok": True}))
         self.send = stack.enter_context(patch("env_cli.send"))
         stack.enter_context(patch("env_cli.resolve_profile_dir", return_value=root))
@@ -45,14 +46,26 @@ class WorkbenchRecoveryTests(unittest.TestCase):
         self.stop.assert_not_called()
         self.start.assert_not_called()
         self.send.assert_not_called()
-        self.assertEqual(self.probe.call_count, 8)
+        self.listener.assert_not_called()
+        self.probe.assert_not_called()
 
     def test_startup_timeout_then_reuse(self):
         self.assertTrue(dsh.ensure()["deferred"])
-        self.probe.return_value = True, "ok"
+        self.listener.return_value = True, "listener HTTP 401"
         self.assertTrue(dsh.ensure()["reused"])
         self.stop.assert_not_called()
         self.start.assert_not_called()
+
+    def test_startup_worker_owns_the_single_attachment(self):
+        self.listener.return_value = True, "listener HTTP 401"
+        self.assertTrue(dsh.ensure(attach=False)["reused"])
+        self.bind.assert_not_called()
+        self.probe.assert_not_called()
+        self.owned.return_value = False
+        self.assertTrue(dsh.ensure(attach=False)["ok"])
+        self.start.assert_called_once()
+        self.bind.assert_not_called()
+        self.probe.assert_not_called()
 
     def test_slow_service_survives_startup_with_changed_bridge(self):
         self.state["bridge_signature"] = "outdated"
@@ -62,7 +75,7 @@ class WorkbenchRecoveryTests(unittest.TestCase):
 
     def test_healthy_incompatible_service_can_upgrade(self):
         self.state["plugin_signature"] = "outdated"
-        self.probe.return_value = True, "ok"
+        self.listener.return_value = True, "listener HTTP 401"
         self.assertTrue(dsh.ensure()["ok"])
         self.stop.assert_called_once()
         self.start.assert_called_once()
@@ -75,6 +88,13 @@ class WorkbenchRecoveryTests(unittest.TestCase):
         self.bind.assert_not_called()
         self.send.assert_called_once_with(self.bridge.udd, {"command": "overlay", "mode": "refresh",
                                                           "url": self.state["url"]}, 3)
+
+    def test_failed_shutdown_does_not_launch_a_second_service(self):
+        self.state["plugin_signature"] = "outdated"
+        self.listener.return_value = True, "listener HTTP 401"
+        self.stop.return_value = {"ok": False}
+        self.assertTrue(dsh.ensure()["deferred"])
+        self.start.assert_not_called()
 
     def test_concurrent_recovery_wins_even_with_changed_signature(self):
         self.owned.side_effect = [False, False, False, True]

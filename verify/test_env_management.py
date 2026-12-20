@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from env_management import EnvironmentManagement, ManagementError, definition, revision, atomic_json
+from env_management import EnvironmentManagement, ManagementError, definition, revision, atomic_json, new_environment_code
 from local_account_vault import LocalAccountVault
 
 
@@ -84,6 +84,29 @@ class ManagementTests(unittest.TestCase):
             if job['status'] not in ('running','cancelling'): return job
             time.sleep(.02)
         self.fail('Proxy job did not finish')
+
+    def test_name_suggestion_is_read_only_and_skips_reserved_codes(self):
+        state = copy.deepcopy(self.baseline)
+        state['envs'][0].update(env_id='used0001', display_name='Name0002')
+        atomic_json(self.bridge.backend.path, state)
+        meta = self.manager._meta()
+        meta['envs']['OldA0003'] = {}
+        meta['events'].append({'action': 'remove_definition', 'env_id': 'oldb0004'})
+        self.manager._write_meta(meta)
+        draws = 'ABCDEFGH' 'USED0001' 'NAME0002' 'OLDA0003' 'OLDB0004' 'A0000000'
+        with patch('env_management.secrets.choice', side_effect=draws):
+            result = self.manager.dispatch('suggest-name', {})
+        self.assertEqual(result, {'ok': True, 'env_id': 'A0000000', 'display_name': 'A0000000'})
+        self.assertEqual(self.bridge.backend.env_state(), state)
+        self.assertEqual(self.manager._meta(), meta)
+        with patch('env_management.secrets.choice', return_value='A'), self.assertRaises(ManagementError):
+            self.manager.suggest_name()
+
+    def test_random_names_have_an_uppercase_initial_and_a_digit(self):
+        reserved = set()
+        for _ in range(1000):
+            self.assertRegex(new_environment_code(reserved), r'^[A-Z](?=.*[0-9])[A-Z0-9]{7}$')
+        self.assertEqual(len(reserved), 1000)
 
     def test_persistence_and_active_preservation(self):
         result = self.edit(group='运营', tags='AI,海外', notes='保留', locale='zh-CN')

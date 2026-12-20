@@ -27,6 +27,7 @@ class StartupAccountTests(unittest.TestCase):
         self.rows = {'parent': {'ok':True, 'env_id':'parent', 'proxy':'http://127.0.0.1:9001',
             'expected_exit_ip':'203.0.113.1', 'ip_mode':'static', 'unlocked':False}}
         self.calls = []; self.open_calls = []
+        self.exit_ip = '203.0.113.1'
         self.checks = StartupChecks(self.root, self.command, self.probe, self.store, self.open_account)
     def tearDown(self): self.temp.cleanup()
     def command(self, payload):
@@ -37,7 +38,7 @@ class StartupAccountTests(unittest.TestCase):
         return copy.deepcopy(row)
     def probe(self, proxy, url):
         self.calls.append((proxy,url))
-        return {'ok':True,'status':200,'body':'{"ip":"203.0.113.1"}','latency_ms':12}
+        return {'ok':True,'status':200,'body':json.dumps({'ip':self.exit_ip}),'latency_ms':12}
     def open_account(self, payload):
         self.open_calls.append(payload)
         return {'ok':True,'session_env_id':self.account['session_env_id']}
@@ -46,7 +47,7 @@ class StartupAccountTests(unittest.TestCase):
         deadline = time.monotonic()+3
         while time.monotonic()<deadline:
             row = self.checks.status(env,KEY)
-            if row.get('unlocked'): return row
+            if row.get('unlocked') and not row.get('checking_network'): return row
             time.sleep(.01)
         self.fail('check did not unlock')
     def test_metadata_omits_password_secret_and_code(self):
@@ -128,12 +129,29 @@ class StartupAccountTests(unittest.TestCase):
         self.finish()
         self.checks.account_action('parent',KEY,'open',self.account['account_id'])
         self.assertEqual(self.open_calls,[{'env_id':'parent','account_id':self.account['account_id'],'action':'open'}])
-    def test_account_partition_reuses_only_matching_parent_check(self):
-        self.finish(); before=len(self.calls)
+    def test_account_partition_reuses_approval_only_after_its_own_check(self):
+        self.finish(); self.assertEqual(len(self.calls),PROBE_COUNT)
         child=self.account['session_env_id']; self.rows[child]={**self.rows['parent'],'env_id':child,'unlocked':False}
         row=self.finish(child)
         self.assertTrue(row['inherited']); self.assertEqual(row['auto_open_url'],'https://www.facebook.com/')
-        self.assertEqual(len(self.calls),before)
+        self.assertCountEqual(self.calls[PROBE_COUNT:],self.calls[:PROBE_COUNT])
+    def test_same_proxy_with_changed_exit_does_not_inherit_parent_approval(self):
+        self.finish()
+        child=self.account['session_env_id']
+        self.rows[child]={**self.rows['parent'],'env_id':child,'unlocked':False}
+        self.exit_ip='203.0.113.2'
+        row=self.checks.start(child,KEY)
+        deadline=time.monotonic()+3
+        while (row['status']=='checking' or row.get('checking_network')) and time.monotonic()<deadline:
+            time.sleep(.01)
+            row=self.checks.status(child,KEY)
+        self.assertEqual(row['status'],'mismatch')
+        self.assertEqual(row['exit_ip'],self.exit_ip)
+        self.assertFalse(row.get('inherited'))
+        self.assertFalse(row['allowed'])
+        self.assertNotIn('auto_open_url',row)
+        self.assertFalse(self.rows[child]['unlocked'])
+        self.assertEqual(len(self.calls),2*PROBE_COUNT)
     def test_changed_account_proxy_does_not_inherit(self):
         self.finish(); child=self.account['session_env_id']
         self.rows[child]={**self.rows['parent'],'env_id':child,'proxy':'http://127.0.0.1:9002','unlocked':False}

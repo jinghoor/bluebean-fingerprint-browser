@@ -1,5 +1,60 @@
 # Changelog
 
+## 1.1.3 add-on management - 2026-12-20
+
+- Add a searchable card view for DSH skills, MCP servers and browser extensions after the proxy library in My Environments. Show source, version, availability and actions, including MCP connection checks and local skill recovery.
+- Show manual links and detected references before removal. Leave related items unchecked, warn about shared dependencies and reject stale confirmations.
+- Keep browser controls in sync with the native extensions manager, including developer mode and environment selection. Register the DSH `browser_extensions` tool for inspection, opening extension pages and individually approved changes.
+- See [拓展插件使用说明](docs/environment-addons.md) for installation, limitations and verification.
+
+## 1.1.3 environment checks and extension settings - 2026-12-20
+
+- Open the local environment check at `/check` without putting the launch key or the environment ID in the address. Compare IPv4 and IPv6 observations, inspect available network and location details, and copy the exit IP.
+- Let a verified route open while site checks finish. Show site restrictions, timeouts and IP lookup failures separately. Show the last recorded account status and its timestamp alongside a searchable account list.
+- Restore the native extensions manager and developer mode from the browser menu and address bar, even while an environment is waiting for confirmation.
+- Apply extensions to all environments by default or select individual environments from an extension card or its details. Account sessions follow their parent. Existing pages need a refresh. Extension background processes, storage and browser-wide permissions remain shared.
+- See [环境检测与扩展设置](docs/environment-checks.md) for setup, scope and verification.
+
+## 1.1.3 environment names - 2026-12-20
+
+- New and copied environments use an eight-character code for the default name and ID. It starts with an uppercase letter and contains at least one digit. Existing names and IDs stay unchanged.
+- Batch creation and DSH use the same defaults. Enter a prefix for sequential names, or supply individual names in the editor or CSV. Import previews retain the chosen codes through confirmation and retry.
+
+## 1.1.3 account and proxy libraries - 2026-12-20
+
+- Manage accounts and proxy routes in their own tabs in My Environments. Search, edit, test routes, view linked environment names and IDs, and bind or unlink individual environments.
+- Create resources inline or select existing ones. Review other uses before sharing. The bridge rechecks the approved use list before saving. Account sessions remain separate across environments.
+- Keep unbound accounts and reusable proxy profiles in the local Windows profile. Include unbound accounts and sharing relationships in encrypted account transfers.
+- Append a random public BlueBean identifier to the real browser User-Agent for each environment. Related account partitions inherit the parent identifier. This makes repeat visits easier to correlate.
+- See [账号库、代理库和环境 UA](docs/environment-library.md) for migration, privacy and verification details.
+
+## 1.1.3 environment window update - 2026-12-20
+
+- Open My Environments in a browser-owned window centered over the full BlueBean frame. Reopening the window recenters the existing editor and preserves its input. The DSH sidebar and current page retain their layout.
+- Organize environments in two levels of groups. Search, filter, drag, reorder, select across pages, and edit settings in a wider layout with plugin-rendered controls and the current DSH theme.
+- Close individual or selected running environments, including their account tabs. Check the planned tabs again on confirmation, respect unsaved-page prompts and return to the welcome page when the last environment closes.
+- Keep definitions, website data, saved accounts and group structure. Reload running status promptly after reconnection and load configuration history on demand.
+- See [My Environments](docs/environment-window.md) for usage, compatibility and verification.
+
+## 1.1.3 DSH startup and stability update - 2026-12-19
+
+- Keep the browsing page visible and clickable while DSH starts. Show a native loading rail until the sidebar or a setup dialog mounts, with a retry control for failed loads.
+- Close the splash when the browser is ready. Show a local welcome page on empty profiles so first-time users can browse while DSH initializes. Leave existing environments intact.
+- Keep the first-run notice and account setup accessible. Remember an explicit choice to close or defer optional setup for the current local origin. Manual sign-in, API key entry, authorization and permission prompts remain available.
+- Reuse the current browser login on the local home page. Use the official launch link once on a direct 401. Prefer the previous profile's loopback port when restarting a service, with a system-assigned fallback.
+- Remove extra sign-ins, browser-wide cookie scans and duplicate startup attachments. Use an anonymous listener check on launch and process identity for the watchdog. The explicit diagnostic still checks the authenticated agent API.
+- Preserve hidden panels and open dialogs across layout updates. Skip redundant on-disk state writes, stream session metadata once, and avoid rescanning the whole conversation on every text update.
+- Add [startup verification and troubleshooting](docs/dsh-startup.md), including offline first use, reopening without an account or environment, delayed responses, permission dialogs, recovery and warm-start checks.
+
+## 1.1.3 browser bridge update - 2026-12-19
+
+- Add an authenticated, read-only native check for the exact tab and environment before input. Older kernels continue to use fresh file-channel checks.
+- Let DSH act on a unique control name, narrow observations by role or container, and page through text, links, table rows and select options. The DSH plugin defaults to compact results. Other callers keep the full response by default.
+- Improve targeting in same-origin frames, open shadow roots, dialogs, virtual lists, ARIA controls and custom checkboxes. Stop on ambiguous matches, redirected focus, unverified edits or uncertain outcomes.
+- Synchronize scrolling with the next frame in a live background preview so a page-initiated reset does not shorten the next gesture. Preserve smooth scrolling for the selected tab.
+- Retry an atomic state file replacement briefly if a Windows reader is holding the old file open when the bridge, DSH or the shortcut launcher publishes an update.
+- Add local page fixtures, offline token measurements, and a complete plugin-to-browser test on a private desktop. See [browser bridge usage and verification](docs/browser-bridge.md).
+
 ## 1.1.3 window crash fix - 2026-12-19
 
 - Fix a browser crash when opening another window or adding a tab after closing a secondary window, including during an Agent task.

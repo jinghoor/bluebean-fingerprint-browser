@@ -117,6 +117,56 @@ class EnvironmentAgentService:
         try: self.bridge.browser_scopes.require(session,[env])
         except (PermissionError,ValueError): raise ManagementError('网页操作仅限本会话已选择的环境；请在浏览器环境选择器中授权',403,scope_denied=True) from None
 
+    def _manual_usage(self, action, args, rows):
+        """Guard typed duplicates without giving a tool access to the private library.
+
+        A DSH form may supply its own fields. It cannot fetch or silently bind a
+        saved account or select a library proxy on the user's behalf.
+        """
+        if action != 'save' and not (action == 'accounts' and args.get('action') == 'save'):
+            return {}
+        from environment_library import account_key
+        env = args['env_id']
+        items = args.get('initial_accounts' if action == 'save' else 'accounts', [])
+        uses = {}
+        if items:
+            data = self.manager._workspace().metadata()
+            current = {r['account_id']: r for r in data.get(env, {}).get('accounts', [])}
+            identities = {}
+            for owner, bucket in data.items():
+                if owner == env or owner not in rows:
+                    continue
+                for row in bucket.get('accounts', []):
+                    identities.setdefault(account_key(row), set()).add(owner)
+            for index, item in enumerate(items, 1):
+                before = current.get(item.get('account_id'), {})
+                try:
+                    identity = account_key({**before, **item})
+                except ValueError:
+                    raise ManagementError('请输入有效网站地址') from None
+                if identity in identities and (not before or account_key(before) != identity):
+                    uses['账号 ' + str(index)] = identities[identity]
+        if action == 'save':
+            original = rows.get(env, {}).get('proxy') or 'direct'
+            endpoint = args.get('proxy') or 'direct'
+            fields = args.get('proxy_fields')
+            if fields is not None or endpoint != original:
+                service = self.manager.proxy_settings
+                entries = service.read()
+                def address(proxy):
+                    info = service.fields(proxy, entries)
+                    return (info['host'].casefold(), info['port']) if info.get('host') else None
+                if fields is not None:
+                    endpoint = service.normalize(fields, original)['proxy']
+                target = address(endpoint)
+                if target and target != address(original):
+                    others = {owner for owner, row in rows.items() if owner != env
+                              and address(row.get('proxy') or 'direct') == target}
+                    if others:
+                        uses['代理'] = others
+        return {label: [[key, rows[key].get('display_name') or key] for key in sorted(users)]
+                for label, users in uses.items()}
+
     def _prepare(self, tool, arguments, request_id, session):
         spec=BY_NAME.get(tool)
         if not spec: raise ManagementError('未知的环境管理工具',404)
@@ -136,9 +186,16 @@ class EnvironmentAgentService:
             read=True
             if action=='get': known(a['env_id'])
         elif action=='save':
-            create=a.get('create_only',not a.get('env_id'))
+            create=a.get('create_only',not a.get('env_id', '').strip())
             if create:
-                a.setdefault('env_id','env-'+secrets.token_hex(12));a['create_only']=True
+                if 'revision' in a and not a.get('env_id', '').strip():
+                    raise ManagementError('编辑环境必须提供环境编号')
+                missing = [key for key in ('env_id', 'display_name') if not a.get(key, '').strip()]
+                if missing:
+                    defaults = self.manager.suggest_name()
+                    for key in missing:
+                        a[key] = defaults[key]
+                a['create_only']=True
                 if a['env_id'] in rows: raise ManagementError('环境编号已经存在，不能覆盖新建',409)
                 if not a.get('fingerprint_seed'): a['fingerprint_seed']=secrets.token_hex(32)
                 if any(r.get('fingerprint_seed')==a['fingerprint_seed'] for r in rows.values()):
@@ -188,7 +245,8 @@ class EnvironmentAgentService:
                             risk('account_identity','修改账号或平台将更换隔离会话，并清除旧密码和2FA。')
                             u['confirm_identity_change']=True
                         if u.get('url',current.get('url'))!=current.get('url'):
-                            risk('account_site_change','将修改已有账号的网站地址；之后本机填写会使用新网站，请确认域名可信。')
+                            risk('account_site_change','将修改已有账号的网站地址。更换域名会清除原凭据并启用独立会话，请确认新地址可信。')
+                            u['confirm_identity_change']=True
                         if any(u.get(k+'_action') in ('replace','clear') or u.get(k) for k in ('password','otp_secret')):
                             risk('credential_overwrite','将替换或清除已保存账号的密码/2FA，旧密钥不会自动恢复。')
                     else: u.setdefault('client_id','agent-'+request_id[:32]+'-'+str(i))
@@ -274,7 +332,13 @@ class EnvironmentAgentService:
         if not read:
             for env in envs:
                 checks.setdefault(env,revision(rows[env]) if env in rows else None)
+        uses = self._manual_usage(action, a, rows)
+        if uses:
+            details = '。'.join(label + '已用于' + '、'.join(name + '（' + key + '）' for key, name in owners)
+                               for label, owners in uses.items())
+            risk('resource_reuse', details + '。是否继续添加？新录入的账号单独保存，不会读取或覆盖已有凭据。')
         return {'action':action,'arguments':a,'risks':risks,'warnings':warnings,'read':read and not sensitive,
+                'resource_usage':uses,
                 'sensitive':sensitive,'browser':browser,'env_ids':list(dict.fromkeys(envs)),
                 'env_checks':checks,'account_checks':account_checks,'changes':changes}
 
@@ -336,6 +400,8 @@ class EnvironmentAgentService:
             env,aid=key.split(':',1)
             current=next((a for a in self.manager._workspace().list(env) if a['account_id']==aid),None)
             if not current or current.get('revision')!=expected: raise ManagementError('确认期间账号已变化，请重新读取',409,conflict=True)
+        if plan.get('resource_usage', {}) != self._manual_usage(plan['action'], plan['arguments'], rows):
+            raise ManagementError('确认期间账号或代理的使用环境已变化，请重新核对后再操作',409,conflict=True)
         if plan['browser']: self._scope(plan['session_id'],plan['arguments']['env_id'])
 
     def _execute(self, plan):

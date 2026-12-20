@@ -12989,11 +12989,57 @@ index 3db2893fdc..420d4f323b 100644
  
    ~BrowsingInstance();
  
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+index d20c526dc7..74279de651 100644
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -11768,12 +11768,24 @@ NavigationRequest::BuildClientSecurityStateForCommittedDocument() {
+ }
+ 
+ std::string NavigationRequest::GetUserAgentOverride() {
+-  return is_overriding_user_agent()
+-             ? frame_tree_node_->navigator()
+-                   .GetDelegate()
+-                   ->GetUserAgentOverride(frame_tree_node_->frame_tree())
+-                   .ua_string_override
+-             : std::string();
++  if (is_overriding_user_agent()) {
++    const auto& override_value =
++        frame_tree_node_->navigator()
++            .GetDelegate()
++            ->GetUserAgentOverride(frame_tree_node_->frame_tree())
++            .ua_string_override;
++    if (!override_value.empty()) {
++      return override_value;
++    }
++  }
++  // The fixed SiteInstance already identifies the partition on first load,
++  // before a destination RenderFrameHost is available.
++  return StoragePartition::GetUserAgentForConfig(
++      frame_tree_node_->navigator().controller().GetBrowserContext(),
++      frame_tree_node_->current_frame_host()
++          ->GetSiteInstance()
++          ->GetSecurityPrincipal()
++          .GetStoragePartitionConfig());
+ }
+ 
+ NavigationControllerImpl* NavigationRequest::GetNavigationController() const {
 diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
-index 5dbe1126f6..4e05dfdfbf 100644
+index 5dbe1126f6..1ffba3a32a 100644
 --- a/content/browser/renderer_host/render_process_host_impl.cc
 +++ b/content/browser/renderer_host/render_process_host_impl.cc
-@@ -3820,6 +3820,7 @@ void RenderProcessHostImpl::AppendRendererCommandLine(
+@@ -2069,7 +2069,9 @@ bool RenderProcessHostImpl::Init() {
+   TRACE_EVENT("navigation", "RenderProcessHostImpl::Init",
+               perfetto::Flow::Global(trace_id));
+   GetRendererInterface()->InitializeRenderer(
+-      GetContentClient()->browser()->GetUserAgent(),
++      StoragePartition::GetUserAgentForConfig(
++          GetBrowserContext(), storage_partition_impl_->GetConfig(),
++          GetContentClient()->browser()->GetUserAgent()),
+       GetContentClient()->browser()->GetUserAgentMetadata(),
+       storage_partition_impl_->cors_exempt_header_list(),
+       GetContentClient()->browser()->GetOriginTrialsSettings(), cpu_tier,
+@@ -3820,6 +3822,7 @@ void RenderProcessHostImpl::AppendRendererCommandLine(
    GetContentClient()->browser()->AppendExtraCommandLineSwitches(
        command_line, GetDeprecatedID());
  
@@ -13001,7 +13047,7 @@ index 5dbe1126f6..4e05dfdfbf 100644
    if (IsPdf())
      command_line->AppendSwitch(switches::kPdfRenderer);
  
-@@ -3838,9 +3839,24 @@ void RenderProcessHostImpl::AppendRendererCommandLine(
+@@ -3838,9 +3841,24 @@ void RenderProcessHostImpl::AppendRendererCommandLine(
        *base::CommandLine::ForCurrentProcess();
    PropagateBrowserCommandLineToRenderer(browser_command_line, command_line);
  
@@ -13029,6 +13075,22 @@ index 5dbe1126f6..4e05dfdfbf 100644
    command_line->AppendSwitchASCII(switches::kLang, locale);
  
    // A non-empty RendererCmdPrefix implies that Zygote is disabled.
+diff --git a/content/browser/service_worker/service_worker_version.cc b/content/browser/service_worker/service_worker_version.cc
+index de70e90d1f..5ed4eb733f 100644
+--- a/content/browser/service_worker/service_worker_version.cc
++++ b/content/browser/service_worker/service_worker_version.cc
+@@ -2823,6 +2823,11 @@ void ServiceWorkerVersion::StartWorkerInternal() {
+ 
+   ContentBrowserClient* browser_client = GetContentClient()->browser();
+   params->user_agent = browser_client->GetUserAgent();
++  if (auto* partition = context_->wrapper()->storage_partition()) {
++    params->user_agent = StoragePartition::GetUserAgentForConfig(
++        context_->wrapper()->browser_context(), partition->GetConfig(),
++        std::move(params->user_agent));
++  }
+   params->ua_metadata = browser_client->GetUserAgentMetadata();
+   params->is_installed = IsInstalled(status_);
+   params->script_url_to_skip_throttling = updated_script_url_;
 diff --git a/content/browser/site_instance_impl.cc b/content/browser/site_instance_impl.cc
 index 96447a941e..205cc96690 100644
 --- a/content/browser/site_instance_impl.cc
@@ -13058,10 +13120,26 @@ index 96447a941e..205cc96690 100644
    // Note: The |allow_default_instance| value used here MUST match the value
    // used in DoesSiteForURLMatch().
 diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
-index aa72cfddeb..8ad616e281 100644
+index aa72cfddeb..a297cc417f 100644
 --- a/content/browser/storage_partition_impl.cc
 +++ b/content/browser/storage_partition_impl.cc
-@@ -21,6 +21,7 @@
+@@ -7,6 +7,7 @@
+ #include <stdint.h>
+ 
+ #include <functional>
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -14,6 +15,7 @@
+ #include <vector>
+ 
+ #include "base/barrier_callback.h"
++#include "base/supports_user_data.h"
+ #include "base/barrier_closure.h"
+ #include "base/check_deref.h"
+ #include "base/command_line.h"
+@@ -21,6 +23,7 @@
  #include "base/feature_list.h"
  #include "base/functional/bind.h"
  #include "base/functional/callback_helpers.h"
@@ -13069,7 +13147,7 @@ index aa72cfddeb..8ad616e281 100644
  #include "base/functional/concurrent_closures.h"
  #include "base/location.h"
  #include "base/logging.h"
-@@ -136,7 +137,11 @@
+@@ -136,7 +139,11 @@
  #include "net/base/auth.h"
  #include "net/base/features.h"
  #include "net/base/net_errors.h"
@@ -13081,7 +13159,65 @@ index aa72cfddeb..8ad616e281 100644
  #include "net/disk_cache/backend_experiment.h"
  #include "net/disk_cache/buildflags.h"
  #include "net/ssl/client_cert_store.h"
-@@ -3344,6 +3349,87 @@ void StoragePartitionImpl::ResetURLLoaderFactories() {
+@@ -942,8 +949,57 @@ LocalNetworkAccessResolution ResolveLocalNetworkAccess(
+   return {LocalNetworkAccessDecision::kBlock};
+ }
+ 
++// Context-owned and registered before creating renderers. Using configuration
++// keys also covers service workers that run without any live WebContents.
++struct PartitionAgents : base::SupportsUserData::Data {
++  std::map<StoragePartitionConfig, std::string> overrides;
++};
++const char kPartitionAgentsKey = 0;
++
+ }  // namespace
+ 
++// static
++void StoragePartition::SetUserAgentForConfig(
++    BrowserContext* context,
++    const StoragePartitionConfig& config,
++    std::string user_agent) {
++  DCHECK_CURRENTLY_ON(BrowserThread::UI);
++  if (!context || config.is_default()) {
++    return;
++  }
++  auto* agents = static_cast<PartitionAgents*>(
++      context->GetUserData(&kPartitionAgentsKey));
++  if (!agents) {
++    auto data = std::make_unique<PartitionAgents>();
++    agents = data.get();
++    context->SetUserData(&kPartitionAgentsKey, std::move(data));
++  }
++  if (user_agent.empty()) {
++    agents->overrides.erase(config);
++  } else {
++    agents->overrides.insert_or_assign(config, std::move(user_agent));
++  }
++}
++
++// static
++std::string StoragePartition::GetUserAgentForConfig(
++    BrowserContext* context,
++    const StoragePartitionConfig& config,
++    std::string fallback) {
++  DCHECK_CURRENTLY_ON(BrowserThread::UI);
++  if (context && !config.is_default()) {
++    const auto* agents = static_cast<const PartitionAgents*>(
++        context->GetUserData(&kPartitionAgentsKey));
++    if (agents) {
++      const auto it = agents->overrides.find(config);
++      if (it != agents->overrides.end()) {
++        return it->second;
++      }
++    }
++  }
++  return fallback;
++}
++
+ // Static.
+ storage::QuotaClientTypes StoragePartitionImpl::GenerateQuotaClientTypes(
+     uint32_t remove_mask) {
+@@ -3344,6 +3400,87 @@ void StoragePartitionImpl::ResetURLLoaderFactories() {
        ->Reset();
  }
  
@@ -13169,15 +13305,18 @@ index aa72cfddeb..8ad616e281 100644
  void StoragePartitionImpl::ClearBluetoothAllowedDevicesMap() {
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
    CHECK(initialized_);
-@@ -3551,7 +3637,7 @@ void StoragePartitionImpl::InitNetworkContext() {
+@@ -3551,8 +3688,10 @@ void StoragePartitionImpl::InitNetworkContext() {
        cert_verifier_creation_params =
            cert_verifier::mojom::CertVerifierCreationParams::New();
    GetContentClient()->browser()->ConfigureNetworkContextParams(
 -      browser_context_, is_in_memory(), relative_partition_path_,
 +      browser_context_, is_in_memory(), relative_partition_path_, config_,
        context_params.get(), cert_verifier_creation_params.get());
++  context_params->user_agent = StoragePartition::GetUserAgentForConfig(
++      browser_context_, config_, std::move(context_params->user_agent));
    // Should be initialized with existing per-profile CORS access lists.
    DCHECK(context_params->cors_origin_access_list.empty())
+       << "NetworkContextParams::cors_origin_access_list should be populated "
 diff --git a/content/browser/storage_partition_impl.h b/content/browser/storage_partition_impl.h
 index 55e9116fe2..45925fd667 100644
 --- a/content/browser/storage_partition_impl.h
@@ -13239,6 +13378,22 @@ index 788df9dce1..f3638766c8 100644
    return renderer_preferences_;
  }
  
+diff --git a/content/browser/worker_host/shared_worker_host.cc b/content/browser/worker_host/shared_worker_host.cc
+index 673f6767b7..b337f2c3c7 100644
+--- a/content/browser/worker_host/shared_worker_host.cc
++++ b/content/browser/worker_host/shared_worker_host.cc
+@@ -512,7 +512,10 @@ void SharedWorkerHost::Start(
+       instance_.worker_storage_key().origin(),
+       creator_policy_container_host_ &&
+           creator_policy_container_host_->policies().is_web_secure_context,
+-      GetContentClient()->browser()->GetUserAgent(),
++      StoragePartition::GetUserAgentForConfig(
++          GetProcessHost()->GetBrowserContext(),
++          GetProcessHost()->GetStoragePartition()->GetConfig(),
++          GetContentClient()->browser()->GetUserAgent()),
+       GetContentClient()->browser()->GetUserAgentMetadata(),
+       devtools_handle_->pause_on_start(), devtools_handle_->dev_tools_token(),
+       std::move(renderer_preferences), std::move(preference_watcher_receiver),
 diff --git a/content/public/browser/content_browser_client.cc b/content/public/browser/content_browser_client.cc
 index 2a00f93180..bd174aabf8 100644
 --- a/content/public/browser/content_browser_client.cc
@@ -13327,10 +13482,35 @@ index b9a2b7cc06..743c10f4ad 100644
        cert_verifier::mojom::CertVerifierCreationParams*
            cert_verifier_creation_params);
 diff --git a/content/public/browser/storage_partition.h b/content/public/browser/storage_partition.h
-index b5ccd48cfa..b494ca9268 100644
+index b5ccd48cfa..306fc44e8c 100644
 --- a/content/public/browser/storage_partition.h
 +++ b/content/public/browser/storage_partition.h
-@@ -338,6 +338,10 @@ class CONTENT_EXPORT StoragePartition {
+@@ -8,6 +8,7 @@
+ #include <stdint.h>
+ 
+ #include <set>
++#include <string>
+ 
+ #include "base/functional/callback_forward.h"
+ #include "base/observer_list_types.h"
+@@ -93,6 +94,16 @@ class NavigationRequest;
+ // the cookies, localStorage, etc., that normal web renderers have access to.
+ class CONTENT_EXPORT StoragePartition {
+  public:
++  // Optional UI-thread user agent scoped to one browser context and one
++  // storage partition. An empty override restores the embedder's defaults.
++  static void SetUserAgentForConfig(BrowserContext* context,
++                                    const StoragePartitionConfig& config,
++                                    std::string user_agent);
++  static std::string GetUserAgentForConfig(
++      BrowserContext* context,
++      const StoragePartitionConfig& config,
++      std::string fallback = {});
++
+   // Returns the StoragePartitionConfig that represents this StoragePartition.
+   virtual const StoragePartitionConfig& GetConfig() const = 0;
+ 
+@@ -338,6 +349,10 @@ class CONTENT_EXPORT StoragePartition {
    // Resets all URLLoaderFactories bound to this partition's network context.
    virtual void ResetURLLoaderFactories() = 0;
  
@@ -14844,3 +15024,360 @@ index 7788473df7..cbd0204822 100644
    String ToDataURL(const ImageEncodingMimeType mime_type,
                     const double& quality) const;
    bool EncodeImage(const ImageEncodingMimeType mime_type,
+diff --git a/chrome/browser/extensions/api/tabs/tabs_api.cc b/chrome/browser/extensions/api/tabs/tabs_api.cc
+--- a/chrome/browser/extensions/api/tabs/tabs_api.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_api.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/browser/bluebean_scope.h"
+ #include "chrome/browser/extensions/api/tabs/tabs_api.h"
+ 
+ #include "base/metrics/histogram_functions.h"
+@@ -524,7 +525,8 @@
+     return RespondNow(Error(ExtensionTabUtil::kTabStripNotEditableError));
+   }
+   ::tabs::TabInterface* tab = tab_list->GetActiveTab();
+-  if (!tab) {
++  if (!tab || (extension() && !bluebean::AllowsPage(
++                                 tab->GetContents(), extension()->id()))) {
+     return RespondNow(Error(tabs_constants::kNoSelectedTabError));
+   }
+ 
+@@ -721,6 +723,9 @@
+ bool TabsQueryFunction::MatchesTab(::tabs::TabInterface* candidate_tab,
+                                    const URLPatternSet& target_url_patterns) {
+   content::WebContents* web_contents = candidate_tab->GetContents();
++  if (extension() && !bluebean::AllowsPage(web_contents, extension()->id())) {
++    return false;
++  }
+ 
+   if (!web_contents) {
+     return false;
+@@ -2607,6 +2612,10 @@
+   }
+   content::WebContents* contents = tab->GetContents();
+ 
++  if (!bluebean::AllowsPage(contents, extension()->id())) {
++    *error = "Extension is unavailable in this environment.";
++    return nullptr;
++  }
+   if (!extension()->permissions_data()->CanCaptureVisiblePage(
+           contents->GetLastCommittedURL(),
+           sessions::SessionTabHelper::IdForTab(contents).id(), error,
+diff --git a/chrome/browser/extensions/browser_extension_window_controller.cc b/chrome/browser/extensions/browser_extension_window_controller.cc
+--- a/chrome/browser/extensions/browser_extension_window_controller.cc
++++ b/chrome/browser/extensions/browser_extension_window_controller.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/browser/bluebean_scope.h"
+ #include "chrome/browser/extensions/browser_extension_window_controller.h"
+ 
+ #include <optional>
+@@ -253,6 +254,9 @@
+ 
+   for (int i = 0; i < tab_count; ++i) {
+     content::WebContents* web_contents = tab_list_->GetTab(i)->GetContents();
++    if (extension && !bluebean::AllowsPage(web_contents, extension->id())) {
++      continue;
++    }
+ 
+ #if BUILDFLAG(IS_ANDROID)
+     // TODO(http://crbug.com/453008083): Remove feature flags
+diff --git a/chrome/browser/resources/extensions/BUILD.gn b/chrome/browser/resources/extensions/BUILD.gn
+--- a/chrome/browser/resources/extensions/BUILD.gn
++++ b/chrome/browser/resources/extensions/BUILD.gn
+@@ -24,6 +24,7 @@
+     "activity_log/activity_log_stream_item.html.ts",
+     "activity_log/activity_log_stream_item.ts",
+     "async_map_directive.ts",
++    "bluebean_scope.ts",
+     "code_section.html.ts",
+     "code_section.ts",
+     "detail_view.html.ts",
+diff --git a/chrome/browser/resources/extensions/extensions.ts b/chrome/browser/resources/extensions/extensions.ts
+--- a/chrome/browser/resources/extensions/extensions.ts
++++ b/chrome/browser/resources/extensions/extensions.ts
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ import './manager.js';
++import './bluebean_scope.js';
+ 
+ export {COLORS_CSS_SELECTOR} from 'chrome://resources/cr_components/color_change_listener/colors_css_updater.js';
+ export {CrCheckboxElement} from 'chrome://resources/cr_elements/cr_checkbox/cr_checkbox.js';
+diff --git a/chrome/browser/ui/extensions/extension_action_view_model.cc b/chrome/browser/ui/extensions/extension_action_view_model.cc
+--- a/chrome/browser/ui/extensions/extension_action_view_model.cc
++++ b/chrome/browser/ui/extensions/extension_action_view_model.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/browser/bluebean_scope.h"
+ #include "chrome/browser/ui/extensions/extension_action_view_model.h"
+ 
+ #include <memory>
+@@ -409,7 +410,8 @@
+ 
+ bool ExtensionActionViewModel::IsEnabled(
+     content::WebContents* web_contents) const {
+-  if (!ExtensionIsValid()) {
++  if (!ExtensionIsValid() ||
++      !extensions::bluebean::AllowsPage(web_contents, extension_->id())) {
+     return false;
+   }
+ 
+@@ -758,6 +760,12 @@
+   }
+ 
+   content::WebContents* const web_contents = GetCurrentWebContents();
++  if (!extensions::bluebean::AllowsPage(web_contents, extension_->id())) {
++    if (callback) {
++      std::move(callback).Run(nullptr);
++    }
++    return;
++  }
+   const int tab_id = sessions::SessionTabHelper::IdForTab(web_contents).id();
+   CHECK(extension_action_->GetIsVisible(tab_id), base::NotFatalUntil::M162);
+   CHECK(extension_action_->HasPopup(tab_id), base::NotFatalUntil::M162);
+diff --git a/chrome/browser/ui/webui/extensions/extensions_ui.cc b/chrome/browser/ui/webui/extensions/extensions_ui.cc
+--- a/chrome/browser/ui/webui/extensions/extensions_ui.cc
++++ b/chrome/browser/ui/webui/extensions/extensions_ui.cc
+@@ -21,6 +21,7 @@
+ #include "chrome/browser/extensions/permissions_url_constants.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/ui_features.h"
++#include "chrome/browser/ui/webui/extensions/bluebean_scope_handler.h"
+ #include "chrome/browser/ui/webui/extensions/sidebar_promos.h"
+ #include "chrome/browser/ui/webui/favicon_source.h"
+ #include "chrome/browser/ui/webui/managed_ui_handler.h"
+@@ -574,6 +575,7 @@
+ 
+   source = CreateAndAddExtensionsSource(profile, *in_dev_mode_);
+   ManagedUIHandler::Initialize(web_ui, source);
++  web_ui->AddMessageHandler(std::make_unique<BlueBeanScopeHandler>());
+ 
+   // Need to allow <object> elements so that the <extensionoptions> browser
+   // plugin can be loaded within chrome://extensions.
+diff --git a/extensions/browser/api/declarative_net_request/ruleset_manager.cc b/extensions/browser/api/declarative_net_request/ruleset_manager.cc
+--- a/extensions/browser/api/declarative_net_request/ruleset_manager.cc
++++ b/extensions/browser/api/declarative_net_request/ruleset_manager.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/browser/bluebean_scope.h"
+ #include "extensions/browser/api/declarative_net_request/ruleset_manager.h"
+ 
+ #include <algorithm>
+@@ -290,6 +291,10 @@
+                                        : WebRequestResourceType::MAIN_FRAME;
+ 
+   for (ExtensionRulesetData& ruleset : rulesets_) {
++    if (!bluebean::AllowsPage(content::WebContents::FromRenderFrameHost(host),
++                              ruleset.extension_id)) {
++      continue;
++    }
+     // For navigation requests, `CanExtensionAccessURL` only checks host
+     // permissions for the URL, not the initiator. However, the initiator is
+     // still passed in so that navigations initiated by policy-blocked or
+@@ -646,6 +651,10 @@
+     const WebRequestInfo& request,
+     bool is_incognito_context,
+     PageAccess& host_permission_access) const {
++  if (!bluebean::AllowsTab(browser_context_, ruleset.extension_id,
++                           request.frame_data.tab_id)) {
++    return false;
++  }
+   // Extensions should not generally have access to non-main-frame requests
+   // initiated by other extensions, though the --extensions-on-chrome-urls
+   // switch overrides that restriction.
+diff --git a/extensions/browser/api/web_request/extension_web_request_event_router.cc b/extensions/browser/api/web_request/extension_web_request_event_router.cc
+--- a/extensions/browser/api/web_request/extension_web_request_event_router.cc
++++ b/extensions/browser/api/web_request/extension_web_request_event_router.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/browser/bluebean_scope.h"
+ #include "extensions/browser/api/web_request/extension_web_request_event_router.h"
+ 
+ #include <algorithm>
+@@ -3104,6 +3105,11 @@
+     return false;
+   }
+ 
++  if (!bluebean::AllowsTab(&browser_context, listener.id.extension_id,
++                           request.frame_data.tab_id)) {
++    return false;
++  }
++
+   // Check if the tab id and window id match, if they were set in the
+   // listener params.
+   if (listener.filter.tab_id != -1 &&
+diff --git a/extensions/browser/event_router.cc b/extensions/browser/event_router.cc
+--- a/extensions/browser/event_router.cc
++++ b/extensions/browser/event_router.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/browser/bluebean_scope.h"
+ #include "extensions/browser/event_router.h"
+ 
+ #include <stddef.h>
+@@ -1455,6 +1456,11 @@
+                                          int worker_thread_id,
+                                          std::unique_ptr<Event> event,
+                                          bool did_enqueue) {
++  if (!extension_id.empty() &&
++      !bluebean::AllowsEvent(process->GetBrowserContext(), extension_id,
++                             event->event_name, event->args())) {
++    return;
++  }
+   if (!event->exclude_process_id.is_null() &&
+       event->exclude_process_id == process->GetID()) {
+     return;
+diff --git a/extensions/browser/extension_function_dispatcher.cc b/extensions/browser/extension_function_dispatcher.cc
+--- a/extensions/browser/extension_function_dispatcher.cc
++++ b/extensions/browser/extension_function_dispatcher.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/browser/bluebean_scope.h"
+ #include "extensions/browser/extension_function_dispatcher.h"
+ 
+ #include <algorithm>
+@@ -341,6 +342,20 @@
+     }
+   }
+ 
++  if (extension) {
++    const bool page_sender =
++        params->context_type == mojom::ContextType::kContentScript ||
++        params->context_type == mojom::ContextType::kUserScript;
++    if (!bluebean::AllowsCall(browser_context_, extension->id(),
++                              page_sender ? render_frame_host : nullptr,
++                              params->name, params->arguments)) {
++      ResponseCallbackOnError(std::move(callback),
++                              ExtensionFunction::ResponseType::kFailed,
++                              "Extension is unavailable in this environment.");
++      return;
++    }
++  }
++
+   const bool is_worker_request = IsRequestFromServiceWorker(*params);
+ 
+   scoped_refptr<ExtensionFunction> function = CreateExtensionFunction(
+diff --git a/extensions/browser/permissions/active_tab_permission_granter.cc b/extensions/browser/permissions/active_tab_permission_granter.cc
+--- a/extensions/browser/permissions/active_tab_permission_granter.cc
++++ b/extensions/browser/permissions/active_tab_permission_granter.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/browser/bluebean_scope.h"
+ #include "extensions/browser/permissions/active_tab_permission_granter.h"
+ 
+ #include <set>
+@@ -133,6 +134,9 @@
+ ActiveTabPermissionGranter::~ActiveTabPermissionGranter() = default;
+ 
+ void ActiveTabPermissionGranter::GrantIfRequested(const Extension* extension) {
++  if (!bluebean::AllowsPage(web_contents(), extension->id())) {
++    return;
++  }
+   if (IsGranted(extension)) {
+     return;
+   }
+diff --git a/extensions/browser/script_executor.cc b/extensions/browser/script_executor.cc
+--- a/extensions/browser/script_executor.cc
++++ b/extensions/browser/script_executor.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/browser/bluebean_scope.h"
+ #include "extensions/browser/script_executor.h"
+ 
+ #include <algorithm>
+@@ -470,6 +471,15 @@
+     ScriptFinishedCallback callback) {
+   const Extension* extension = nullptr;
+   if (host_id.type == mojom::HostID::HostType::kExtensions) {
++    if (!bluebean::AllowsPage(web_contents_, host_id.id)) {
++      if (callback) {
++        std::vector<FrameResult> rejected(1);
++        rejected.front().frame_id = frame_ids.empty() ? 0 : *frame_ids.begin();
++        rejected.front().error = "Extension is unavailable in this environment.";
++        std::move(callback).Run(std::move(rejected));
++      }
++      return;
++    }
+     // Don't execute if the extension has been unloaded.
+     extension = ExtensionRegistry::Get(web_contents_->GetBrowserContext())
+                     ->enabled_extensions()
+diff --git a/extensions/browser/user_script_loader.cc b/extensions/browser/user_script_loader.cc
+--- a/extensions/browser/user_script_loader.cc
++++ b/extensions/browser/user_script_loader.cc
+@@ -37,6 +37,9 @@
+ #if BUILDFLAG(ENABLE_GUEST_VIEW)
+ #include "extensions/browser/guest_view/web_view/web_view_renderer_state.h"
+ #endif
++
++#include "base/no_destructor.h"
++#include "extensions/browser/bluebean_scope.inc"
+ 
+ using content::BrowserThread;
+ using content::BrowserContext;
+@@ -292,6 +295,16 @@
+   SendUpdateIfNeeded(process_host);
+ }
+ 
++void UserScriptLoader::RefreshBlueBeanScope() {
++  if (!initial_load_complete()) {
++    return;
++  }
++  for (auto it = content::RenderProcessHost::AllHostsIterator();
++       !it.IsAtEnd(); it.Advance()) {
++    SendUpdateIfNeeded(it.GetCurrentValue());
++  }
++}
++
+ void UserScriptLoader::SendUpdateIfNeeded(
+     content::RenderProcessHost* process_host) {
+   if (!ExtensionsBrowserClient::Get()->IsSameContext(
+@@ -641,7 +654,15 @@
+   }
+ #endif
+ 
+-  if (!use_custom_region) {
++  if (host_id().type == mojom::HostID::HostType::kExtensions &&
++      !bluebean::AllowsPartition(process->GetBrowserContext(), host_id().id,
++                                 process->GetStoragePartition()->GetConfig())) {
++    // Clearing an existing renderer is essential when a user narrows a scope.
++    // Reusing one immutable empty bundle keeps the cost per process bounded.
++    static const base::NoDestructor<base::ReadOnlySharedMemoryRegion> empty(
++        Serialize(UserScriptList()));
++    region_for_process = empty->Duplicate();
++  } else if (!use_custom_region) {
+     region_for_process = shared_memory.Duplicate();
+   }
+ 
+diff --git a/extensions/browser/user_script_loader.h b/extensions/browser/user_script_loader.h
+--- a/extensions/browser/user_script_loader.h
++++ b/extensions/browser/user_script_loader.h
+@@ -97,6 +97,9 @@
+   // WebViewContentScriptManager makes this non-trivial.
+   void RemoveScripts(const std::set<std::string>& script_ids,
+                      ScriptsLoadedCallback callback);
++
++  // Re-evaluate this extension after an environment selection changes.
++  void RefreshBlueBeanScope();
+ 
+   // Returns true if the scripts for this loader's HostID have been loaded.
+   bool HasLoadedScripts() const;

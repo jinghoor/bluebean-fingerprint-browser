@@ -1,13 +1,9 @@
 """Launch and supervise the DSH web workbench for the product's own home.
 
-Why this exists: the workbench is `dsh web` (profile `web`) served from a product-private DSH home
-(`.dsh-home`), never the operator's `~/.dsh`. Two measured details drive the implementation:
-
-  * the URL is printed with a one-time `?token=`; the server answers 200 and sets a `dsh-auth-*` cookie,
-    then rejects token-less requests with 401. A probe that ignores cookies reports 401 even when the
-    server is healthy, so `probe()` keeps a cookie jar.
-  * the model key comes from `.deepseek-key` and is injected into the child environment. Verified with
-    `dsh headless "Reply with exactly OK"` -> `OK` in 2.6 s against this same home.
+The workbench uses a product-private DSH home. A trip through the launch URL
+issues a persistent browser login. Ordinary starts check only the owned local
+listener and leave authentication to the browser. The explicit --check command
+also tests the authenticated shell and agent API.
 
     python _dsh_web.py --check      # is it up? prints url/port/pid
     python _dsh_web.py --start      # start if needed, then print url
@@ -19,11 +15,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import http.cookiejar
 import json
 import os
 import pathlib
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -45,15 +43,16 @@ BIN = str(DSH_BIN)
 HOME = DATA_ROOT / "DSH"
 STATE = DATA_ROOT / ".dsh-web.json"
 LOG = DATA_ROOT / "logs" / "dsh-web.log"
-URL_PATTERN = re.compile(r"dsh web:\s+(http://[0-9.]+:\d+/\?token=[A-Za-z0-9_\-]+)")
+URL_PATTERN = re.compile(r"dsh web:\s+(http://127\.0\.0\.1:\d+/\?token=[A-Za-z0-9_\-]+)(?=\s)")
 
 
 def load_state() -> dict:
     if not STATE.exists():
         return {}
     try:
-        return json.loads(STATE.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        value = json.loads(STATE.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
         return {}
 
 
@@ -66,6 +65,30 @@ def process_alive(pid: int) -> bool:
     if not pid:
         return False
     return bool(process_identity(pid).get("alive"))
+
+
+def listener_status(url: str, timeout: float = 1.5) -> tuple[bool, str]:
+    """Check only DSH's protected loopback listener, never sign in or redirect.
+
+    The bundled server returns 401 to an anonymous HEAD /. This is enough to
+    attach a browser after verifying process ownership. It says nothing about
+    the authenticated agent API or whether the renderer has mounted.
+    """
+    try:
+        endpoint = urllib.parse.urlsplit(url)
+        port = endpoint.port
+        if (not port or endpoint.scheme != "http" or
+                endpoint.netloc != f"127.0.0.1:{port}" or endpoint.path != "/"):
+            return False, "invalid local workbench address"
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            connection.request("HEAD", "/")
+            with connection.getresponse() as reply:
+                return reply.status == 401, f"listener HTTP {reply.status}"
+        finally:
+            connection.close()
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return False, type(exc).__name__
 
 
 def probe(url: str, timeout: float = 8.0) -> tuple[bool, str]:
@@ -134,7 +157,7 @@ def api_key() -> str:
 
 def plugin_signature() -> str:
     digest = hashlib.sha256()
-    for relative in ("lan_plugin/index.js", "lan_plugin/environment-tools.json",
+    for relative in ("lan_plugin/index.js", "lan_plugin/addons.js", "lan_plugin/environment-tools.json",
                      "lan_seats/lib/client.js"):
         digest.update((APP_ROOT / relative).read_bytes())
     return digest.hexdigest()
@@ -146,11 +169,15 @@ def bridge_signature() -> str:
 
 
 def owns_state(state: dict) -> bool:
-    identity = process_identity(int(state.get("pid") or 0))
-    return bool(identity.get("alive") and
-                state.get("home") == str(HOME) and state.get("app_root") == str(APP_ROOT.resolve()) and
-                state.get("process_started") == identity.get("started") and
-                pathlib.Path(identity.get("image", "")).resolve() == DSH_EXE.resolve())
+    pid = state.get("pid")
+    if (type(pid) is not int or not 0 < pid <= 0xffffffff or
+            not state.get("process_started") or state.get("home") != str(HOME) or
+            state.get("app_root") != str(APP_ROOT.resolve())):
+        return False
+    identity = process_identity(pid)
+    return bool(identity.get("alive") and identity.get("image") and
+                state["process_started"] == identity.get("started") and
+                pathlib.Path(identity["image"]).resolve() == DSH_EXE.resolve())
 
 
 def sync_seat_plugin() -> None:
@@ -176,16 +203,53 @@ def sync_seat_plugin() -> None:
     atomic_text(installed, text)
 
 
-def start(timeout: float = 120.0) -> dict:
+def reusable_port(previous: dict) -> int:
+    """Let this profile reopen its own origin if the OS still allows it."""
+    port = previous.get("port")
+    if (previous.get("home") != str(HOME) or
+            previous.get("app_root") != str(APP_ROOT.resolve()) or
+            type(port) is not int or not 1024 <= port <= 65535 or
+            not str(previous.get("url", "")).startswith(f"http://127.0.0.1:{port}/?token=")):
+        return 0
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+            if os.name == "nt":
+                candidate.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            candidate.bind(("127.0.0.1", port))
+        return port
+    except OSError:
+        return 0
+
+
+def _launch_web(env: dict, port: int, deadline: float) -> tuple[subprocess.Popen, str]:
+    # Poll only this child's output and require a complete URL. A PIPE/readline
+    # can block past the deadline when the desktop launcher exits.
+    with LOG.open("ab") as log:
+        offset = log.tell()
+        process = subprocess.Popen(
+            [EXE, BIN, "web", "--host", "127.0.0.1", "--port", str(port), "--no-open"],
+            env=env, cwd=str(HERE), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+            creationflags=detached_no_window(), startupinfo=hidden_startup_info())
+    pending = ""
+    with LOG.open("rb") as output:
+        output.seek(offset)
+        while time.monotonic() < deadline:
+            pending += output.read(65536).decode("utf-8", "replace")
+            match = URL_PATTERN.search(pending)
+            if match:
+                return process, match.group(1)
+            pending = pending[-8192:]
+            if process.poll() is not None:
+                break
+            time.sleep(0.05)
+    return process, ""
+
+
+def start(timeout: float = 120.0, *, previous: dict | None = None) -> dict:
     prepare_profile()
     sync_seat_plugin()
     HOME.mkdir(parents=True, exist_ok=True)
     LOG.parent.mkdir(parents=True, exist_ok=True)
-    log = LOG.open("ab")
-    # Poll only this launch's log output. A PIPE/readline can block past the
-    # deadline and breaks when the short-lived desktop launcher exits.
-    offset = log.tell()
-
     env = dsh_environment(DATA_ROOT, HOME)
     bridge_config = DATA_ROOT / ".lan-bridge.json"
     if bridge_config.exists():
@@ -199,41 +263,30 @@ def start(timeout: float = 120.0) -> dict:
     if key:
         env["DEEPSEEK_API_KEY"] = key
 
-    process = subprocess.Popen(
-        [EXE, BIN, "web", "--host", "127.0.0.1", "--port", "0", "--no-open"],
-        env=env, cwd=str(HERE), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-        creationflags=detached_no_window(), startupinfo=hidden_startup_info())
-    log.close()
-
-    url = ""
     deadline = time.monotonic() + timeout
-    pending = ""
-    with LOG.open("rb") as output:
-        output.seek(offset)
-        while time.monotonic() < deadline and not url:
-            pending += output.read().decode("utf-8", "replace")
-            match = URL_PATTERN.search(pending)
-            if match:
-                url = match.group(1)
-                break
-            pending = pending[-8192:]
-            if process.poll() is not None:
-                break
-            time.sleep(0.05)
-
+    port = reusable_port(previous or {})
+    process, url = _launch_web(env, port, deadline)
+    if port and not url and process.poll() is not None and time.monotonic() < deadline:
+        # Another app may have bound it between preflight and DSH's bind.
+        # Use the new child's printed address, never a pre-existing listener.
+        process, url = _launch_web(env, 0, deadline)
     if not url:
-        process.terminate()
+        if process.poll() is None:
+            process.terminate()
         return {"ok": False, "error": "no URL printed by dsh web", "log": str(LOG)}
 
-    ok, detail = probe(url)
-    for delay in (1, 3):
-        if ok or process.poll() is not None or time.monotonic() + delay >= deadline:
+    delay = 0.05
+    detail = "listener timeout"
+    while process.poll() is None and (remaining := deadline - time.monotonic()) > 0:
+        ok, detail = listener_status(url, timeout=min(1.5, remaining))
+        if ok:
             break
-        time.sleep(delay)
-        ok, detail = probe(url)
-    if not ok:
-        process.terminate()
-        return {"ok": False, "error": f"probe failed: {detail}", "url": url}
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        delay = min(1.0, delay * 2)
+    else:
+        if process.poll() is None:
+            process.terminate()
+        return {"ok": False, "error": f"DSH listener failed: {detail}"}
 
     state = {"url": url, "pid": process.pid, "port": int(url.split(":")[2].split("/")[0]),
              "home": str(HOME), "started_at": int(time.time()), "probe": detail,
@@ -252,11 +305,12 @@ def prepare_profile() -> None:
     signature = plugin_signature()
     installed = all((target / "node_modules" / name / "package.json").is_file()
                     for name in ("lan-browser", "lan-seats"))
-    if installed and marker.is_file() and marker.read_text(encoding="utf-8").strip() == signature:
+    if (installed and (target / 'node_modules' / 'lan-browser' / 'addons.js').is_file()
+            and marker.is_file() and marker.read_text(encoding="utf-8").strip() == signature):
         return
     if installed:
         browser_plugin = target / "node_modules" / "lan-browser"
-        for filename in ("index.js", "environment-tools.json"):
+        for filename in ("index.js", "addons.js", "environment-tools.json"):
             atomic_text(browser_plugin / filename,
                         (APP_ROOT / "lan_plugin" / filename).read_text(encoding="utf-8"))
         sync_seat_plugin()
@@ -294,17 +348,22 @@ def prepare_profile() -> None:
 
 def stop() -> dict:
     state = load_state()
-    pid = int(state.get("pid") or 0)
+    pid = state.get("pid")
     if pid and owns_state(state):
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                       capture_output=True, text=True, creationflags=no_window())
-        time.sleep(0.8)
-        STATE.unlink(missing_ok=True)
+                       capture_output=True, creationflags=no_window())
+        deadline = time.monotonic() + 3
+        while owns_state(state):
+            if time.monotonic() >= deadline:
+                return {"ok": False, "error": "DSH is still running", "stopped": 0}
+            time.sleep(0.05)
+        if load_state() == state:
+            STATE.unlink(missing_ok=True)
         return {"ok": True, "stopped": pid}
     return {"ok": True, "stopped": 0, "foreign_state_ignored": bool(pid)}
 
 
-def ensure(*, recovery_only: bool = False) -> dict:
+def ensure(*, recovery_only: bool = False, attach: bool = True) -> dict:
     """Watchdog recovery may replace a dead service, never a live one."""
     with startup_lock(DATA_ROOT / ".dsh-startup.lock", timeout=180):
         state = load_state()
@@ -318,9 +377,11 @@ def ensure(*, recovery_only: bool = False) -> dict:
         compatible = (state.get("plugin_signature") == plugin_signature() and
                       state.get("bridge_signature") == bridge_signature() and
                       state.get("runtime_environment_version") == DSH_ENVIRONMENT_VERSION)
-        if owned and url:
-            ok, detail = probe(url)
+        if owned:
+            ok, detail = listener_status(url)
             if ok and compatible:
+                if not attach:
+                    return {**state, "ok": True, "reused": True, "probe": detail}
                 overlay = bind_overlay(url)
                 return {"ok": True, "reused": True, **state, "probe": detail,
                         "overlay_bound": bool(overlay.get("ok")),
@@ -328,13 +389,13 @@ def ensure(*, recovery_only: bool = False) -> dict:
             if not ok:
                 if owns_state(state):
                     return {"ok": False, "deferred": True,
-                            "error": "DSH is running but its API is not ready"}
+                            "error": "DSH is running but its listener is not ready"}
                 owned = False
-        if owned:
-            stop()
-        result = start()
+        if owned and not stop().get("ok"):
+            return {"ok": False, "deferred": True, "error": "DSH is still running"}
+        result = start(previous=state)
         # The watchdog refreshes only an existing panel, without opening it.
-        if result.get("ok") and not recovery_only:
+        if result.get("ok") and attach and not recovery_only:
             overlay = bind_overlay(str(result.get("url") or ""))
             result["overlay_bound"] = bool(overlay.get("ok"))
             if not overlay.get("ok"):
@@ -355,8 +416,11 @@ def main() -> int:
         print(json.dumps(stop(), ensure_ascii=False))
         return 0
     if args.restart:
-        stop()
-        print(json.dumps(start(), ensure_ascii=False))
+        previous = load_state()
+        if not stop().get("ok"):
+            print(json.dumps({"ok": False, "error": "DSH is still running"}))
+            return 2
+        print(json.dumps(start(previous=previous), ensure_ascii=False))
         return 0
     if args.check:
         state = load_state()

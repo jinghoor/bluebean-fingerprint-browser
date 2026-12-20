@@ -24,6 +24,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import lru_cache
+from io import BufferedReader
 from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,6 +34,7 @@ from _runtime_state import atomic_json
 sys.path.insert(0, str(Path(__file__).parent))
 from bluebean_paths import APP_ROOT, DATA_ROOT, PROFILE_DIR
 from browser_backend import BackgroundTabInUse, BrowserBackend, BrowserControlUnavailable  # noqa: E402
+from browser_results import compact_defaults, compact_result
 from dsh_sessions import SessionManager                              # noqa: E402
 from session_browser_scope import SessionBrowserScopes               # noqa: E402
 from bridge_runtime import source_revision
@@ -74,11 +77,14 @@ def load_token(port_hint: int) -> tuple[int, str]:
     if TOKEN_FILE.exists():
         data = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
         return port_hint, data["token"]
-    token = secrets.token_urlsafe(32)
-    TOKEN_FILE.write_text(json.dumps({"port": port_hint, "token": token},
-                                     indent=1), encoding="utf-8")
-    return port_hint, token
+    # First launch publishes one complete endpoint only after bind succeeds.
+    return port_hint, secrets.token_urlsafe(32)
 
+
+def publish_endpoint(port: int, token: str) -> None:
+    state = {"port": port, "token": token, "pid": os.getpid(),
+             "app_root": str(APP_ROOT.resolve()), "data_root": str(DATA_ROOT.resolve())}
+    atomic_json(TOKEN_FILE, state)
 
 
 MUTATING_STEPS = {"act", "type", "clear", "key", "select", "check", "range",
@@ -118,6 +124,12 @@ def page_url(value):
 def audit(record: dict) -> None:
     AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
     record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), **record}
+    if record.get("step") in {"type", "clipboard", "canvas", "dialog"}:
+        args = dict(record.get("args") or {})
+        for key in ("text", "prompt_text"):
+            if key in args:
+                args[key + "_length"] = len(str(args.pop(key)))
+        record["args"] = args
     with _AUDIT_LOCK, AUDIT_FILE.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
@@ -342,6 +354,24 @@ class Bridge:
         if acknowledged and acknowledged != env:
             raise RuntimeError(f"environment activation returned unexpected active environment: {acknowledged}")
 
+    def _execute_action(self, env, name, args, background_key):
+        if "target" not in args:
+            return self._apply_action(env, name, args, background_key)
+        if (name not in {"act", "type", "clear", "check", "key", "read", "range", "select",
+                        "date_time", "menu_select", "scroll_into_view"} or
+                "id" in args or "selector" in args):
+            return {"ok": False, "action_sent": False, "error_code": "INVALID_TARGET",
+                    "error": "此动作不支持 target 或同时提供了 id、selector。"}
+        with self.backend.named_target(env, args["target"]) as resolved:
+            if not resolved["ok"]:
+                return resolved
+            by_id = {k: v for k, v in args.items() if k != "target"}
+            by_id["id"] = resolved["id"]
+            result = self._apply_action(env, name, by_id, background_key)
+            # Private ids for name-based actions expire at the end of this step.
+            result.pop("element", None)
+            return result
+
     def run_step(self, env: str | None, step: dict, session_id: str | None = None) -> dict:
         with self.backend.step_context():
             return self._run_step(env, step, session_id)
@@ -399,11 +429,62 @@ class Bridge:
         if background_key and name not in BACKGROUND_READS and (
                 name != "wait_for" or args.get("auto_scroll")):
             self.backend.require_background_input(background_key[1], background_key[2])
+        result = self._execute_action(env, name, args, background_key)
+        if name in {"type", "clear"} and result.get("ok") is not False and result.get("verified") is not True:
+            # Never let a dependent submit run after a truncated or unverifiable edit.
+            result.update(ok=False, action_sent=True, outcome_unknown=True,
+                          error_code="EDIT_NOT_VERIFIED", next_action="observe",
+                          error="输入未通过页面回读核对。请检查格式、长度和校验状态，不要直接重试或提交。")
+        if name in MUTATING_STEPS and result.get('ok') is not False:
+            dialog = self.backend.pending_dialog(env)
+            if isinstance(dialog, dict) and dialog:
+                result.update(dialog, ok=False, action_sent=True, error_code='JAVASCRIPT_DIALOG_OPEN',
+                              next_action={'kind':'browser_task','step':'dialog',
+                                           'message':'先由用户或 Agent 处理当前网页对话框，再继续后续页面操作。'})
+        changed = None
+        snapshot_warning = None
+        # Mutating steps answer "what happened" without a second round trip from the agent.
+        if (name in MUTATING_STEPS and name not in {"accessibility", "clicks", "batch"} and
+                result.get("ok") is not False and result.get("action_sent") is not False):
+            key = background_key or env or ""
+            before = self.snapshots.get(key, {})
+            try:
+                observed = self.backend.observations.get(key) if name == "scroll" and result.get('observation') else None
+                after = getattr(observed, 'summary', None) or self.backend.snapshot(env)
+                self.snapshots[key] = after
+                changed = BrowserBackend.diff(before, after)
+            except Exception as exc:
+                # The action already succeeded. A failed optional fingerprint
+                # must not make the agent replay a click/type/navigation.
+                self.snapshots.pop(key, None)
+                snapshot_warning = str(exc)[:200]
+                self.backend._drop_session(key)
+        elapsed = (time.perf_counter() - started) * 1000
+        record = {"step": name, "env": env, "args": args, "ms": round(elapsed, 2),
+                  "session_id": session_id,
+                  "preset": preset,
+                  "decision": decision}
+        if changed is not None:
+            record["changed"] = changed
+        audit(record)
+        payload = {"step": name, **result, "ms": round(elapsed, 2)}
+        if session_id is not None and "typed" in payload:
+            payload["typed_length"] = len(payload.pop("typed"))
+        if snapshot_warning:
+            payload['snapshot_warning'] = snapshot_warning
+        if changed is not None:
+            payload["changed"] = changed
+        return payload
+
+    def _apply_action(self, env, name, args, background_key):
         if name == "observe":
             result = self.backend.observe(
                 env, int(args.get("limit", 160)),
                 visual=bool(args.get('visual', False)),
                 accessibility=bool(args.get('accessibility', False)),
+                query=args.get('query', ''), role=args.get('role', ''), within=args.get('within', ''),
+                offset=args.get('offset', 0), viewport_only=args.get('viewport_only', False),
+                timeout_ms=args.get('timeout_ms'),
             )
             observation = self.backend.observations.get(background_key or result.get('env', env or ''))
             summary = getattr(observation,'summary',None)
@@ -414,7 +495,8 @@ class Bridge:
         elif name == "act":
             result = self.backend.act(env, args["id"], args.get("action", "click"))
         elif name == "type":
-            result = self.backend.type_text(env, args["id"], args.get("text", ""), bool(args.get("replace", False)))
+            result = self.backend.type_text(env, args["id"], args.get("text", ""), bool(args.get("replace", False)),
+                                            **({"typing": args["typing"]} if "typing" in args else {}))
         elif name == "clear":
             result = self.backend.clear_text(env, args["id"])
         elif name == "key":
@@ -423,7 +505,9 @@ class Bridge:
             result = self.backend.select_options(
                 env, args["id"], args.get("values", args.get("value")))
         elif name == "check":
-            result = self.backend.set_checked(env, args["id"], bool(args.get("checked", True)))
+            if not isinstance(args.get("checked", True), bool):
+                raise ValueError("check.checked must be boolean")
+            result = self.backend.set_checked(env, args["id"], args.get("checked", True))
         elif name == "range":
             result = self.backend.set_range(env, args["id"], args.get("value"))
         elif name == "drag":
@@ -474,58 +558,29 @@ class Bridge:
                 float(args.get("delta_y", 640)),
                 float(args["x"]) if "x" in args else None,
                 float(args["y"]) if "y" in args else None,
+                **{k: args[k] for k in ("limit", "viewport_only") if k in args},
             )
         elif name == "read":
             result = self.backend.read(env, args.get("selector", "body"),
-                                       int(args.get("limit", 2000)))
+                                       int(args.get("limit", 20 if any(args.get(k) for k in
+                                           ('rows', 'options', 'links')) else 2000)),
+                                       element_id=args.get('id'), offset=args.get('offset', 0),
+                                       query=args.get('query', ''), options=args.get('options', False),
+                                       rows=args.get('rows', False), links=args.get('links', False))
         elif name == "shot":
             result = self.backend.screenshot(env, args.get("id"))
         elif name == "wait":
             time.sleep(float(args.get("ms", 200)) / 1000)
             result = {"waited_ms": args.get("ms", 200)}
         elif name == 'wait_for':
+            if any(key in args for key in ("identity", "auto_scroll", "editable", "document_token")):
+                raise ValueError("unsupported page wait condition")
             result = self.backend.wait_for(env, **args)
         elif name == "env":
             result = {"note": "env switching happens through env_cli; use targets"}
         else:
             raise ValueError(f"unknown step {name!r}")
-        elapsed = (time.perf_counter() - started) * 1000
-        if name in MUTATING_STEPS and result.get('ok') is not False:
-            dialog = self.backend.pending_dialog(env)
-            if isinstance(dialog, dict) and dialog:
-                result.update(dialog, error_code='JAVASCRIPT_DIALOG_OPEN',
-                              next_action={'kind':'browser_task','step':'dialog',
-                                           'message':'先由用户或 Agent 处理当前网页对话框，再继续后续页面操作。'})
-        changed = None
-        snapshot_warning = None
-        # Mutating steps answer "what happened" without a second round trip from the agent.
-        if name in ("act", "type", "clear", "key", "select", "check", "range", "drag", "canvas", "date_time", "menu_select", "scroll_into_view", "upload_file", "download_wait", "clipboard", "goto", "new_tab", "switch_tab", "close_tab", "dialog", "scroll") and result.get('ok') is not False:
-            key = background_key or env or ""
-            before = self.snapshots.get(key, {})
-            try:
-                after = self.backend.snapshot(env)
-                self.snapshots[key] = after
-                changed = BrowserBackend.diff(before, after)
-            except Exception as exc:
-                # The action already succeeded. A failed optional fingerprint
-                # must not make the agent replay a click/type/navigation.
-                self.snapshots.pop(key, None)
-                snapshot_warning = str(exc)[:200]
-                self.backend._drop_session(key)
-        elapsed = (time.perf_counter() - started) * 1000
-        record = {"step": name, "env": env, "args": args, "ms": round(elapsed, 2),
-                  "session_id": session_id,
-                  "preset": preset,
-                  "decision": decision}
-        if changed is not None:
-            record["changed"] = changed
-        audit(record)
-        payload = {"step": name, **result, "ms": round(elapsed, 2)}
-        if snapshot_warning:
-            payload['snapshot_warning'] = snapshot_warning
-        if changed is not None:
-            payload["changed"] = changed
-        return payload
+        return result
 
     def execution_busy(self) -> bool:
         # Health requests run on another HTTP thread. Observe the task/focus
@@ -539,6 +594,15 @@ class Bridge:
         return False
 
     def run_task(self, payload: dict, *, session_id: str | None = None) -> dict:
+        if not isinstance(payload, dict) or payload.get("response_format", "full") not in ("full", "compact"):
+            return {"ok": False, "error": "invalid task or response_format"}
+        compact = payload.get("response_format") == "compact"
+        if compact:
+            payload = compact_defaults(payload)
+        result = self._dispatch_task(payload, session_id)
+        return compact_result(result) if compact else result
+
+    def _dispatch_task(self, payload: dict, session_id: str | None) -> dict:
         if session_id is not None and ("pages" in payload or payload.get("mode") == "parallel"):
             with self.execution_lock.background():
                 return self._run_background_task(payload, session_id)
@@ -561,6 +625,29 @@ class Bridge:
         live = self.backend.live_state(max_age=0).get("envs", []) if owners else []
         tabs = {row["env_id"]: row.get("tabs", []) for row in live}
         return {env: (owner, tabs.get(owner, [])) for env, owner in owners.items()}
+
+    def _task_pages(self, session_id: str, environments: list[str], pages) -> dict:
+        # A URL or an implicit selection needs the complete, current catalog.
+        # For explicitly pinned tasks ask the native browser about each exact
+        # target instead. CDP titles are only for the activity display.
+        if (not pages or not all(page.get("tab_id") for page in pages) or
+                not isinstance(self.backend, BrowserBackend) or not self.backend.tab_status_port):
+            return self._session_pages(session_id, environments)
+        catalog = {env: (self._session_environment(session_id, env), []) for env in environments}
+        for page in pages:
+            owner, tabs = catalog[page["env"]]
+            tab = self.backend._owned_background_tab(owner, page["tab_id"])
+            if tab is None:
+                raise BrowserControlUnavailable("标签页已关闭或不属于所选环境")
+            tabs.append(tab)
+        try:
+            titles = {target["id"]: target.get("title", "") for target in self.backend.targets()}
+        except (OSError, ValueError, RuntimeError):
+            titles = {}
+        for _, tabs in catalog.values():
+            for tab in tabs:
+                tab["title"] = titles.get(tab["target_id"], "")
+        return catalog
 
     def _publish_page_activity(self) -> None:
         import env_cli
@@ -625,7 +712,7 @@ class Bridge:
             environments = list(dict.fromkeys(environments))
         try:
             self.browser_scopes.require(session_id, environments)
-            catalog = self._session_pages(session_id, environments)
+            catalog = self._task_pages(session_id, environments, pages)
         except (RuntimeError, ValueError, PermissionError) as exc:
             return {"ok": False, "error": str(exc), "scope_denied": isinstance(exc, PermissionError)}
 
@@ -783,8 +870,13 @@ class Bridge:
             return {"ok": True, "env": env, "results": results}
 
         limit = max(1, min(32, int(self.permissions.get("max_parallel", 4))))
-        with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="background-tab") as workers:
-            results = dict(zip(jobs, workers.map(run_page, jobs.items())))
+        if len(jobs) == 1:
+            # The HTTP handler already owns a thread. Preserve the same tab
+            # queue and global concurrency limit without spawning a worker.
+            results = {tab_id: run_page((tab_id, job)) for tab_id, job in jobs.items()}
+        else:
+            with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="background-tab") as workers:
+                results = dict(zip(jobs, workers.map(run_page, jobs.items())))
         return {"ok": all(result["ok"] for result in results.values()),
                 "mode": "parallel", "per_page": results}
 
@@ -1007,35 +1099,43 @@ def watch_chat_channel(bridge: "Bridge", profile: Path) -> None:
 
 
 
-_TITLE_CACHE: dict[tuple[str, float], str] = {}
-
-
-def session_title(log: Path) -> str:
-    """Read `session/title` out of a compressed session log, cached by mtime."""
-    try:
-        key = (str(log), log.stat().st_mtime)
-    except OSError:
-        return ""
-    if key in _TITLE_CACHE:
-        return _TITLE_CACHE[key]
+@lru_cache(maxsize=128)
+def _session_metadata(log: Path, mtime_ns: int, size: int) -> tuple[str, int]:
+    """Stream one version of a compressed log once, with bounded memory."""
     title = ""
+    turns = 0
+    marker = b'"turn/end"'
+    tail = b""
+    line_index = 0
+    line_start = True
     try:
         import zstandard
         with log.open("rb") as handle:
-            text = zstandard.ZstdDecompressor().stream_reader(handle).read().decode(
-                "utf-8", "replace")
-        for line in text.splitlines()[:120]:
-            if '"session/title"' not in line:
-                continue
-            title = json.loads(line).get("data", {}).get("title", "") or ""
-            break
-    except Exception:                                             # noqa: BLE001
-        title = ""
-    _TITLE_CACHE[key] = title
-    return title
+            stream = zstandard.ZstdDecompressor().stream_reader(handle, read_across_frames=True)
+            with BufferedReader(stream) as reader:
+                while chunk := reader.readline(65536):
+                    # A tool result can be a single multi-megabyte JSON line.
+                    # Keep just the suffix needed to count a split turn marker.
+                    block = tail + chunk
+                    turns += block.count(marker)
+                    tail = block[1 - len(marker):]
+                    complete = chunk.endswith(b"\n") or len(chunk) < 65536
+                    if (not title and line_index < 120 and line_start and complete
+                            and b'"session/title"' in chunk):
+                        try:
+                            value = json.loads(chunk).get("data", {}).get("title")
+                            if isinstance(value, str):
+                                title = value
+                        except (ValueError, AttributeError):
+                            pass
+                    line_start = complete
+                    line_index += int(complete)
+    except (ImportError, OSError, ValueError):
+        pass
+    except Exception as exc:  # Corrupt or partially written zstd frame.
+        LOG.debug("Session metadata unavailable: %s", type(exc).__name__)
+    return title, turns
 
-
-_TURNS_CACHE: dict[tuple[str, float], int] = {}
 
 # Sessions created by this project's own probes; they are not conversations and must not show up as
 # if they were. Matched as prefixes, so `e2e-1793041135` and `p0-session` both drop out.
@@ -1045,67 +1145,54 @@ TEST_SESSION_PREFIXES = ("e2e-", "p0-", "diag-", "diagnostic-", "refresh-check-"
                          "layer-", "follow-", "accept-", "ui-accept")
 
 
-def session_turns(log: Path) -> int:
-    """Count completed turns in a compressed session log, cached by mtime."""
-    try:
-        key = (str(log), log.stat().st_mtime)
-    except OSError:
-        return 0
-    if key in _TURNS_CACHE:
-        return _TURNS_CACHE[key]
-    turns = 0
-    try:
-        import zstandard
-        with log.open("rb") as handle:
-            text = zstandard.ZstdDecompressor().stream_reader(handle).read().decode(
-                "utf-8", "replace")
-        turns = text.count('"turn/end"')
-    except Exception:                                             # noqa: BLE001
-        turns = 0
-    _TURNS_CACHE[key] = turns
-    return turns
-
-
 def is_test_session(session_id: str) -> bool:
     return any(session_id.startswith(prefix) for prefix in TEST_SESSION_PREFIXES)
 
 
+def _session_snapshot(bridge: "Bridge", sessions_root: Path) -> list[dict]:
+    candidates = []
+    for folder in sorted(sessions_root.glob("*/*")):
+        if not folder.is_dir() or is_test_session(folder.name):
+            continue
+        log = folder / "session.v4.jsonl.zstd"
+        try:
+            stat = log.stat()
+        except FileNotFoundError:
+            stat = None
+        candidates.append((folder, log, stat))
+
+    # Only the 60 newest sessions are published. Older logs need no decoding.
+    candidates.sort(key=lambda row: row[2].st_mtime_ns if row[2] else 0, reverse=True)
+    live = {entry["session_id"]: entry for entry in bridge.sessions.list_sessions()}
+    items = []
+    for folder, log, stat in candidates[:60]:
+        title, turns = _session_metadata(log, stat.st_mtime_ns, stat.st_size) if stat else ("", 0)
+        entry = live.get(folder.name, {})
+        items.append({
+            "id": folder.name,
+            "workspace": folder.parent.name,
+            "mtime": stat.st_mtime if stat else 0.0,
+            "bytes": stat.st_size if stat else 0,
+            "title": entry.get("title") or title,
+            "turns": max(int(entry.get("turns", 0)), turns),
+            "live": bool(entry),
+        })
+    return items
+
+
 def watch_sessions(bridge: "Bridge", home: Path, udd: Path) -> None:
-    """Snapshot persisted DSH sessions (plus live state) into <udd>/sessions.json."""
+    """Publish complete session snapshots only when the contents change."""
     target = udd / "sessions.json"
-    sessions_root = home / "sessions"
+    previous = None
     while True:
-        items: list[dict] = []
         try:
-            for session_dir in sorted(sessions_root.glob("*/*")):
-                if not session_dir.is_dir():
-                    continue
-                if is_test_session(session_dir.name):
-                    continue
-                log = session_dir / "session.v4.jsonl.zstd"
-                items.append({
-                    "id": session_dir.name,
-                    "workspace": session_dir.parent.name,
-                    "mtime": log.stat().st_mtime if log.exists() else 0.0,
-                    "bytes": log.stat().st_size if log.exists() else 0,
-                    "title": session_title(log) if log.exists() else "",
-                    "turns": session_turns(log) if log.exists() else 0,
-                })
-        except Exception:                                         # noqa: BLE001
-            items = []
-        live = {entry["session_id"]: entry for entry in bridge.sessions.list_sessions()}
-        for item in items:
-            entry = live.get(item["id"], {})
-            item["live"] = bool(entry)
-            item["title"] = entry.get("title") or item.get("title", "")
-            # A live session knows its own turn count; a persisted one is counted from its log.
-            item["turns"] = max(int(entry.get("turns", 0)), int(item.get("turns", 0)))
-        items.sort(key=lambda entry: entry["mtime"], reverse=True)
-        try:
-            target.write_text(json.dumps({"sessions": items[:60]}, ensure_ascii=False),
-                              encoding="utf-8")
-        except OSError:
-            pass
+            items = _session_snapshot(bridge, home / "sessions")
+            if items != previous or not target.is_file():
+                atomic_json(target, {"sessions": items})
+                previous = items
+        except Exception as exc:
+            # A transient read failure must not erase the last good snapshot.
+            LOG.debug("Session snapshot deferred: %s", type(exc).__name__)
         time.sleep(2.0)
 
 
@@ -1126,16 +1213,9 @@ def workbench_watchdog(bridge: "Bridge") -> None:
         try:
             state = _dsh_web.load_state()
             if _dsh_web.owns_state(state):
-                healthy, detail = _dsh_web.probe(str(state.get("url") or ""))
-                failures = 0
-                if healthy:
-                    pause = 15.0
-                else:
-                    # Do not log the URL or arbitrary exception text.
-                    reason = detail.split(":", 1)[0] or "unknown"
-                    LOG.warning("workbench probe failed (%s), preserving live pid %s",
-                                reason, state.get("pid"))
-                    pause = min(60.0, pause * 2)
+                # A live process is preserved even if its API stalls. Opening
+                # its launch URL here issued a new persistent login every tick.
+                failures, pause = 0, 15.0
                 continue
             pause = 15.0 if not failures else pause
             failures += 1
@@ -1171,6 +1251,13 @@ def start_workbench_watchdog(bridge: "Bridge") -> None:
 
 def make_handler(bridge: Bridge, token: str):
     agent_gateway_lock = threading.Lock()
+    def addon_gateway():
+        with agent_gateway_lock:
+            if not hasattr(bridge, 'addon_broker'):
+                from environment_addons import AddonBroker
+                bridge.addon_broker = AddonBroker(bridge)
+            return bridge.addon_broker
+
     def agent_gateway():
         with agent_gateway_lock:
             if not hasattr(bridge, 'environment_agent'):
@@ -1216,7 +1303,7 @@ def make_handler(bridge: Bridge, token: str):
                 self.send_header("Access-Control-Max-Age", "600")
 
         def _send(self, payload: dict, status: int = 200) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode()
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(errors="replace")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -1288,6 +1375,30 @@ def make_handler(bridge: Bridge, token: str):
             return {"ok": True, "active": live.get("active", ""), "envs": envs}
 
         def do_POST(self) -> None:                             # noqa: N802
+            if self.path == '/v1/addon-host':
+                # Only the DSH server can call this. Never fall back to a web Origin.
+                if ('Origin' in self.headers or not token or
+                        self.headers.get('Authorization') != f'Bearer {token}'):
+                    self.close_connection = True
+                    self._send({'ok': False, 'error': 'unauthorized'}, 401)
+                    return
+                try:
+                    length = int(self.headers.get('Content-Length') or 0)
+                    if not 0 < length <= 1024 * 1024 or 'Transfer-Encoding' in self.headers:
+                        self.close_connection = True
+                        self._send({'ok': False, 'error': '请求长度无效'}, 413)
+                        return
+                    payload = json.loads(self.rfile.read(length))
+                except (ValueError, TypeError, RecursionError):
+                    self.close_connection = True
+                    self._send({'ok': False, 'error': '格式无效'}, 400)
+                    return
+                try:
+                    reply = addon_gateway().dispatch(payload)
+                except Exception:
+                    reply = {'ok': False, 'outcome_unknown': True, 'error': '插件服务暂时不可用，请刷新后核实。'}
+                self._send(reply)
+                return
             if self.path == '/v1/session/manage':
                 # This route is for trusted DSH hosts only. The UI Origin
                 # fallback must never authorize approval grants/session claims.
@@ -1625,9 +1736,7 @@ def main() -> int:
             super().server_bind()
     server = PrivateHTTPServer(("127.0.0.1", port), make_handler(bridge, token))
     port = server.server_port
-    atomic_json(TOKEN_FILE, {"port": port, "token": token, "pid": os.getpid(),
-                            "app_root": str(APP_ROOT.resolve()),
-                            "data_root": str(DATA_ROOT.resolve())})
+    publish_endpoint(port, token)
     print(f"lan-bridge listening on http://127.0.0.1:{port} "
           f"(token in {TOKEN_FILE.name})", flush=True)
     start_workbench_watchdog(bridge)

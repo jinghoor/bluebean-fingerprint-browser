@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #include "chrome/browser/env/automation_server.h"
+#include "chrome/browser/env/addon_management.h"
+#include "chrome/browser/env/env_manager.h"
 #include "chrome/browser/env/env_overlay.h"
 
 #include <optional>
@@ -12,6 +14,7 @@
 #include "base/json/json_writer.h"
 #include "base/logging.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "content/public/browser/render_frame_host.h"
 #include "net/base/ip_address.h"
@@ -102,6 +105,9 @@ bool AutomationServer::Start(int port, const std::string& token) {
 }
 
 void AutomationServer::Stop() {
+  weak_factory_.InvalidateWeakPtrs();
+  busy_ = false;
+  buffer_.clear();
   client_socket_.reset();
   server_socket_.reset();
 }
@@ -126,7 +132,6 @@ void AutomationServer::OnAccepted(int result) {
     server_socket_.reset();
     return;
   }
-  LOG(ERROR) << "ENVAUTO: client connected";
   buffer_.clear();
   ReadMore();
 }
@@ -148,34 +153,83 @@ void AutomationServer::ReadMore() {
 
 void AutomationServer::OnRead(scoped_refptr<net::IOBufferWithSize> buffer,
                               int result) {
-  if (result <= 0) {
-    LOG(ERROR) << "ENVAUTO: client disconnected (" << net::ErrorToString(result)
-               << ")";
-    client_socket_.reset();
-    buffer_.clear();
-    // Re-arm: without this only the first connection is ever served (measured: later
-    // requests timed out).
-    DoAccept();
+  if (result <= 0 || busy_) {
+    FinishClient();
     return;
   }
   buffer_.append(buffer->data(), static_cast<size_t>(result));
-  // Newline-delimited JSON: handle every complete line, keep the remainder for the
-  // next read.
+  // Stop parsing once an operation starts. Keep a read pending while the
+  // renderer is working so a disconnected client releases the listener.
   size_t newline = 0;
   while ((newline = buffer_.find('\n')) != std::string::npos) {
     std::string line = buffer_.substr(0, newline);
     buffer_.erase(0, newline + 1);
     if (!line.empty()) {
       HandleLine(line);
+      if (!client_socket_ || busy_) {
+        break;
+      }
     }
   }
   if (buffer_.size() > kMaxBuffer) {
-    LOG(ERROR) << "ENVAUTO: request buffer overflow, dropping the client";
-    client_socket_.reset();
-    buffer_.clear();
+    FinishClient();
     return;
   }
   ReadMore();
+}
+
+void AutomationServer::FinishClient() {
+  // Bind outstanding reads, writes and asynchronous task replies to one
+  // connection. A late result must never reach a subsequent status query.
+  weak_factory_.InvalidateWeakPtrs();
+  client_socket_.reset();
+  buffer_.clear();
+  busy_ = false;
+  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&AutomationServer::DoAccept, weak_factory_.GetWeakPtr()));
+}
+
+void AutomationServer::SendReply(const base::DictValue& reply) {
+  busy_ = true;
+  std::string body;
+  if (!base::JSONWriter::Write(reply, &body)) {
+    FinishClient();
+    return;
+  }
+  body += "\n";
+  auto data = base::MakeRefCounted<net::StringIOBuffer>(std::move(body));
+  WriteMore(base::MakeRefCounted<net::DrainableIOBuffer>(data, data->size()));
+}
+
+void AutomationServer::WriteMore(scoped_refptr<net::DrainableIOBuffer> buffer) {
+  while (buffer->BytesRemaining() > 0) {
+    const int result = client_socket_->Write(
+        buffer.get(), buffer->BytesRemaining(),
+        base::BindOnce(
+            [](base::WeakPtr<AutomationServer> self,
+               scoped_refptr<net::DrainableIOBuffer> remaining, int written) {
+              if (!self) {
+                return;
+              }
+              if (written <= 0) {
+                self->FinishClient();
+                return;
+              }
+              remaining->DidConsume(written);
+              self->WriteMore(std::move(remaining));
+            },
+            weak_factory_.GetWeakPtr(), buffer),
+        MISSING_TRAFFIC_ANNOTATION);
+    if (result == net::ERR_IO_PENDING) {
+      return;
+    }
+    if (result <= 0) {
+      break;
+    }
+    buffer->DidConsume(result);
+  }
+  FinishClient();
 }
 
 void AutomationServer::HandleLine(const std::string& line) {
@@ -189,9 +243,47 @@ void AutomationServer::HandleLine(const std::string& line) {
     LOG(ERROR) << "ENVAUTO: rejected a request with a bad token";
     return;
   }
+  if (const auto* control = request.FindDict("extensions")) {
+    if (request.size() != 2) {
+      FinishClient();
+      return;
+    }
+    // Keep configuration separate from page tasks. Only the authenticated
+    // native channel accepts it, never an op embedded in a page instruction.
+    busy_ = true;
+    addons::Handle(profile_, *control, base::BindOnce(
+        [](base::WeakPtr<AutomationServer> self, base::DictValue reply) {
+          if (self && self->client_socket_) {
+            self->SendReply(reply);
+          }
+        }, weak_factory_.GetWeakPtr()));
+    return;
+  }
   const std::string* env_id = request.FindString("env");
   const base::ListValue* raw_ops = request.FindList("ops");
   if (!env_id) {
+    return;
+  }
+
+  if (request.contains("tab_status")) {
+    base::DictValue reply;
+    const std::string* target_id = request.FindString("tab_status");
+    if (!target_id || target_id->empty() || target_id->size() > 128 ||
+        env_id->empty() || env_id->size() > 512 || request.size() != 3) {
+      reply.Set("ok", false);
+      reply.Set("error", "invalid tab status request");
+    } else {
+      const auto selected = EnvManager::GetForProfile(profile_)
+                                ->SelectionForTarget(*env_id, *target_id);
+      reply.Set("ok", true);
+      reply.Set("tab_status_version", 1);
+      reply.Set("env", *env_id);
+      reply.Set("target_id", *target_id);
+      reply.Set("owned", selected.has_value());
+      reply.Set("selected", selected.value_or(false));
+      reply.Set("shared_agent_input", true);
+    }
+    SendReply(reply);
     return;
   }
 
@@ -271,17 +363,7 @@ void AutomationServer::HandleLine(const std::string& line) {
                 op_results.Append(std::move(entry));
               }
               reply.Set("results", std::move(op_results));
-              std::string body;
-              base::JSONWriter::Write(reply, &body);
-              body += "\n";
-              auto buffer = base::MakeRefCounted<net::StringIOBuffer>(body);
-              const net::NetworkTrafficAnnotationTag traffic =
-                  MISSING_TRAFFIC_ANNOTATION;
-              self->client_socket_->Write(buffer.get(), buffer->size(),
-                                          base::BindOnce([](int) {}), traffic);
-              self->busy_ = false;
-              self->client_socket_.reset();
-              self->DoAccept();
+              self->SendReply(reply);
             },
             weak_factory_.GetWeakPtr(), cursor_ms));
     return;
@@ -310,17 +392,7 @@ void AutomationServer::HandleLine(const std::string& line) {
               op_results.Append(std::move(entry));
             }
             reply.Set("results", std::move(op_results));
-            std::string body;
-            base::JSONWriter::Write(reply, &body);
-            body += "\n";
-            auto buffer = base::MakeRefCounted<net::StringIOBuffer>(body);
-            const net::NetworkTrafficAnnotationTag traffic =
-                MISSING_TRAFFIC_ANNOTATION;
-            self->client_socket_->Write(buffer.get(), buffer->size(),
-                                        base::BindOnce([](int) {}), traffic);
-            self->busy_ = false;
-            self->client_socket_.reset();
-            self->DoAccept();
+            self->SendReply(reply);
           },
           weak_factory_.GetWeakPtr(), cursor_ms));
 }

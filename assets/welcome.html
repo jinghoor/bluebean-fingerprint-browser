@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>欢迎使用蓝豆指纹浏览器</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f8fd;
+    --paper: #fff;
+    --text: #182944;
+    --sub: #52647e;
+    --border: #dce5f2;
+    --blue: #205bc0;
+    --tint: #e7f0ff;
+    --wash: #dfebff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141a24;
+      --paper: #1d2737;
+      --text: #f0f5ff;
+      --sub: #bdcbe0;
+      --border: #354259;
+      --blue: #95bdff;
+      --tint: #223c65;
+      --wash: #152848;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    color: var(--text);
+    background: radial-gradient(ellipse 75% 60% at 50% 0%, var(--wash), transparent), var(--bg);
+    font: 15px/1.75 "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    overflow-wrap: anywhere;
+  }
+  main { width: min(640px, 100%); padding: clamp(20px, 6vw, 44px) clamp(14px, 5vw, 38px); }
+  header { text-align: center; margin-bottom: 30px; }
+  img { width: 84px; height: 84px; object-fit: contain; }
+  h1 { margin: 10px 0 8px; font-size: clamp(22px, 4.4vw, 30px); line-height: 1.4; font-weight: 650; }
+  p { margin: 0; color: var(--sub); }
+  article {
+    border: 1px solid var(--border);
+    background: var(--paper);
+    box-shadow: 0 8px 30px #233c6c08;
+    border-radius: 18px;
+    padding: 0 clamp(16px, 4vw, 28px);
+  }
+  section { display: flex; gap: 16px; padding: 24px 0; }
+  section + section, details { border-top: 1px solid var(--border); }
+  h2 { margin: 0 0 4px; font-size: 17px; }
+  svg {
+    color: var(--blue);
+    background: var(--tint);
+    width: 38px;
+    height: 38px;
+    padding: 8px;
+    flex: none;
+    border-radius: 11px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  summary { padding: 16px 0; cursor: pointer; color: var(--blue); font-weight: 500; }
+  summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+  details p { padding-bottom: 20px; }
+  strong { color: var(--text); font-weight: 600; }
+  @media (max-width: 380px) {
+    svg { display: none; }
+    img { width: 64px; height: 64px; }
+    section { padding: 16px 0; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="startup-logo-transparent.png" alt="" width="84" height="84">
+    <h1>欢迎使用蓝豆指纹浏览器</h1>
+    <p>您可以直接浏览网页，稍后再登录助手。</p>
+  </header>
+  <article aria-label="开始使用">
+    <section>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2.5" y="4" width="19" height="16" rx="3"/>
+        <path d="M3 9h18M8 9v11m4-5.5h6m-3-3v6"/>
+      </svg>
+      <div>
+        <h2>打开或创建浏览器环境</h2>
+        <p>在左侧点击<strong>「我的环境」</strong>，打开已有环境、选择<strong>「新建环境」</strong>或批量导入。关闭环境后，配置和网站数据仍保存在本机。</p>
+      </div>
+    </section>
+    <section>
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M6 18H4.5A2.5 2.5 0 0 1 2 15.5v-10A2.5 2.5 0 0 1 4.5 3h15A2.5 2.5 0 0 1 22 5.5v10a2.5 2.5 0 0 1-2.5 2.5H13l-7 4zM7 9h10M7 13h6"/>
+      </svg>
+      <div>
+        <h2>使用 DSH 助手</h2>
+        <p>首次打开时，阅读说明后选择<strong>「继续」</strong>，再登录 DeepSeek 账号或添加 API Key。想先试用浏览器，可以关闭账号提示。</p>
+      </div>
+    </section>
+    <details>
+      <summary>收起了助手，怎么重新打开？</summary>
+      <p>点击浏览器左上角的助手图标。打开后可从侧栏底部的账号菜单登录。首次准备需要一些时间，等待时仍可使用地址栏打开网页。</p>
+    </details>
+  </article>
+</main>
+</body>
+</html>

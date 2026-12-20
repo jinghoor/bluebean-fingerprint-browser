@@ -7,6 +7,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -74,6 +75,9 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
 
   const std::vector<EnvProfile>& envs() const { return envs_; }
   const std::string& active_env_id() const { return active_env_id_; }
+  // Only a user-approved tab in the active environment may host an action.
+  bool CanShowExtensionAction(content::WebContents* contents,
+                              const std::string& env_id) const;
 
   // Human-readable environment name for a tab, or empty when the tab belongs to no
   // environment. Used for the window title (one window per environment).
@@ -117,8 +121,8 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   // tabs belonging to the previously active one. Returns false with a reason in
   // `error` when there is nothing to switch (no window, unknown environment).
   bool ActivateEnv(const std::string& env_id, std::string* error);
-  // Populate the desktop launcher's first, still-hidden window with a real
-  // environment tab. Never creates or shows another browser window.
+  // Prepare the first window with a saved environment or the local welcome
+  // page. Never creates an environment or shows another browser window.
   bool PrepareStartupWindow(BrowserWindowInterface* window);
   // One window per environment: keeps every env's tabs live so they can be
   // driven in parallel. Parked tabs have no CDP target (measured).
@@ -141,7 +145,8 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
                    std::string* error);
 
   static void AddStartupCheckThrottle(content::NavigationThrottleRegistry& registry);
-  bool BlockStartupNavigation(content::NavigationHandle* handle);
+  bool BlockStartupNavigation(content::NavigationHandle* handle,
+                              bool starting_request);
 
   // Resolves a StoragePartition path to the proxy rules of the environment that
   // owns it: "socks5://host:port", "http://host:port", or "direct". Returns an
@@ -185,7 +190,11 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
 
   // Snapshot for the command channel / CLI, as JSON.
-  base::ListValue LiveTabsJson(const std::string& env_id) const;
+  std::map<std::string, base::ListValue> CollectLiveTabs() const;
+  // A missing value means the exact page is not in this environment's
+  // live strips. A background page has a value of false.
+  std::optional<bool> SelectionForTarget(const std::string& env_id,
+                                         const std::string& target_id) const;
   content::WebContents* FindTabForEnv(const std::string& env_id) const;
   const std::vector<std::string>& agent_preview_targets() const {
     return agent_preview_targets_;
@@ -202,7 +211,7 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   bool hide_tab_strip_ = false;
   // Which tab of each environment was selected when we left it, so switching back
   // returns to the same tab (the strip is hidden, so the user cannot re-pick it).
-  std::map<std::string, content::WebContents*> remember_tab_;
+  std::map<std::string, base::WeakPtr<content::WebContents>> remember_tab_;
   std::map<std::string, tab_groups::TabGroupId> env_groups_;
   std::unique_ptr<AutomationServer> automation_server_;
   mojo::Remote<mojom::AutomationTask> automation_task_;
@@ -248,6 +257,7 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
       TabStripModel* strip);
   void ScheduleGroupSync();
   void SynchronizeEnvGroups();
+  void UpdateLiveGroups(TabStripModel* strip);
   bool group_sync_pending_ = false;
   bool group_sync_in_progress_ = false;
   void SetGroupsCollapsedFor(const std::string& keep_env_id,
@@ -285,6 +295,8 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
 
   // Creates a WebContents bound to `spec`'s partition. Returns null on failure.
   std::unique_ptr<content::WebContents> CreateTabForEnv(const EnvProfile& spec);
+  bool LoadNewTab(base::WeakPtr<content::WebContents> contents,
+                  const EnvProfile& spec);
 
   // Returns the environment id recorded on `contents`, or empty.
   static std::string EnvIdOf(content::WebContents* contents);
@@ -300,10 +312,16 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   bool StartupCheckBlocked(const std::string& env_id) const;
   void ShowStartupCheck(const std::string& env_id);
   void CloseStartupEnvironment(const std::string& env_id);
+  void CloseWorkspaceEnvironments(const base::DictValue& command,
+                                  std::string* result);
+  void ForgetClosedEnvironment(const std::string& env_id);
+  void FinalizeWorkspaceClosures();
   void CloseEnvironmentTabsForRestart(const std::string& env_id);
   bool RestartEnvironment(const std::string& env_id);
   void FinishEnvironmentRestart(std::string env_id, bool success);
   bool ProxyRestartRequired(const EnvProfile& spec) const;
+  void RegisterUserAgent(const EnvProfile& spec);
+  std::string EnvironmentUserAgent(const EnvProfile& spec) const;
   void HandleStartupCheck(const base::DictValue& command, std::string* result);
   std::map<std::string, StartupGate> startup_gates_;
   std::map<std::string, std::string> applied_environment_proxies_;
@@ -337,6 +355,15 @@ class EnvManager : public KeyedService, public TabStripModelObserver {
   base::TimeTicks next_agent_page_refresh_;
   bool has_agent_page_activity_ = false;
   std::vector<std::string> agent_preview_targets_;
+  // Explicitly closing the last environment must survive a product restart.
+  bool start_without_environment_ = false;
+  // A beforeunload prompt can outlive the original management request. Only
+  // observe those environments here. Never retry closing a cancelled tab.
+  std::set<std::string> pending_workspace_closures_;
+  // A removed definition leaves its storage partition recoverable. Reusing
+  // that partition must not switch identity underneath its NetworkContext.
+  std::map<std::string, std::string> retained_ua_tokens_;
+  std::set<std::string> ua_tokens_;
   base::WeakPtrFactory<EnvManager> weak_factory_{this};
 };
 

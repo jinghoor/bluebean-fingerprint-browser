@@ -140,6 +140,7 @@ def main():
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     base=f'http://127.0.0.1:{server.server_port}'
+    start_url=base+'/case?mode=start'
     argv=compatible_browser_argv([str(chrome),f'--user-data-dir={out / "Profile"}',
         f'--remote-debugging-port={port}','--no-first-run','--no-default-browser-check',
         '--no-proxy-server','--disable-background-networking','--disable-component-update',
@@ -161,22 +162,35 @@ def main():
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline=time.monotonic()+25
         page=None
+        fixture_id=None
         while time.monotonic()<deadline:
             code=w.DWORD()
             assert kernel.GetExitCodeProcess(pi.hProcess,c.byref(code))
             assert code.value==259,f'private browser exited: {code.value}'
             try:
                 with opener.open(f'http://127.0.0.1:{port}/json/list',timeout=.4) as response:
-                    page=next(t for t in json.load(response) if t.get('type')=='page' and t.get('url')=='about:blank')
-                break
-            except (OSError,StopIteration):
+                    pages=[t for t in json.load(response) if t.get('type')=='page']
+            except OSError:
                 time.sleep(.05)
-        assert page,'private browser page not ready'
+                continue
+            # The startup tab can still commit about:blank after discovery.
+            # Keep the tested navigation on a separate, fully loaded target.
+            if fixture_id is None:
+                first=next((t for t in pages if t.get('url')=='about:blank'),None)
+                if first:
+                    with BrowserCdp(first['webSocketDebuggerUrl']) as initial_tab:
+                        fixture_id=initial_tab.send('Target.createTarget',{'url':start_url})['result']['targetId']
+            page=next((t for t in pages if t['id']==fixture_id and t.get('url')==start_url),None)
+            if page:
+                break
+            time.sleep(.05)
+        assert page,'private fixture page not ready'
         with BrowserCdp(page['webSocketDebuggerUrl']) as cdp:
             cdp.send('Page.enable')
             backend=BrowserBackend(port=port)
             backend._cdp=lambda _env:cdp  # Only this disposable page is reachable.
-            backend.wait_for('fixture',url='about:blank',state='dom',stable_ms=100,timeout_ms=3000)
+            initial=backend.wait_for('fixture',url=start_url,state='complete',stable_ms=100,timeout_ms=3000)
+            assert initial.get('ok'),initial
             bridge=Bridge.__new__(Bridge)
             bridge.backend,bridge.permissions,bridge.snapshots=backend,{'preset':'full'},{}
 

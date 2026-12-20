@@ -13,12 +13,9 @@ second invocation just re-opens the panel.
 from __future__ import annotations
 
 import argparse
-import http.cookiejar
 import json
 import os
 import subprocess
-import urllib.parse
-import urllib.request
 
 from _nowindow import no_window
 from _nowindow import console_python, detached_no_window, hidden_startup_info
@@ -35,79 +32,11 @@ sys.path.insert(0, str(HERE))
 import bluebean_paths  # noqa: E402
 from bluebean_paths import CHROME_EXE, PROFILE_DIR, DATA_ROOT  # noqa: E402
 from _env_driver import (                                     # noqa: E402
-    Cdp, EnvBrowser, focus_window, free_port, window_rect, windows_of_process)
+    EnvBrowser, focus_window, free_port, window_rect, windows_of_process)
 
 DEFAULT_CHROME = str(CHROME_EXE)
 DEFAULT_PROFILE = str(PROFILE_DIR)
 
-
-def repair_dsh_auth_cookies(browser: EnvBrowser, profile: Path) -> int:
-    """Remove old DSH cookies while preserving the running workbench's cookie.
-
-    Every ephemeral ``dsh web`` port uses a distinct cookie name. After many
-    restarts, sending all of those cookies can exceed the local server header
-    limit and the UI reports ``authentication required`` or HTTP 431. Only
-    loopback cookies with the DSH auth prefix are removed. Website cookies and
-    account data remain untouched.
-    """
-    removed = 0
-    try:
-        import _dsh_web
-
-        url = _dsh_web.load_state().get("url", "")
-        endpoint = urllib.parse.urlsplit(url)
-        if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1" or not endpoint.port:
-            return 0
-        jar = http.cookiejar.CookieJar()
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                            urllib.request.HTTPCookieProcessor(jar))
-        with opener.open(url, timeout=1.5):
-            current = {cookie.name for cookie in jar
-                       if cookie.domain == "127.0.0.1" and cookie.name.startswith("dsh-auth-")}
-        if not current:
-            return 0
-        targets = browser.targets()
-        for target in targets:
-            websocket_url = target.get("webSocketDebuggerUrl")
-            if not websocket_url:
-                continue
-            with Cdp(websocket_url) as connection:
-                cookies = connection.send("Network.getAllCookies").get(
-                    "result", {}).get("cookies", [])
-                stale = [cookie for cookie in cookies
-                         if cookie.get("domain") == "127.0.0.1" and
-                         str(cookie.get("name", "")).startswith("dsh-auth-") and
-                         cookie["name"] not in current]
-                for cookie in stale:
-                    connection.send("Network.deleteCookies", {
-                        "name": cookie["name"],
-                        "domain": "127.0.0.1",
-                        "path": cookie.get("path", "/"),
-                    })
-                removed += len(stale)
-            if removed:
-                break
-    except Exception as exc:  # noqa: BLE001
-        print(f"  DSH auth-cookie cleanup skipped: {type(exc).__name__}: {exc}")
-        return removed
-
-    if removed:
-        try:
-            import _dsh_web
-            import env_cli
-            state = _dsh_web.load_state()
-            url = state.get("url") if state.get("ok", True) else ""
-            if url:
-                reply = env_cli.send(
-                    env_cli.resolve_profile_dir(profile),
-                    {"command": "overlay", "on": True, "url": url}, 35)
-                if not reply.get("ok"):
-                    print(f"  DSH auth-cookie refresh failed: {reply.get('error')}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"  DSH auth-cookie refresh skipped: {type(exc).__name__}: {exc}")
-    if removed:
-        print(f"  removed {removed} stale DSH loopback auth cookie(s)")
-    return removed
 
 def ensure_proxies_bound(profile: pathlib.Path) -> None:
     """Make sure every environment still points at its own relay before a window is shown."""
@@ -260,13 +189,21 @@ def main() -> int:
                 creationflags=detached_no_window(), startupinfo=hidden_startup_info())
         with startup_lock(DATA_ROOT / ".product-browser-startup.lock", timeout=35):
             existing = running_browser_for(profile)
+            # Chromium chooses this offline guide only if its own environment
+            # list is empty. The launcher never reads or seeds that list.
+            welcome = HERE / "assets" / "welcome.html"
+            product_flags = ["--lan-product-startup", "--lan-assistant-pending"]
+            if welcome.is_file():
+                product_flags.append(f"--lan-welcome-page={welcome.as_uri()}")
             browser = EnvBrowser(args.chrome, user_data_dir=profile, window=args.windows,
                 cdp_port=(recorded_cdp_port(existing) or 9333) if existing else None,
-                extra_argv=[] if existing else startup_check_switches + ([] if args.no_automation else automation_switches()) + ["--lan-product-startup"])
+                extra_argv=[] if existing else startup_check_switches +
+                ([] if args.no_automation else automation_switches()) + product_flags)
             if not existing and not browser.start(timeout=30):
                 report_browser_failure(browser)
                 return 2
-            repair_dsh_auth_cookies(browser, profile)
+            # DSH owns its browser login and expires superseded cookies itself.
+            # Never block showing Chrome on an extra sign-in or a cookie scan.
             seconds = round(time.monotonic() - started, 3)
             atomic_json(DATA_ROOT / ".startup-browser.json", {
                 "ok": True, "pid": existing or browser.chrome_pid, "seconds": seconds,
@@ -324,7 +261,6 @@ def main() -> int:
     ensure_proxies_bound(profile)
     if existing:
         print(f"browser already running for this profile: pid {existing}")
-        repair_dsh_auth_cookies(browser, profile)
         print("  reusing it; only the panel request below is sent.")
         payload = browser.cli("panel")
         print("  panel:", payload)
@@ -338,7 +274,6 @@ def main() -> int:
         report_browser_failure(browser)
         return 2
     print(f"  pid: {browser.chrome_pid}")
-    repair_dsh_auth_cookies(browser, profile)
 
     # Only explicit user/API actions may create or activate an environment.
     # Never repopulate an empty profile or infer demo data from environment names.

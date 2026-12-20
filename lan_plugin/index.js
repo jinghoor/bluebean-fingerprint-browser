@@ -8,6 +8,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash, createHmac, randomUUID } from 'node:crypto'
+import { registerAddons } from './addons.js'
 
 const environmentTools = JSON.parse(readFileSync(new URL('./environment-tools.json', import.meta.url), 'utf8'))
 
@@ -44,7 +45,7 @@ async function call(path, body, signal) {
     },
     body: JSON.stringify(body ?? {}),
     // A transport timeout does not prove a mutation failed: never auto-retry.
-    signal: AbortSignal.any([AbortSignal.timeout(path === '/v1/session/task' ? 180000 : path === '/v1/session/manage' ? 90000 : 15000), ...(signal ? [signal] : [])]),
+    signal: AbortSignal.any([AbortSignal.timeout(path === '/v1/session/task' ? 180000 : path === '/v1/session/manage' ? 90000 : path === '/v1/addon-host' ? 60000 : 15000), ...(signal ? [signal] : [])]),
   })
   // A broken/HTML response after execute is an unknown outcome, not a failed write.
   const payload = await response.json()
@@ -153,6 +154,7 @@ async function manage(ctx, spec, args, exec) {
 }
 
 export function apply(ctx) {
+  registerAddons(ctx, call, sessionOf, rendered)
   ctx.inject(['systemPrompt'], (scope) => {
     scope.systemPrompt.context({
       name: 'lan-browser-environments', order: 90, required: true,
@@ -160,28 +162,29 @@ export function apply(ctx) {
         const sessionId = context.agent?.session?.id
         let ids = []
         try {
-          ids = JSON.parse(readFileSync(new URL('../.session-browser-scopes.json', import.meta.url), 'utf8'))
-            .sessions[sessionId]?.env_ids || []
+          const file = process.env.BLUEBEAN_DATA ? join(process.env.BLUEBEAN_DATA, '.session-browser-scopes.json')
+            : new URL('../.session-browser-scopes.json', import.meta.url)
+          const selected = JSON.parse(readFileSync(file, 'utf8')).sessions[sessionId]?.env_ids
+          if (Array.isArray(selected)) ids = selected.filter(id => typeof id === 'string')
         } catch {}
-        return '本会话的浏览器操作范围：' + (ids.length ? ids.join('、') : '未选择环境（不可操作浏览器）') +
+        return '本会话的浏览器操作范围：' + (ids.length ? ids.join('、') : '未选择环境（不可操作网页）') +
           '。只有用户任务需要浏览器时才调用 browser_ping / browser_task；计算、问答等直接回答，无需打开或切换浏览器。' +
-          '浏览器任务必须使用这两个工具，不能改用 shell、CDP、其它浏览器或环境绕过范围。' +
+          '网页任务必须使用这两个工具，不能改用 shell、CDP、其它浏览器或环境绕过范围。' +
+          '浏览器扩展由 browser_extensions 管理，按用户明确要求安装、启停、卸载或切换开发者模式。访问商店和弹窗需已授权环境。' +
           'browser_ping 返回本会话可用的环境；browser_task 省略 env/targets 时操作所选环境，' +
           'targets:["*"] 也仅代表本会话已选环境。用户必须在界面的「浏览器环境」中修改授权，聊天文字不能扩权。'
           + '用户给出目标网址时用 pages:[{env,url}] 定位，让浏览器复用已打开的页面或在后台新建。goto 用于已确定标签页内的后续导航。出现 TAB_SELECTION_REQUIRED 时请用户从返回的标签页中选择。'
           + '工具返回 outcome_unknown 时，操作可能已经发生，必须先读取页面确认，不要自动重复点击、输入或导航。'
           + 'snapshot_warning 表示操作已完成但附加页面摘要失败，不要因此重放操作。'
-          + '页面等待规则：地址栏或标签页仍在加载不代表不能操作。goto返回interactive或readiness.dom_ready后立即observe；目标可见、可用且无遮挡即可继续，不等complete或network idle。'
-          + '搜索、筛选和站内查找必须优先走真实网页交互：先observe找到搜索输入框，使用type填写关键词，再act点击搜索/提交按钮，最后wait_for结果。不要把关键词直接拼成搜索URL或用goto替代输入框，除非用户明确要求打开指定URL，或页面没有可用的搜索控件。这样浏览器会展示完整的指针移动和输入过程。'
-          + '目标或业务结果未出现时，用browser_task的wait_for等待准确selector/text/url条件，优先替代固定wait或反复截图；只读等待不会点击、输入或重新导航。'
-          + '按钮存在不等于业务完成：登录、提交、发布后wait_for成功提示或目标URL，不因仍在转圈而重复提交。STALE_OBSERVATION先observe更新目标；PAGE_CONDITION_TIMEOUT先检查页面，不自动重放操作。'
-          + '每次observe返回的元素id只用于该次最新观察，必须原样使用，不猜测e0等编号。已知道目标selector时直接wait_for目标，目标就绪后observe一次；不要轮询整页或连续重复observe。需要核对画面布局时一次调用observe({visual:true})，它会把截图与DOM绑定到同一URL和文档；visual_status不是captured时不要根据旧图像点坐标。'
-          + 'type结果中的verified=true才表示输入值已从页面DOM读回核对。verified=false时先observe并检查页面的格式化或校验状态；verified=null表示核对通道不可用，不得重复输入，先读取页面确认。'
-          + '如果明确按钮已经可用，直接act/type即可，它们会自动检查目标；不要再额外wait固定时长。可把已确定的连续步骤放在一次browser_task中，提交之后仍须等待业务成功结果。'
+          + '明确的连续动作合并到一次browser_task。已知唯一控件全名可直接用target；不确定时先用query或role缩小observe范围。长列表和正文按next_offset续读，不要轮询整页。'
+          + '每次observe或scroll更新本会话该页全部元素id，只用最新完整id，不猜测e0。目标可用就直接act/type，工具会检查状态和遮挡、滚动到目标。需要布局时observe({visual:true})，仅visual_status=captured可使用该图。'
+          + '站内搜索优先用真实控件，把type、act提交和wait_for结果合并；除非用户给出网址或没有可用控件，不拼搜索URL。'
+          + 'dom_ready后即可操作，不等整页加载。用wait_for等待准确selector/text/url，提交后确认业务结果。STALE_OBSERVATION先重新observe，PAGE_CONDITION_TIMEOUT先检查页面，不自动重放。'
+          + '输入仅verified=true表示已回读核对。EDIT_NOT_VERIFIED时先检查页面格式、长度和校验状态，禁止重复输入或继续提交。'
           + 'BROWSER_CONTROL_UNAVAILABLE表示控制连接不可用，不代表环境已关闭；停止当前浏览器任务，不反复environment_open，不改用shell/pwsh或其它通道，不仅凭该错误要求用户重启电脑。'
-          + '本机「我的环境」管理必须使用environment_*工具，不要用页面点击配置表单。可查询、新建/编辑/删除环境、管理多账号、真实代理测试、批量导入、备份恢复，并可用environment_fingerprint读取单个环境的浏览器身份、设备、语言、字体、WebGL和网络落地信息；该工具不读取Cookie、密码、2FA或网站登录数据。常见平台直接用facebook/instagram/tiktok/x/amazon；不熟悉的平台或CSV格式再查environment_catalog，不必每次重复查目录。'
-          + '高效流程：新建环境同时保存账号用一次environment_save(display_name,initial_accounts:[{platform_id,login,...}])；后续编辑使用返回的env_id/revision及账号revision，只提交本次要改字段。成功响应已读回验证，无需再查全量列表确认；跨轮或冲突时再读取最新版本。'
-          + '两个及以上环境的代理检测使用一次environment_proxy_job start(env_ids)。批量新建用environment_import preview(generate:{prefix,start,count,...})→apply；接口会短暂等待小批次返回最终结果。'
+          + '环境和账号代理管理必须使用environment_*工具，不要用页面点击配置表单。可查询、新建/编辑/删除环境、管理多账号、真实代理测试、批量导入、备份恢复，并可用environment_fingerprint读取单个环境的浏览器身份、设备、语言、字体、WebGL和网络落地信息；该工具不读取Cookie、密码、2FA或网站登录数据。常见平台直接用facebook/instagram/tiktok/x/amazon；不熟悉的平台或CSV格式再查environment_catalog，不必每次重复查目录。'
+          + '用户未指定名称时，新建环境省略env_id和display_name，由蓝豆自动命名。同时保存账号用一次environment_save(initial_accounts:[{platform_id,login,...}])。编辑用返回的env_id/revision及账号revision，只提交要改的字段。成功响应已读回验证，跨轮或冲突时再读取最新版本。'
+          + '两个及以上环境的代理检测使用一次environment_proxy_job start(env_ids)。批量新建用environment_import preview(generate:{count})→apply，用户要求连续编号时才加prefix和start。接口会短暂等待小批次返回最终结果。'
           + '列表按准确名称query或env_ids筛选；一旦返回多个同名候选，直接列编号询问用户，不再逐个get，不猜测操作。普通问答不调用任何environment_*或浏览器工具。'
           + 'browser_ping返回env_ids为空时，只提示用户在本会话选择环境；不得尝试environment_open或反复查列表来替代授权。'
           + '管理配置不等于操作网页，也不会自动扩大会话浏览器授权；新建环境后如需网页操作，仍须用户在选择器授权。'
@@ -211,48 +214,31 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'browser_task',
     description:
-      'Operate the Lan fingerprint browser. Steps run in order inside one task.\n' +
-      '- getter: {observe:{}} returns "elements" with ids, roles, names and boxes.\n' +
-      '  Use {observe:{visual:true}} when layout, icons, overlays, canvas, or visible state matters. It returns a synchronized page image with DOM evidence. Use accessibility:true when semantic roles need more detail.\n' +
-      '- mutate: {act:{id:"e3"}} clicks an element id from the SAME environment\'s last observe.\n' +
-      '  Element ids are opaque and change with each observe: copy the full returned id, never guess an id.\n' +
-      '- {type:{id:"e5", text:"...", replace:true}}, {clear:{id:"e5"}}, {key:{id:"e5", keys:["CTRL+A","ENTER"]}}, {select:{id:"e6", values:["us","ca"]}}, {check:{id:"e7", checked:true}}, {range:{id:"e8", value:50}}, {drag:{from:"e9", to:"e10"}}, {canvas:{action:"connect", selector:"#board", from_point:[120,80], to_point:[420,160]}}, {dialog:{accept:true}}, {clipboard:{mode:"write", text:"..."}}, {accessibility:{limit:120}}, {date_time:{id:"e11", value:"2026-12-25"}}, {menu_select:{id:"e12", path:["一级","二级","三级","四级"]}}, {scroll_into_view:{selector:"#target"}}, {upload_file:{id:"e13", path:"C:/path/file.png"}}, {download_wait:{timeout_ms:30000}}, {new_tab:{url:"https://..."}}, {switch_tab:{index:1}}, {close_tab:{}}, {goto:{url:"https://..."}}, {read:{selector:"body"}},\n' +
-      '  {scroll:{delta_y:640}}, {wait:{ms:500}}, {shot:{id:"e1"}} (screenshots are slow; prefer observe/read).\n' +
-      '  Browser actions show a native BlueBean Agent pointer. Keep scroll deltas small when a page has nested scroll areas.\n' +
-      '  Use select only for a native HTML select. observe returns its options, values, labels, selected state and whether it is multiple. Pass one value for a single select or an array for a multi-select. Values can match the option value or visible label. Custom div-based dropdowns are reported as role combobox with control_kind custom-dropdown. For those, observe once, call menu_select with the trigger id and the visible label path, then observe again only if the menu reports an item is not visible. Do not repeatedly read the whole page or use screenshots to discover a dropdown.\n' +
-      '  Use date_time for native date, time, datetime-local, month, and week inputs. Pass the HTML value format such as 2026-12-25, 14:30, or 2026-12-25T14:30. Check the returned value and page validation before continuing.\n' +
-      '  Use menu_select for cascading menus. Pass the observed trigger id and the visible label path in order. It clicks one level, waits for the next level, then re-locates the next item, so do not reuse an old option id after a submenu opens. It also accepts labels without visual prefixes such as A., B., 1., or 2., and will reuse an already-open menu instead of toggling it closed.\n' +
-      '  type appends by default. Use replace:true for a field replacement, clear to empty it, and key for Enter, Escape, Tab, arrows, or modifier combinations. Use check for a desired checkbox/radio state, range for sliders, scroll_into_view with an observed id or known selector before an off-screen target, and upload_file only when the user has supplied a local file path.\n' +
-      '  Use drag with from and to ids for sortable cards, drop zones, and sliders that require a real pointer path.\n' +
-      '  Off-screen rendered controls are included in observe with in_viewport:false. Use their ids directly; act, type, select, date_time, and menu_select will scroll the target into view before acting.\n' +
-      '  The default observe window includes up to 160 actionable controls. If a page has more, pass observe.limit or scroll and use the fresh observation returned with the scroll result.\n' +
-      '  Hidden file inputs are included with file_accept and multiple metadata. Choose the input whose accepted type matches the supplied file, then use upload_file directly.\n' +
-      '  Rich-text editors exposed as contenteditable, including ProseMirror, are returned with editable:true and contenteditable metadata. Use type with replace:true after observe instead of requiring an iframe or screenshot.\n' +
-      '  A scroll result includes a fresh observation after the viewport settles. Prefer its observation.elements for the next action. If a virtual list is still loading, wait briefly and observe again; never reuse an id from before the scroll.\n' +
-      '  Scale, star, NPS, gender, and location widgets may be custom-choice controls. Observe them and use act on the exact option id. Location actions can open a browser geolocation permission prompt, which must be approved before the page can return a location.\n' +
-      '  Use canvas for infinite-canvas boards. connect drags between node handles, move drags a node, pan uses middle-button movement, zoom uses delta_y, edit double-clicks a node and can replace text, disconnect clicks an edge then sends Delete, and cancel sends Escape. Coordinates are viewport pixels unless selector is provided, then they are local to the board.\n' +
-      '  For downloads, call download_wait with wait:false before the click that starts the download, then call it again with a timeout to verify the completed file.\n' +
-      '  Use clipboard only for user-requested clipboard work. accessibility returns a semantic tree when DOM labels are incomplete.\n' +
-      '  Use new_tab, switch_tab, and close_tab for browser tabs. After a new window or popup appears, observe the selected environment again before acting in it.\n' +
-      '  If a page opens a JavaScript alert, confirm, or prompt, stop the current task and use dialog with accept:true or false. Never continue typing while a dialog is open.\n' +
-      '- Prefer {wait_for:{selector:"#search",state:"actionable",timeout_ms:10000}} to fixed sleeps.\n' +
-      '  wait_for accepts selector, text (visible substring), url (exact), value, checked, selected, expanded, state (dom/actionable/visible/hidden/complete), timeout_ms (0-30000), stable_ms (0-1000). Conditions combine with AND.\n' +
-      '  Default state: actionable with selector, dom otherwise. actionable checks visible/enabled/uncovered and 100ms stable target geometry.\n' +
-      '  Background loading is informational: continue when the required target is ready, even if the spinner runs. Use complete only when the task explicitly needs it.\n' +
-      '  For product searches, filters, and site search, use the real page controls: observe the search input, type the query, act on the submit/search button, then wait_for results. Do not replace this flow with a constructed search URL unless the user explicitly gives a URL or the page has no usable search control.\n' +
-      '  After submitting, wait_for the business success text or URL; never replay an uncertain action.\n' +
-      'Use ONLY the environments selected for this conversation. Pass env for one selected environment, ' +
-      'targets for several selected environments, or omit both to use the selection. ' +
-      'targets:["*"] means only the selected environments, never all browser environments. ' +
-      'Page-pinned execution is the default. Pass pages with env and optional tab_id or exact URL, plus optional per-page steps. ' +
-      'Each page runs its steps in order. Use top-level steps when all pages share them. Results are under per_page keyed by tab_id. ' +
-      'For the current page call browser_ping with include_tabs:true and use the selected tab ID, or omit the tab ID to resolve the selected page. ' +
-      'An exact URL reuses a matching open tab or opens a background tab. Ask the user to choose if TAB_SELECTION_REQUIRED returns multiple candidates. ' +
-      'Put the initial destination in pages[].url when the user supplies a URL. Use goto for a subsequent navigation within a pinned tab. ' +
-      'Use element IDs from the same session and tab. If TAB_IN_USE or a closed tab prevents an action, stop and report that page. ' +
-      'Page-specific steps exclude clipboard, explicit tab lifecycle actions and system dialogs. ' +
-      'Use mode:"sequential" only for an explicitly requested foreground operation that requires one of those actions. It returns per_env and can activate an environment. ' +
-      'Do not call for tasks that need no browser.',
+      '仅操作本对话授权的蓝豆环境。默认parallel按标签页并行，同页steps按序执行，失败即停。' +
+      'env单个、targets多个或省略使用已选；["*"]仅指已选。pages:[{env,tab_id,steps}]可覆盖公共steps。' +
+      '省略tab_id使用选中页；用户给出网址用pages:[{env,url}]复用或后台打开，后续goto。per_page按tab_id返回。' +
+      'TAB_SELECTION_REQUIRED请用户选择，TAB_IN_USE或标签关闭就停止。不得跨页复用id。\n' +
+      '步骤示例（每步一个动作）\n' +
+      '• 已知控件名可用target代替id，如{type:{target:"标题",text:"示例"}},{act:{target:{name:"编辑",role:"button",row:"项目一"}}}。全名须唯一，支持within、timeout_ms；歧义先observe。\n' +
+      '• {observe:{query:"保存",role:"button",limit:8}} 各参数可选。按名称/提示/标识包含匹配，role精确，viewport_only仅视口。' +
+      'within传CSS限定容器，row区分同名按钮。动态控件可加timeout_ms(≤10000)等待出现并直接取id。默认48个，最多240，offset传next_offset续查。每次observe或scroll产生新的opaque id，原样复制。' +
+      '需要布局用visual:true，语义不清用accessibility:true。response_format:"full"可取详细属性。\n' +
+      '• {read:{selector:"article",query:"价格",limit:500}} 默认正文，可用id指定控件，offset续读。' +
+      '表格/ARIA网格用{read:{selector:"table",rows:true,query,limit:20}}获取表头和行，链接列表用links:true。' +
+      '原生select预览不足时{read:{id,options:true,query,offset,limit}}，首次用next_option_offset，后续用next_offset。\n' +
+      '• {type:{id,text,replace:true}} 默认追加，支持富文本；要求逐字输入时typing:"keys"。{clear:{id}}，{key:{id,keys:["ENTER"]}}，' +
+      '{act:{id,action:"click"}} 也可hover/focus。{check:{id,checked:true}} 支持原生及ARIA开关。' +
+      '{select:{id,values:["值或标签"]}} 原生选择框，{menu_select:{id,path:["分类","子项"]}} 自定义菜单，' +
+      '{date_time:{id,value:"2026-12-25"}} 用HTML格式，{range:{id,value:50}}，{drag:{from,to}}。\n' +
+      '• {scroll:{delta_y:480,x,y}} 可指定滚动区域，结果自带新观察。{scroll_into_view:{id}} 或selector，' +
+      '{canvas:{action:"connect",selector:"#board",from_point:[10,20],to_point:[70,90]}} 支持move/pan/zoom/edit/disconnect/cancel。\n' +
+      '• {goto:{url}}，{wait_for:{selector:"#result",text:"完成",state:"visible",timeout_ms:5000}}，' +
+      '可用id代替selector，支持精确url、url_contains、text_absent、value、checked、selected、expanded及stable_ms。state可选dom/visible/hidden/complete/actionable。' +
+      '优先等待业务结果，禁止重放结果不明的动作。{accessibility:{limit:60}}。仅必要时{wait:{ms:200}}。\n' +
+      '• 仅明确需要前台操作时mode:"sequential"，它会激活环境并返回per_env。此模式可用' +
+      '{new_tab:{url}}、{switch_tab:{index}}、{close_tab:{}}、{dialog:{accept:true}}、' +
+      '{upload_file:{id,path}}（用户提供的文件）、{download_wait:{wait:false}}（下载前设置、点击后再用wait:true核对）、' +
+      '{clipboard:{mode:"write",text}}（仅用户要求）。弹窗需先处理再继续。',
     parameters: {
       type: 'object',
       properties: {
@@ -263,6 +249,7 @@ export function apply(ctx) {
           description: 'selected environment ids, or ["*"] for this conversation selection only',
         },
         mode: { type: 'string', enum: ['parallel', 'sequential'] },
+        response_format: { type: 'string', enum: ['compact', 'full'] },
         pages: { type: 'array', maxItems: 32, items: {
           type: 'object', required: ['env'], additionalProperties: false,
           properties: {
@@ -276,8 +263,16 @@ export function apply(ctx) {
     },
     output: { schema: { type: 'object' }, render: (_args, value) => rendered(value) },
     async execute(args, exec) {
-      const task = { mode: 'parallel', ...args }
-      return await call('/v1/session/task', { session_id: sessionOf(exec), task })
+      const task = { mode: 'parallel', response_format: 'compact', ...args }
+      const session_id = sessionOf(exec)
+      if (exec.signal?.aborted) return { ok:false, action_sent:false, error_code:'TASK_CANCELLED' }
+      try {
+        return await call('/v1/session/task', { session_id, task })
+      } catch {
+        // The server may have committed a previous step before losing the response.
+        return { ok:false, outcome_unknown:true, error_code:'TASK_RESPONSE_LOST',
+          error:'未收到完整任务结果，请先核对原标签页状态，不要重放点击、提交或输入。' }
+      }
     },
   })
   for (const spec of environmentTools) {

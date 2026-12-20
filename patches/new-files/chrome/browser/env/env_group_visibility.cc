@@ -34,6 +34,10 @@ void RegisterEnvGroup(const tab_groups::TabGroupId& group) {
   EnvGroups().insert(group);
 }
 
+void UnregisterEnvGroup(const tab_groups::TabGroupId& group) {
+  EnvGroups().erase(group);
+}
+
 bool IsEnvGroup(const tab_groups::TabGroupId& group) {
   return EnvGroups().count(group) > 0;
 }

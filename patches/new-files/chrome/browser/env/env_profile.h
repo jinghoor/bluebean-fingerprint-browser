@@ -67,6 +67,11 @@ struct EnvProfile {
   // Non-empty once the environment has been activated at least once.
   bool used = false;
 
+  // Random, public product token. Kept separate from private fingerprint
+  // inputs and account identifiers. Only account sessions may have a parent.
+  std::string ua_token;
+  std::string ua_parent;
+
   // The partition name handed to StoragePartitionConfig. Chromium requires a
   // non-empty domain, so this is paired with a fixed domain in env_manager.cc.
   std::string PartitionName() const;
