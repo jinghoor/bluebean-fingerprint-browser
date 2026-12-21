@@ -10,6 +10,10 @@ async function main() {
   apply({tools:{register(t){ tools.set(t.name, t) }}, inject(){}})
   const task = tools.get('browser_task')
   const env = 'cursor-env'
+  if (mode === 'screenshots') {
+    const { testScreenshots } = require('./browser_screenshot_roundtrip.cjs')
+    return { checks: await testScreenshots(apply, { env, tab_id: background }) }
+  }
   const execute = (args, session = 'fixture-chat') =>
     task.execute(args, {agent:{session:{id:session}}})
   const call = async (steps, tab = background, options = {}) => {

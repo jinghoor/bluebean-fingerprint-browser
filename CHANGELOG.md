@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.5 - 2026-12-21
+
+- Save browser screenshots through the DSH attachment service. Valid image references let DSH prepare the next request, estimate image tokens and switch models without failing on missing `attachmentId` or `width` fields.
+- Match screenshots to page observations by index. Keep page text, controls and completed actions available when a route lacks image input or an attachment cannot be stored. See [DSH 网页截图](docs/browser-bridge.md#dsh-中的网页截图).
+- Show the Chrome major version and Windows in the fingerprint view. Expand or copy the exact User-Agent, including its compatibility tokens and environment identifier.
+- Add regression tests for screenshot storage, text and image requests, Windows User-Agent consistency and the fingerprint view. This source update has no new Windows installer.
+
 ## 1.1.4 - 2026-12-20
 
 - Ship the Windows x64 installer with Chromium 158.0.8122.0, DSH 0.3.0-rc.4, the proxy worker and the private Python and Node.js runtimes.

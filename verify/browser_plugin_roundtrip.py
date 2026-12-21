@@ -167,6 +167,8 @@ def run(backend, selected, background, out, source, samples, report):
             assert TEXT not in lan_bridge.AUDIT_FILE.read_text(encoding='utf8')
             report['checks'].append('audit_redacts_input')
             report['checks'].extend(invoke('checks')['checks'])
+            if os.environ.get('BLUEBEAN_TEST_DSH_IMAGES') == '1':
+                report['checks'].extend(invoke('screenshots')['checks'])
             assert clients[selected].evaluate('eventsSeen') == []
             assert clients[background].evaluate('eventsSeen') == [[TEXT, True, True]]
             clients[background].evaluate("reset('form')")

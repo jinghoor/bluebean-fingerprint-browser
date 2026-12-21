@@ -47,10 +47,9 @@ const { tmpdir } = require('node:os')
         visual_status:'captured', visual:{data:'/9j/test-image',mimeType:'image/jpeg'},
       }]}}
     })
-    assert.equal(visualOutput.length,2)
-    assert.equal(visualOutput[1].type,'image')
-    assert.equal(visualOutput[1].mimeType,'image/jpeg')
-    assert.equal(visualOutput[1].data,'/9j/test-image')
+    // Legacy inline images must not be emitted as invalid DSH history blocks.
+    assert.equal(visualOutput.length,1)
+    assert.equal(JSON.parse(visualOutput[0].text).per_page.tab.results[0].visual_status,'attachment_unavailable')
     assert(!visualOutput[0].text.includes('/9j/test-image'));count++
     const pageTasks = []
     global.fetch = async (url, options) => {

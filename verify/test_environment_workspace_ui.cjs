@@ -63,6 +63,34 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const workspace=page.locator('.lm-workspace');
   // The sidebar owns React. Application dialogs and menus live in the popup.
   const button = name => page.getByRole('button',{name,exact:true});
+  const chromeUA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 BlueBean/'+'A'.repeat(32);
+  let reportedUA=chromeUA;
+  const fingerprintURL='http://127.0.0.1:8799/v1/lan/manage/fingerprint';
+  const fingerprintFixture=route=>route.fulfill({json:{ok:true,env_id:'fb-020',source:'runtime',runtime:{available:true},
+    browser:{product:'蓝豆指纹浏览器',kernel:'Chromium',kernel_version:'158.0.0.0',platform:'Win32',os:'Windows',user_agent:reportedUA}}});
+  await sidebar.route(fingerprintURL,fingerprintFixture);
+  await page.locator('[data-env="fb-020"] .bw-env-name').click();
+  await button('浏览器与指纹').click();
+  await page.locator('.lm-destinations button').filter({hasText:'指纹信息'}).click();
+  const uaHeading=page.locator('.lm-ua-heading');
+  await uaHeading.getByText('Chrome 158 · Windows',{exact:true}).waitFor();
+  assert.equal(await page.locator('.lm-ua-detail').count(),0);
+  await button('查看完整 UA').click();
+  assert.equal(await page.locator('.lm-ua-detail code').textContent(),chromeUA);
+  await button('复制 UA').click();
+  await uaHeading.getByText('已复制',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.fixtureClipboard),chromeUA);
+  await button('收起完整 UA').click();
+  assert.equal(await button('查看完整 UA').getAttribute('aria-expanded'),'false');
+  reportedUA='CustomClient/1.0';
+  await button('刷新指纹').click();
+  await page.getByText(reportedUA,{exact:true}).waitFor();
+  assert.equal(await uaHeading.count(),0);
+  await button('返回上一级').click();
+  await page.locator('[data-environment-detail="fb-020"]').waitFor();
+  await button('返回上一级').click();
+  await page.locator('.lm-row').first().waitFor();
+  await sidebar.unroute(fingerprintURL,fingerprintFixture);
   const choose = async (control, name) => {
     // Scroll the editor first. Scrolling it after the menu opens dismisses the popover.
     await control.scrollIntoViewIfNeeded();

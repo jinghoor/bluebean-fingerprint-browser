@@ -2,7 +2,11 @@
 
 蓝豆指纹浏览器是面向 Windows x64 的本地多环境浏览器。每个环境拥有独立的浏览器数据、账号、代理和指纹设置；环境与账号资料保存在本机。
 
+当前源码版本为 **1.1.5**。本次修复了 DSH 处理网页截图时的附件读取、模型切换和请求重试问题。「我的环境」的指纹信息页会显示 Chrome 主版本和 Windows，支持展开和复制完整 User-Agent。详见[更新记录](CHANGELOG.md)。
+
 ## 安装
+
+目前提供的 Windows 完整安装包为 **1.1.4**。如需使用 1.1.5 的修复，可按下方说明从源码构建。
 
 1. 从 [v1.1.4 发布页](https://github.com/jinghoor/bluebean-fingerprint-browser/releases/tag/v1.1.4) 下载 [Windows x64 完整安装包](https://github.com/jinghoor/bluebean-fingerprint-browser/releases/download/v1.1.4/BlueBean-Setup-1.1.4-Windows-x64.exe) 和 `SHA256.txt`。可在下载目录运行 `Get-FileHash .\BlueBean-Setup-1.1.4-Windows-x64.exe -Algorithm SHA256` 核对校验值。
 2. 运行安装程序并按向导完成安装。升级前请等待浏览器任务结束，退出蓝豆，选择原安装目录。
@@ -10,7 +14,7 @@
 
 安装包为 Windows 10 2004（19041）及以上的 x64 版本。浏览器、DSH、Python 和 Node 运行时均随安装包附带。模型服务、代理和网站账号仍需使用者自行配置。
 
-当前版本为 **1.1.4**。DSH 可以按页并行执行任务，批量读取表格和卡片，取消排队中或正在执行的任务。浏览器会复核目标控件和表单内容，并拦截同一次调用的重复投递。已生效的操作无法通过取消撤销。详见 [DSH 浏览器操作说明](docs/browser-bridge.md) 和 [本机对照测试](docs/browser-control-2026-12-20.md)。卸载会保留用户数据。
+DSH 可以按页并行执行任务，批量读取表格和卡片，取消排队中或正在执行的任务。浏览器会复核目标控件和表单内容，并拦截同一次调用的重复投递。已生效的操作无法通过取消撤销。详见 [DSH 浏览器操作说明](docs/browser-bridge.md) 和 [1.1.4 本机对照测试](docs/browser-control-2026-12-20.md)。卸载会保留用户数据。
 
 打开环境后可查看落地 IP、网站连通性和账号上次确认状态。在 `chrome://extensions/` 的「应用环境」中可为单个扩展选择使用范围。详见[环境检测与扩展设置](docs/environment-checks.md)。
 

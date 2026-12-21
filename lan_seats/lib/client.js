@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
 
     const BASE = 'http://127.0.0.1:8799';
     const TOKEN = '__BLUEBEAN_BRIDGE_TOKEN_INJECTED_AT_RUNTIME__';
-    const BLUEBEAN_VERSION = '1.1.4'; // Synchronized with bluebean_version.VERSION at runtime.
+    const BLUEBEAN_VERSION = '1.1.5'; // Synchronized with bluebean_version.VERSION at runtime.
 
     function createProjectLink() {
       const link = document.createElement('a');
@@ -333,6 +333,10 @@ window.__ModuleLoader__.load({
       .lan-manager .lm-fingerprint-summary small { text-align:right; white-space:nowrap; }
       .lan-manager .lm-fingerprint-block { padding:14px 0; }
       .lan-manager .lm-fingerprint-block h3 { margin-bottom:8px; }
+      .lan-manager .lm-ua-heading { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; }
+      .lan-manager .lm-ua-heading button { border:0; padding:1px 5px; color:var(--lm-blue); font-size:13px; }
+      .lan-manager .lm-ua-detail { display:grid; gap:6px; margin:6px 0; }
+      .lan-manager .lm-ua-detail code { display:block; padding:9px 11px; background:var(--lm-hover); border-radius:var(--lm-radius); font-size:12px; line-height:1.55; overflow-wrap:anywhere; user-select:all; }
       .lan-manager .lm-fingerprint-privacy { border-top:1px solid var(--lm-border); padding-top:12px; }
       .lan-manager .lm-progress { width:100%; height:8px; accent-color:var(--lm-blue); }
       .lan-manager .lm-result { border-bottom:1px solid var(--lm-border); padding:9px 0; overflow-wrap:anywhere; }
@@ -413,6 +417,27 @@ window.__ModuleLoader__.load({
         const field=document.createElement('textarea');field.value=value;field.style.cssText='position:fixed;left:-9999px;top:0';document.body.appendChild(field);
         try{field.select();if(!document.execCommand('copy'))throw Error('复制失败，请手动复制');}finally{field.value='';field.remove();}
       }
+    }
+    function WindowsUserAgent({value}) {
+      const [expanded,setExpanded]=React.useState(false);
+      const [copyStatus,setCopyStatus]=React.useState('');
+      const chrome=/\bChrome\/(\d+)(?:\.\d+)*\s+Safari\/537\.36(?:\s+BlueBean\/\S+)?$/.exec(value);
+      // Chrome's Windows UA includes a compatibility token. Preserve the exact
+      // reported value and leave unfamiliar/custom agents visible as received.
+      if(!chrome||!/\bWindows NT \d/.test(value))return value||'—';
+      const copy=async()=>{
+        try{await copyLocalCredential(value);setCopyStatus('已复制');}
+        catch{setCopyStatus('请选中下方内容复制');}
+      };
+      return h(React.Fragment,null,
+        h('div',{className:'lm-ua-heading'},
+          h('span',null,'Chrome '+chrome[1]+' · Windows'),
+          h('button',{type:'button','aria-expanded':expanded,onClick:()=>{setExpanded(!expanded);setCopyStatus('');}},
+            expanded?'收起完整 UA':'查看完整 UA'),
+          expanded&&h('button',{type:'button',onClick:copy},'复制 UA'),
+          copyStatus&&h('small',{role:'status'},copyStatus)),
+        expanded&&h('div',{className:'lm-ua-detail'},h('code',null,value),
+          h('small',null,'Safari/537.36 是 Chrome 标准 UA 中的兼容标记。当前环境使用 Chromium 内核。')));
     }
     function AccountCredentials({account,envId}) {
       const document=workspaceDocument(),window=document.defaultView;
@@ -2013,14 +2038,14 @@ window.__ModuleLoader__.load({
         if(typeof value==='object')return Object.entries(value).filter(([,v])=>v!==null&&v!==undefined&&v!=='').map(([k,v])=>k.replace(/_/g,' ')+' '+(Array.isArray(v)?v.join(', '):v)).join(' · ')||'—';
         return String(value);
       };
-      const fingerprintBlock=(title,rows)=>h('section',{className:'lm-section lm-fingerprint-block'},h('h3',null,title),h('dl',null,...rows.flatMap(([label,value])=>[h('dt',{key:label},label),h('dd',{key:label+'-value'},fingerprintText(value))])));
+      const fingerprintBlock=(title,rows)=>h('section',{className:'lm-section lm-fingerprint-block'},h('h3',null,title),h('dl',null,...rows.flatMap(([label,value])=>[h('dt',{key:label},label),h('dd',{key:label+'-value'},React.isValidElement(value)?value:fingerprintText(value))])));
       const fingerprintPage=()=>fingerprintEnvironment?h('section',{className:'lm-enter lm-fingerprint-page','data-fingerprint-environment':fingerprintEnvironment.env_id},
         h('div',{className:'lm-head'},h('div',null,h('h3',{className:'lm-icon-title'},environmentIcon(20),fingerprintEnvironment.display_name),h('p',{className:'lm-muted'},(fingerprintEnvironment.display_name===fingerprintEnvironment.env_id?'':fingerprintEnvironment.env_id+' · ')+(fingerprintData?.source==='runtime'?'实时值':'配置值'))),btn('刷新指纹',()=>openFingerprint(fingerprintEnvironment),true)),
         !fingerprintData&&h('div',{className:'lm-notice'},'正在读取此环境的指纹信息…'),
         fingerprintData&&h(React.Fragment,null,
           h('div',{className:'lm-fingerprint-summary'},h('strong',null,fingerprintData.runtime?.available?'实时运行值':'配置推算值'),h('span',null,fingerprintData.runtime?.note),h('small',null,'读取时间：'+dateLabel(fingerprintData.updated_at))),
           h('p',{className:'lm-muted'},'UA 末尾的 BlueBean 标识按环境分配，重启后保留。它会提高网站识别同一环境的能力。'),
-          fingerprintBlock('浏览器与系统',[['产品',fingerprintData.browser?.product],['内核',fingerprintData.browser?.kernel],['内核版本',fingerprintData.browser?.kernel_version],['User-Agent',fingerprintData.browser?.user_agent],['平台',fingerprintData.browser?.platform],['操作系统',fingerprintData.browser?.os],['架构',fingerprintData.browser?.architecture],['自动化标记',fingerprintData.browser?.webdriver?'存在':'未检测到'],['触控点数',fingerprintData.browser?.max_touch_points]]),
+          fingerprintBlock('浏览器与系统',[['产品',fingerprintData.browser?.product],['内核',fingerprintData.browser?.kernel],['内核版本',fingerprintData.browser?.kernel_version],['User-Agent',h(WindowsUserAgent,{key:fingerprintEnv,value:fingerprintData.browser?.user_agent})],['平台',fingerprintData.browser?.platform],['操作系统',fingerprintData.browser?.os],['架构',fingerprintData.browser?.architecture],['自动化标记',fingerprintData.browser?.webdriver?'存在':'未检测到'],['触控点数',fingerprintData.browser?.max_touch_points]]),
           fingerprintBlock('设备与窗口',[['CPU 逻辑核心',fingerprintData.device?.hardware_concurrency],['设备内存',fingerprintData.device?.device_memory_gb&&fingerprintData.device.device_memory_gb+' GB'],['屏幕',fingerprintData.device?.screen],['窗口',fingerprintData.device?.window]]),
           fingerprintBlock('语言与时区',[['区域语言',fingerprintData.language?.locale],['请求语言',fingerprintData.language?.accept_languages],['navigator.language',fingerprintData.language?.navigator_language],['navigator.languages',fingerprintData.language?.navigator_languages],['Intl 区域',fingerprintData.language?.intl_locale],['时区',fingerprintData.language?.timezone]]),
           fingerprintBlock('图形与硬件',[['WebGL 厂商',fingerprintData.graphics?.vendor],['WebGL 渲染器',fingerprintData.graphics?.renderer],['WebGL 版本',fingerprintData.graphics?.version],['硬件档位',fingerprintData.graphics?.hardware_tier]]),

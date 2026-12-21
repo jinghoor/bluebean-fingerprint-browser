@@ -54,7 +54,7 @@ kernel.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
 kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
 
 token = uuid.uuid4().hex[:12]
-out = ROOT / '.work' / ('environment-ua-' + token)
+out = Path(os.environ.get('BLUEBEAN_TEST_OUT', ROOT / '.work')) / ('environment-ua-' + token)
 profile = out / 'Profile'
 definitions = profile / 'Default/envs.json'
 public_mapping = definitions.with_name('env-accounts-v2.dpapi.json')
@@ -213,12 +213,20 @@ def run(iteration, previous=None):
         wait(targets)
         if not iteration:
             default = page_at('/default0')
-            verify(' BlueBean/' not in evaluate(default, 'navigator.userAgent'), 'default partition unchanged')
+            native_agent = evaluate(default, 'navigator.userAgent')
+            verify(' BlueBean/' not in native_agent, 'default partition unchanged')
+            verify('Windows NT ' in native_agent and
+                   re.search(r' Chrome/\d+(?:\.\d+){3} Safari/537\.36$', native_agent) and
+                   ' Version/' not in native_agent,
+                   'Windows Chromium supplies the Chrome UA including its compatibility suffix')
+            report['native_agent'] = native_agent
             migrated = rows()
             agents = [e['user_agent'] for key, e in migrated.items() if not key.startswith('acct-')]
             verify(len(agents) == len(set(agents)) == 120 and
                    all(re.search(r' BlueBean/[A-F0-9]{32}$', v) for v in agents),
                    '120 legacy environments including duplicate and malformed tokens')
+            verify(all(agent.startswith(native_agent + ' BlueBean/') for agent in agents),
+                   'all migrated Windows environments use the same Chrome family')
             verify(json.loads(definitions.read_text('utf8'))['preserve'] == 'fixture',
                    'migration retains unknown fields')
             verify(migrated['acct-legacy'].get('ua_parent') == 'legacy-0' and
@@ -238,6 +246,8 @@ def run(iteration, previous=None):
                     fingerprint_seed='intentionally-shared-seed', start_url=base + '/' + env + str(iteration),
                     **({'ua_parent': 'blue-one'} if env == 'acct-local' else {}))
         identity = {env: row['user_agent'] for env, row in rows().items()}
+        verify(all(agent.startswith(report['native_agent'] + ' BlueBean/') for agent in identity.values()),
+               'new and restored profiles retain the native Chrome UA prefix')
         verify(identity['blue-one'] != identity['blue-two'] and identity['blue-one'] == identity['acct-local'],
                'separate environments, same UA for account child')
         if iteration:

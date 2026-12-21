@@ -44,6 +44,12 @@ DSH 插件默认请求 `response_format:"compact"`，每次观察默认返回最
 
 对于正在实时预览的后台标签页，桥会在滚动前等浏览器绘制一帧。这样可以让网页自行回顶后的滚动位置生效。预览降帧时这一步会变慢。如果页面在等待中跳转、调整尺寸或未完成绘制，收到 `SCROLL_VIEW_CHANGED` 后应重新观察。选中的标签页仍使用平滑滚动。滚动后的控件以本次 `observation` 为准。
 
+### DSH 中的网页截图
+
+模型是否接收截图取决于当前会话所选渠道和模型声明的 `inputModalities`。插件只在其中包含 `image` 时调用 DSH 的 `attachments.saveImages` 保存截图。工具结果的 `visual_index` 从 1 开始，按顺序对应本次返回的附图。每个图片块采用 `{type: "image", attachment: ref}`，便于重新打开对话、切换模型和计算上下文用量。桥与插件之间的原始图片数据不会写入工具文本。
+
+如果渠道只声明文字输入，插件返回 `visual_status: "text_only"`。能力查询失败、图片无效或附件保存失败时，分别返回 `model_unavailable`、`invalid_image` 或 `attachment_unavailable`。保留同一次调用的控件、坐标和操作结果，正文可继续用 `read` 获取。不要因为缺少图片而重复提交已执行的动作。
+
 ## 重复列表与批量读取
 
 同一页面重复出现结构相近的卡片时，用 `read.selector` 指定每一行，用 `fields` 填写列名及行内的 CSS 选择器。下面一次取出最多 50 行。用 `:scope` 可以读取整行文本。
@@ -91,9 +97,12 @@ DSH 插件默认请求 `response_format:"compact"`，每次观察默认返回最
 
 在项目根目录设置 `BLUEBEAN_TEST_CHROME` 和 `BLUEBEAN_TEST_NODE`，分别指向测试用浏览器及 Node 可执行文件。下列命令均使用本地测试页面，插件链路使用临时授权和临时目录，不需要模型密钥。桌面测试需要 Windows。
 
+要同时验证图片在 DSH 中的处理流程，将 `BLUEBEAN_TEST_DSH_PIPELINE` 指向本机测试副本的 `@deepseek-ai/dsh-tools/lib/pipeline.js`，并设置 `BLUEBEAN_TEST_DSH_IMAGES=1`。测试副本需包含同版本的附件服务、Sharp 原生依赖、LLM 和 DeepSeek 适配器。测试从真实标签页截取图片，通过本地模拟的模型接口检查文字模式、图片模式、模型切换计价、文件引用和内嵌图片两种请求格式。
+
 ```powershell
 python -B -m unittest verify.test_browser_control verify.test_browser_results verify.test_page_readiness verify.test_session_browser_scope
 & $env:BLUEBEAN_TEST_NODE verify/test_environment_agent_plugin.cjs
+& $env:BLUEBEAN_TEST_NODE verify/test_browser_screenshots.cjs
 python -B verify/bench_browser_tasks.py --samples 31 --output .work/browser-bench
 python -B verify/bench_browser_control.py --samples 31 --rounds 5 --output .work/control-bench
 $env:BLUEBEAN_TEST_BRIDGE_SAMPLES = "31"

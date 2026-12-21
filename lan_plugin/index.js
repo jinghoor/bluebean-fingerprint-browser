@@ -56,24 +56,86 @@ async function call(path, body, signal) {
   return payload
 }
 
-function stripVisuals(value, images) {
-  if (Array.isArray(value)) return value.map(item => stripVisuals(item, images))
-  if (!value || typeof value !== 'object') return value
-  const summary = {}
-  for (const [key, item] of Object.entries(value)) {
-    if (key === 'visual' && typeof item?.data === 'string' && typeof item?.mimeType === 'string') {
-      images.push({ type: 'image', data: item.data, mimeType: item.mimeType })
-      continue
-    }
-    summary[key] = stripVisuals(item, images)
-  }
-  return summary
+const rendered = value => [{ type: 'text', text: JSON.stringify(value) }]
+
+function validImageRef(ref) {
+  return typeof ref?.attachmentId === 'string' && ref.attachmentId.length > 0 &&
+    typeof ref.mediaType === 'string' && ref.mediaType.startsWith('image/') &&
+    [ref.width, ref.height, ref.bytes].every(n => Number.isSafeInteger(n) && n > 0)
 }
 
-const rendered = (value) => {
-  const images = []
-  const summary = stripVisuals(value, images)
-  return [{ type: 'text', text: JSON.stringify(summary) }, ...images]
+// DSH snapshots the execution value before calling the synchronous renderer.
+// Only the attachment store can issue references usable by history and compaction.
+function takeScreenshots(reply) {
+  const shots = []
+  delete reply.screenshots
+  for (const group of [reply.per_page, reply.per_env]) {
+    for (const page of Object.values(group ?? {})) {
+      if (!Array.isArray(page?.results)) continue
+      for (const step of page.results) {
+        for (const row of [step, step?.observation]) {
+          if (!row || (!row.visual && row.visual_status !== 'captured')) continue
+          const { visual } = row
+          delete row.visual
+          if (row.visual_status !== 'captured') continue
+          row.visual_status = 'invalid_image'
+          if (typeof visual?.data !== 'string' || !visual.data || typeof visual.mimeType !== 'string') continue
+          const data = Buffer.from(visual.data, 'base64')
+          if (data.length && data.toString('base64') === visual.data)
+            shots.push({ row, input: { data, mediaType: visual.mimeType } })
+        }
+      }
+    }
+  }
+  return shots
+}
+
+async function prepareScreenshots(ctx, exec, reply, signal) {
+  const shots = takeScreenshots(reply)
+  if (!shots.length) return reply
+  const withoutImages = reason => {
+    for (const { row } of shots) row.visual_status = reason
+    return reply
+  }
+  // A failed optional screenshot must never turn a completed click into a lost response.
+  try {
+    const route = exec.agent?.session?.requestHeader?.()?.config
+    const provider = route?.provider ?? exec.agent?.options?.provider
+    const model = route?.model ?? exec.agent?.options?.model
+    if (!provider || !model || signal.aborted) return withoutImages('model_unavailable')
+    const info = await ctx.get('llm')?.resolveModelInfo(provider, model, signal)
+    if (!Array.isArray(info?.inputModalities)) return withoutImages('model_unavailable')
+    if (!info.inputModalities.includes('image')) return withoutImages('text_only')
+  } catch {
+    return withoutImages('model_unavailable')
+  }
+  try {
+    const store = ctx.get('attachments')
+    if (!store?.saveImages || signal.aborted) return withoutImages('attachment_unavailable')
+    const refs = await store.saveImages(shots.map(shot => shot.input))
+    if (signal.aborted || !Array.isArray(refs) || refs.length !== shots.length || !refs.every(validImageRef))
+      return withoutImages('attachment_unavailable')
+    reply.screenshots = refs
+    shots.forEach(({ row }, index) => {
+      row.visual_status = 'captured'
+      row.visual_index = index + 1
+    })
+  } catch {
+    return withoutImages('attachment_unavailable')
+  }
+  return reply
+}
+
+function renderTask(_args, value) {
+  const { screenshots, ...summary } = value
+  const images = Array.isArray(screenshots) && screenshots.every(validImageRef) ? screenshots : []
+  // Older execution values can also be re-rendered. Never put their base64 in text.
+  const text = JSON.stringify(summary, (key, item) => {
+    if (key === 'visual' && item?.data !== undefined) return undefined
+    if (key === 'visual_status' && item === 'captured' && !images.length) return 'attachment_unavailable'
+    return item
+  })
+  return [{ type: 'text', text }, ...images.map(attachment => ({ type: 'image', attachment }))]
 }
 
 function managementResult(reply, request_id, recovered = false) {
@@ -177,7 +239,7 @@ export function apply(ctx) {
           + '工具返回 outcome_unknown 时，操作可能已经发生，必须先读取页面确认，不要自动重复点击、输入或导航。'
           + 'snapshot_warning 表示操作已完成但附加页面摘要失败，不要因此重放操作。'
           + '明确的连续动作合并到一次browser_task。已知唯一控件全名可直接用target；不确定时先用query或role缩小observe范围。长列表和正文按next_offset续读，不要轮询整页。'
-          + '每次observe或scroll更新本会话该页全部元素id，只用最新完整id，不猜测e0。目标可用就直接act/type，工具会检查状态和遮挡、滚动到目标。需要布局时observe({visual:true})，仅visual_status=captured可使用该图。'
+          + '每次observe或scroll更新本会话该页全部元素id，只用最新完整id，不猜测e0。目标可用就直接act/type，工具会检查状态和遮挡、滚动到目标。需要布局时observe({visual:true})，仅visual_status=captured使用第visual_index张附图。无图用控件或read继续，不反复截图。'
           + '站内搜索优先用真实控件，把type、act提交和wait_for结果合并；除非用户给出网址或没有可用控件，不拼搜索URL。'
           + 'dom_ready后即可操作，不等整页加载。用wait_for等待准确selector/text/url，提交后确认业务结果。STALE_OBSERVATION先重新observe，PAGE_CONDITION_TIMEOUT先检查页面，不自动重放。'
           + '仅verified=true表示已回读。EDIT_NOT_VERIFIED或FORM_STATE_CHANGED请检查网页校验和填写结果，禁止直接重试或继续提交。重复列表优先用read.fields。'
@@ -246,7 +308,7 @@ export function apply(ctx) {
       },
       additionalProperties: false,
     },
-    output: { schema: { type: 'object' }, render: (_args, value) => rendered(value) },
+    output: { schema: { type: 'object' }, render: renderTask },
     async execute(args, exec) {
       const task = { mode: 'parallel', response_format: 'compact', ...args }
       const session_id = sessionOf(exec)
@@ -264,8 +326,9 @@ export function apply(ctx) {
         stopping ??= call('/v1/session/task/cancel', ticket, AbortSignal.timeout(3000)).catch(() => null)
       }
       signal.addEventListener('abort', cancel, {once:true})
+      let reply
       try {
-        return await call('/v1/session/task', { ...ticket, task }, signal)
+        reply = await call('/v1/session/task', { ...ticket, task }, signal)
       } catch {
         if (signal.aborted) {
           cancel()
@@ -279,6 +342,7 @@ export function apply(ctx) {
       } finally {
         signal.removeEventListener('abort', cancel)
       }
+      return prepareScreenshots(ctx, exec, reply, signal)
     },
   })
   for (const spec of environmentTools) {
