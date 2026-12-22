@@ -1022,7 +1022,10 @@ class EnvOverlayHost : public views::View,
     // This follows window moves, resizes, dock reservations and display DPI
     // changes instead of relying on a cached browser-frame offset.
     if (views::WebView* contents = browser_view_->GetActiveContentsWebView()) {
-      if (content::WebContents* web_contents = contents->GetWebContents()) {
+      // Tab selection can trigger layout between detach and attach. A creating
+      // getter would install a temporary WebContents without a TabInterface.
+      if (auto* web_contents = contents->web_contents();
+          web_contents && !web_contents->IsBeingDestroyed()) {
         gfx::Point origin = web_contents->GetViewBounds().origin();
         views::View::ConvertPointFromScreen(cursor_view_.get(), &origin);
         return gfx::PointF(origin.x() + point.x(), origin.y() + point.y());
@@ -1191,7 +1194,7 @@ EnvOverlayHost::EnvOverlayHost(content::BrowserContext* context,
   // column while keeping its own sidebar and conversation surfaces opaque.
   contents->SetPageBaseBackgroundColor(SK_ColorWHITE);
   web_view_->SetOwnedWebContents(std::move(contents));
-  Observe(web_view_->GetWebContents());
+  Observe(web_view_->web_contents());
   url_ = url;
   retry_button_ = AddChildView(std::make_unique<views::MdTextButton>(
       base::BindRepeating(&EnvOverlayHost::RetryOrReveal,
@@ -1525,10 +1528,10 @@ bool EnvOverlayHost::IntersectsInteractiveRegion(const gfx::Rect& rect) const {
 }
 
 void EnvOverlayHost::SetPageBackground(bool transparent) {
-  if (!web_view_ || !web_view_->GetWebContents()) {
+  content::WebContents* contents = web_view_ ? web_view_->web_contents() : nullptr;
+  if (!contents || contents->IsBeingDestroyed()) {
     return;
   }
-  content::WebContents* contents = web_view_->GetWebContents();
   const SkColor color = transparent ? SK_ColorTRANSPARENT : SK_ColorWHITE;
   contents->SetPageBaseBackgroundColor(color);
   if (content::RenderWidgetHostView* view =

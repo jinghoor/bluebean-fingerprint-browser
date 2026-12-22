@@ -12903,6 +12903,25 @@ index 833293873f..b74d733b2b 100644
    }
  
    if (only_low_entropy_ch) {
+diff --git a/components/subresource_filter/content/browser/content_subresource_filter_web_contents_helper.cc b/components/subresource_filter/content/browser/content_subresource_filter_web_contents_helper.cc
+index 3a18817736..678433179c 100644
+--- a/components/subresource_filter/content/browser/content_subresource_filter_web_contents_helper.cc
++++ b/components/subresource_filter/content/browser/content_subresource_filter_web_contents_helper.cc
+@@ -269,6 +269,14 @@ void ContentSubresourceFilterWebContentsHelper::DidFinishNavigation(
+     return;
+   }
+ 
++  // A throttle can cancel a same-document history traversal before commit.
++  // NavigationRequest clears the target RenderFrameHost on failure. This
++  // traversal neither creates a page nor registers an activation throttle,
++  // so there is no filter state to transfer or clean up.
++  if (navigation_handle->IsSameDocument() && !navigation_handle->HasCommitted()) {
++    return;
++  }
++
+   ContentSubresourceFilterThrottleManager* throttle_manager =
+       GetThrottleManager(*navigation_handle);
+ 
 diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
 index 5efc20926c..b10d010d21 100644
 --- a/content/app/content_main_runner_impl.cc

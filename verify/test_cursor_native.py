@@ -1,8 +1,9 @@
 """Exercise the native Agent cursor and window lifecycle in the real browser.
 
 Use a disposable private Windows desktop. Set BLUEBEAN_TEST_CHROME to the
-compiled browser. BLUEBEAN_TEST_WINDOW_CYCLES=N runs only the window regression
-N times. The full test also covers closing a temporary window and continuing
+compiled browser. BLUEBEAN_TEST_SWITCH_CYCLES=N switches between two saved
+cursors during layout changes. BLUEBEAN_TEST_WINDOW_CYCLES=N runs only the
+window regression N times. The full test also covers closing a temporary window and continuing
 Agent work in the original one. BLUEBEAN_TEST_BRIDGE_SAMPLES=N instead
 exercises the DSH plugin, local HTTP server and browser together. Set
 BLUEBEAN_TEST_NODE to the bundled Node executable for that test. In the full
@@ -150,8 +151,8 @@ def command(payload):
     return reply
 
 
-def send_cursor(action, x, y):
-    payload = json.dumps({"token": automation_token, "env": "cursor-env", "ops": [],
+def send_cursor(action, x, y, env_id="cursor-env"):
+    payload = json.dumps({"token": automation_token, "env": env_id, "ops": [],
                           "cursor": {"x": x, "y": y, "action": action}}).encode() + b"\n"
     with socket.create_connection(("127.0.0.1", automation_port), timeout=4) as conn:
         conn.sendall(payload)
@@ -198,6 +199,45 @@ def close_browser():
     report["shutdown_dumps"] = len(set(PROFILE.rglob("*.dmp")) - before)
     assert code.value == 0 and report["shutdown_dumps"] == 0, report
     report["checks"].append("clean_browser_shutdown")
+
+
+def exercise_cursor_switches(primary, cycles):
+    """Restore two saved cursor positions as the browser relayouts the active tab."""
+    assert 0 < cycles <= 200
+    command({"command": "create", "env_id": "switch-env", "proxy": "direct",
+             "start_url": workbench_url + "?other"})
+    assert send_cursor("move", 250, 180).get("ok")
+    command({"command": "activate", "env_id": "switch-env"})
+    assert send_cursor("move", 490, 300, "switch-env").get("ok")
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with direct.open(f"http://127.0.0.1:{cdp_port}/json/version", timeout=5) as response:
+        endpoint = json.load(response)["webSocketDebuggerUrl"]
+    with Cdp(endpoint) as browser:
+        def other_target():
+            targets = browser.send("Target.getTargets")["result"]["targetInfos"]
+            return next((tab["targetId"] for tab in targets
+                         if tab["type"] == "page" and tab["url"] == workbench_url + "?other"), None)
+
+        secondary = wait(other_target)
+        assert secondary != primary
+        window_id = browser.send("Browser.getWindowForTarget", {"targetId": primary})["result"]["windowId"]
+        report["switch_cycles"] = 0
+        for i in range(cycles):
+            # Change bounds and sidebar reservations while the two tabs trade
+            # the same ContentsWebView. Neither original tab may be replaced.
+            mode = "rail" if i % 2 else "expand"
+            command({"command": "overlay", "mode": mode, "on": True})
+            size = {"width": 1100 + (i % 3) * 60, "height": 760 + (i % 4) * 25}
+            assert "result" in browser.send("Browser.setWindowBounds", {"windowId": window_id, "bounds": size})
+            for env_id in ("cursor-env", "switch-env"):
+                assert command({"command": "activate", "env_id": env_id})["active"] == env_id
+            report["switch_cycles"] += 1
+        assert command({"command": "activate", "env_id": "cursor-env"})["active"] == "cursor-env"
+        assert browser.send("Browser.getWindowForTarget", {"targetId": primary})["result"]["windowId"] == window_id
+        assert other_target() == secondary
+    assert send_cursor("move", 210, 140).get("ok")
+    assert not list(PROFILE.rglob("*.dmp")), "unexpected Crashpad dump during cursor restore"
+    report["checks"].append("restore_cursor_across_environment_layout_changes")
 
 
 def exercise_window_lifecycle(primary, cycles):
@@ -261,6 +301,12 @@ try:
     command({"command": "panel"})
     wait(lambda: "layer=1" in command({"command": "overlay", "query": True}).get("geometry", ""))
     report["checks"].append("native_overlay_mounted")
+    switches = int(os.environ.get("BLUEBEAN_TEST_SWITCH_CYCLES", "0"))
+    if switches:
+        exercise_cursor_switches(selected, switches)
+        close_browser()
+        report["passed"] = True
+        sys.exit(0)
     cycles = int(os.environ.get("BLUEBEAN_TEST_WINDOW_CYCLES", "0"))
     if cycles > 0:
         exercise_window_lifecycle(selected, cycles)

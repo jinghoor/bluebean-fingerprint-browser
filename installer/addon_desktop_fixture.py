@@ -219,7 +219,15 @@ def run(t, browser, skill, port):
     wait(selector(skill_card+' .ba-linked')+"?.textContent.includes('2')")
     mark('addon_list_resumes_after_interruption_without_losing_cards_or_links')
     click('button[data-filter=browser]')
-    wait("document.querySelectorAll('.ba-card').length===1")
+    # Windows can register additional extensions even in a fresh profile.
+    # Match the browser count and kind, and require exactly one fixture card.
+    wait("""(() => {
+        const filter = document.querySelector('button[data-filter=browser][aria-pressed=true]');
+        const cards = [...document.querySelectorAll('.ba-card')];
+        return cards.length === Number(filter?.querySelector('span')?.textContent) &&
+            cards.every(c => c.dataset.kind === 'browser') &&
+            cards.filter(c => c.matches(%s)).length === 1;
+    })()""" % json.dumps(ext_card))
     button('浏览器扩展页', '.ba-tools button')
     extpage = t.wait_for(lambda: next((p for p in t.targets() if p.get('url')=='chrome://extensions/'), None), 12)
     def native(expr):

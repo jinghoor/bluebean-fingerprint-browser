@@ -2,6 +2,9 @@
 
 External website responses are deterministic fixtures; browser navigation, native
 commands, persisted settings, UI actions and screenshots use the actual product.
+Use --history for native back/forward across a pending IP recheck. Set
+BLUEBEAN_TEST_CHROME to the browser executable and add --installed to test
+the accompanying product services. BLUEBEAN_TEST_OUT selects the report root.
 """
 from __future__ import annotations
 import ctypes as c
@@ -20,8 +23,14 @@ from urllib.parse import urlsplit
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+scope_test = '--extension-scope' in sys.argv
+addon_test = '--addons' in sys.argv
+history_test = '--history' in sys.argv
+if sum((scope_test, addon_test, history_test)) > 1:
+    raise SystemExit('Select only one of --extension-scope, --addons or --history')
+
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / '.work' / 'environment-startup-check' / (
+OUT = Path(os.environ.get('BLUEBEAN_TEST_OUT', ROOT / '.work' / 'environment-startup-check')) / (
     'native-' + time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6])
 PROFILE = OUT / 'Profile'
 (PROFILE / 'Default').mkdir(parents=True)
@@ -72,7 +81,11 @@ class Destination(BaseHTTPRequestHandler):
             body = (b'<!doctype html><html data-header="' + (b'yes' if tagged else b'no') +
                     b'"><head><title>Local extension test</title></head><body>Local fixture</body></html>')
         assert not self.headers.get('X-BlueBean-Environment') and not self.headers.get('X-BlueBean-Check')
-        self.send_response(200);self.send_header('Content-Length', str(len(body)));self.end_headers();self.wfile.write(body)
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 destination = ThreadingHTTPServer(('127.0.0.1', 0), Destination)
@@ -99,8 +112,10 @@ for i, name in enumerate(['match', 'mismatch', 'dynamic', 'direct', 'unrecorded'
         'proxy': name if name in ('direct', 'system') else f'http://127.0.0.1:{11000+i}',
         'expected_exit_ip': '' if name == 'unrecorded' else '203.0.113.2' if name in ('mismatch', 'dynamic') else '203.0.113.1',
         'ip_mode': 'dynamic' if name == 'dynamic' else 'static', 'start_url': home, 'homepage': home})
-scope_test = '--extension-scope' in sys.argv
-addon_test = '--addons' in sys.argv
+if history_test:
+    # A non-direct route is required to exercise the real recheck gate. Serve
+    # absolute-form HTTP requests locally without forwarding them anywhere.
+    envs[0]['proxy'] = f'http://127.0.0.1:{destination.server_port}'
 if addon_test or scope_test:
     import extension_scope_fixture
     for name in ('alpha', 'beta'):
@@ -123,6 +138,8 @@ kernel.CreateProcessW.argtypes=[w.LPCWSTR,w.LPWSTR,c.c_void_p,c.c_void_p,w.BOOL,
 kernel.CloseHandle.argtypes=[w.HANDLE]
 kernel.TerminateProcess.argtypes=[w.HANDLE,w.UINT]
 kernel.WaitForSingleObject.argtypes=[w.HANDLE,w.DWORD]
+kernel.GetExitCodeProcess.argtypes=[w.HANDLE,c.POINTER(w.DWORD)]
+WAIT_TIMEOUT = 0x102
 desktop_name = 'BlueBeanStartupCheck_' + uuid.uuid4().hex[:10]
 desktop = user.CreateDesktopW(desktop_name, None, None, 0, 0x1ff, None)
 assert desktop, c.WinError(c.get_last_error())
@@ -176,12 +193,15 @@ def shutdown():
             connection.send('Browser.close', timeout=2)
     except Exception:
         pass
-    normal = kernel.WaitForSingleObject(pi.hProcess, 8000) == 0
-    if not normal:
+    exited = kernel.WaitForSingleObject(pi.hProcess, 8000) == 0
+    if not exited:
         kernel.TerminateProcess(pi.hProcess, 0)
         kernel.WaitForSingleObject(pi.hProcess, 8000)
+    code = w.DWORD()
+    assert kernel.GetExitCodeProcess(pi.hProcess, c.byref(code))
+    report['exit_code'] = hex(code.value)
     kernel.CloseHandle(pi.hProcess)
-    return normal
+    return exited and code.value == 0
 
 
 def restart():
@@ -202,9 +222,10 @@ def launch_key(env):
         return next((key for identity, key in service.checks.jobs if identity == env), None)
 
 
-def evaluate(t, expression):
+def evaluate(t, expression, *, gesture=False):
     with Cdp(t['webSocketDebuggerUrl']) as connection:
-        raw=connection.send('Runtime.evaluate', {'expression':expression,'returnByValue':True,'awaitPromise':True})
+        raw=connection.send('Runtime.evaluate', {'expression':expression,'returnByValue':True,
+                                                  'awaitPromise':True,'userGesture':gesture})
         r=raw.get('result',{})
         if r.get('exceptionDetails'):raise RuntimeError(str(r))
         return r.get('result',{}).get('value')
@@ -260,6 +281,16 @@ def screenshot(t,name,width=1280):
 
 try:
     wait(targets)
+    if history_test:
+        import history_navigation_fixture
+        history_navigation_fixture.run(SimpleNamespace(
+            wait=wait, evaluate=evaluate, command=command, Cdp=Cdp, activate=activate,
+            target=target, launch_key=launch_key, menu_command=menu_command, home=home,
+            hits=hits, checks=report['checks'],
+            alive=lambda: kernel.WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT))
+        report['passed'] = all(report['checks'].values())
+        assert report['passed']
+        sys.exit(0)
     if scope_test or addon_test:
         fixture = addon_native_fixture if addon_test else extension_scope_fixture
         fixture.run(SimpleNamespace(out=OUT,
@@ -408,9 +439,13 @@ finally:
             report['failure_snapshot_error'] = type(exc).__name__
     report['proxy_request_counts']=counts
     report['clean_exit']=shutdown()
-    report['passed']=bool(report.get('passed') and report['clean_exit'])
+    report['browser_dumps'] = len(list(PROFILE.rglob('*.dmp')))
+    report['passed']=bool(report.get('passed') and report['clean_exit'] and not report['browser_dumps'])
     (OUT/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
     print(json.dumps({'report':str(OUT/'report.json'),**report},ensure_ascii=True,indent=2),flush=True)
     service.shutdown();service.server_close();destination.shutdown();destination.server_close()
     user.CloseDesktop(desktop)
-    assert report['clean_exit'], 'Browser did not terminate cleanly'
+    # Preserve the original failing assertion when a crash also breaks shutdown.
+    if sys.exc_info()[0] in (None, SystemExit):
+        assert report['clean_exit'], 'Browser did not terminate cleanly'
+        assert not report['browser_dumps'], 'Unexpected Crashpad dump in private profile'

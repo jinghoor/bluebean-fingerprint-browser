@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import _dsh_web as web
+import _ensure_relays as relays
 import _startup_services as startup
 import lan_bridge as bridge
 
@@ -23,6 +24,43 @@ try:
     import zstandard
 except ImportError:
     zstandard = None
+
+
+class EnvironmentSnapshotTests(unittest.TestCase):
+    def test_contention_retries_only_read_and_reuses_one_snapshot(self):
+        proxy = 'socks5://127.0.0.1:1080'
+        state = json.dumps({'envs': [{'env_id': 'one', 'proxy': proxy}]})
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            profile = Path(folder)
+            settings = stack.enter_context(patch('environment_proxy.ProxySettings')).return_value
+            settings.read.return_value = {'one': {'proxy': proxy}}
+            probe = stack.enter_context(patch.object(relays, 'listening'))
+            sleep = stack.enter_context(patch.object(relays.time, 'sleep'))
+            read = stack.enter_context(patch.object(Path, 'read_text',
+                side_effect=[PermissionError(), PermissionError(), state]))
+            self.assertTrue(relays.ensure_relays(False, profile)['ok'])
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(sleep.call_count, 2)
+            settings.restore.assert_called_once_with([proxy])
+            probe.assert_not_called()
+
+    def test_persistent_permission_error_is_reported(self):
+        with patch.object(Path, 'read_text', side_effect=PermissionError()), \
+                patch.object(relays.time, 'sleep') as sleep:
+            with self.assertRaises(PermissionError):
+                relays.dead_envs(Path('fixture'))
+            self.assertEqual(sleep.call_count, 4)
+            self.assertLess(sum(call.args[0] for call in sleep.call_args_list), .3)
+
+    def test_missing_profile_is_empty_and_invalid_json_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(relays.time, 'sleep') as sleep:
+            profile = Path(folder)
+            self.assertTrue(relays.ensure_relays(False, profile)['ok'])
+            (profile / 'Default').mkdir()
+            (profile / 'Default' / 'envs.json').write_text('{', encoding='utf-8')
+            with self.assertRaises(json.JSONDecodeError):
+                relays.ensure_relays(False, profile)
+            sleep.assert_not_called()
 
 
 class ListenerTests(unittest.TestCase):

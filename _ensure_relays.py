@@ -16,6 +16,7 @@ import pathlib
 import socket
 import subprocess
 import sys
+import time
 from _nowindow import console_python, no_window
 
 from bluebean_paths import APP_ROOT as HERE, DATA_ROOT, PROFILE_DIR
@@ -40,13 +41,31 @@ def listening(port: int, timeout: float = 0.4) -> bool:
         return False
 
 
-def dead_envs(profile: pathlib.Path = PROFILE.parent, exclude=()) -> list[str]:
+def _read_envs(profile: pathlib.Path) -> list[dict]:
+    """Take one snapshot, allowing for a concurrent Windows file replacement."""
     state_file = profile / "Default" / "envs.json"
-    if not state_file.exists():
-        return []
-    state = json.loads(state_file.read_text(encoding="utf-8"))
+    delays = iter((.015, .035, .075, .15))
+    while True:
+        try:
+            text = state_file.read_text(encoding="utf-8")
+            break
+        except FileNotFoundError:
+            return []
+        except PermissionError:
+            delay = next(delays, None)
+            if delay is None:
+                raise
+            time.sleep(delay)
+    return json.loads(text).get("envs", [])
+
+
+def dead_envs(profile: pathlib.Path = PROFILE.parent, exclude=()) -> list[str]:
+    return _dead_envs(_read_envs(profile), exclude)
+
+
+def _dead_envs(entries, exclude) -> list[str]:
     dead = []
-    for entry in state.get("envs", []):
+    for entry in entries:
         proxy = entry.get("proxy", "")
         if proxy in exclude:
             continue
@@ -62,11 +81,10 @@ def ensure_relays(verbose: bool = True, profile: pathlib.Path = PROFILE.parent) 
     """Start relays for environments whose local proxy port stopped listening."""
     from env_management import ManagementError
     from environment_proxy import ProxySettings
-    state_file = profile / 'Default' / 'envs.json'
+    entries = _read_envs(profile)
     managed = set()
     failed = []
-    if state_file.exists():
-        entries = json.loads(state_file.read_text(encoding='utf-8')).get('envs', [])
+    if entries:
         settings = ProxySettings(profile / 'Default')
         managed = {record['proxy'] for record in settings.read().values()}
         for row in entries:
@@ -76,7 +94,7 @@ def ensure_relays(verbose: bool = True, profile: pathlib.Path = PROFILE.parent) 
                     settings.restore([proxy])
                 except ManagementError:
                     failed.append(row['env_id'])
-    dead = dead_envs(profile, managed)
+    dead = _dead_envs(entries, managed)
     if not dead:
         if verbose:
             print("  relays: unavailable for " + ", ".join(failed) if failed else "  relays: all listening")

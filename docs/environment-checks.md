@@ -31,10 +31,13 @@ Windows 测试机需将 `BLUEBEAN_TEST_CHROME` 指向与源码配套的蓝豆内
 ```powershell
 python -m unittest verify.test_environment_startup_check verify.test_startup_accounts
 python verify/test_startup_check_native.py
+python verify/test_startup_check_native.py --history
 python verify/test_startup_check_native.py --extension-scope
 ```
 
-需要同时检查安装版内核、服务和页面时，将 `BLUEBEAN_TEST_CHROME` 指向安装目录下的 `browser\chrome.exe`，再给这两个原生测试命令加上 `--installed`。测试仍使用独立的临时资料。
+`--history` 通过浏览器原生返回和前进命令遍历同一网页的历史记录。环境需要复检时，浏览器应显示检查页，目标网站不应收到新请求。测试还会检查通过复检后的页面跳转、浏览器退出码和崩溃转储。
+
+需要同时检查安装版内核、服务和页面时，将 `BLUEBEAN_TEST_CHROME` 指向安装目录下的 `browser\chrome.exe`，再给各原生测试命令加上 `--installed`。测试仍使用独立的临时资料。
 
 网页布局测试使用 Node.js 和 Playwright。将 `BLUEBEAN_TEST_PLAYWRIGHT` 指向本机的 `playwright-core` 后运行下面两项。
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Fix a browser crash when a pending environment check cancels Back or Forward within a page. The check still blocks navigation until approval.
+- Keep the agent cursor from creating a temporary page during tab layout when switching environments.
+- Retry a briefly locked environment file during Windows startup. Use the same snapshot for both relay checks.
+
 ## 1.1.5 - 2026-12-21
 
 - Save browser screenshots through the DSH attachment service. Valid image references let DSH prepare the next request, estimate image tokens and switch models without failing on missing `attachmentId` or `width` fields.
