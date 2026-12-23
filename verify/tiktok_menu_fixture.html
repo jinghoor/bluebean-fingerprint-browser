@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local video grid</title>
+<style>
+  body { margin: 900px 0; display: grid; grid-template-columns: repeat(4, 140px); gap: 10px }
+  body > *, a, img, video, button, input, .cover { display: block; width: 140px; height: 94px;
+    border: 0; padding: 0; background: #dde5ec }
+  body > * { position: relative }
+  .cover { position: absolute; inset: 0; background: transparent }
+</style>
+<div role="button" data-e2e="search_top-item">
+  <div><div><a href="/@one/video/7100000000000000001?from=grid#post">
+    <div><div><div><img id="search" alt="Poster" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E"></div></div></div>
+  </a></div></div>
+</div>
+<div data-e2e="search_video-item"><a href="/@two/video/7100000000000000002/"><video id="hover" muted></video></a></div>
+<div data-e2e="user-post-item"><a href="/@one/photo/7100000000000000003"><div class="cover" id="profile"></div></a></div>
+<div data-e2e="explore-item"><a href="/@two/video/7100000000000000004"></a><div id="overlay" class="cover"></div></div>
+<article data-e2e="recommend-list-item-container">
+  <section data-e2e="feed-video" data-player-item-id="7100000000000000005">
+    <div id="xgwrapper-0-7100000000000000005"><div><video id="feed" muted></video></div></div>
+  </section>
+</article>
+<div data-e2e="explore-hero-card-0">
+  <div data-e2e="explore-hero-preview"><div id="xgwrapper-1-7100000000000000006"><video id="hero"></video></div></div>
+</div>
+<div><a id="ordinary" href="/@one">User</a></div>
+<div data-e2e="user-post-item"><a href="/@one/video/7100000000000000001"></a><button id="action" class="cover">Action</button></div>
+<div data-e2e="user-post-item"><a href="/@one/video/7100000000000000001"></a><input id="input" class="cover"></div>
+<div data-e2e="explore-item"><a href="/@one/video/7100000000000000001"></a><div class="cover" id="edit" contenteditable></div></div>
+<div data-e2e="search_top-item">
+  <a href="/@one/video/7100000000000000001"></a><a class="cover" href="/@two/video/7100000000000000002"></a>
+  <div id="ambiguous" class="cover"></div>
+</div>
+<div data-e2e="feed-video" data-player-item-id="7100000000000000005">
+  <div id="xgwrapper-1-7100000000000000006"><video id="conflict"></video></div>
+</div>
+<div data-e2e="search_top-item" id="empty"></div>
+<video id="standalone"></video>
+<div id="normal">Default menu</div>
+<iframe id="frame" srcdoc="<body style='margin:0' oncontextmenu='parent.events.push(event.isTrusted);return false'>
+  <a style='display:block;width:100%;height:100vh' href='/@one/video/7100000000000000001'>Frame</a>"></iframe>
+<a href="/@one/video/7100000000000000001" id="textLink">Message</a>
+<a href="/@unknown/video/701" role="button"><video id="plainPlayer"></video></a>
+<div data-e2e="user-post-item">
+  <a href="/@one/video/7100000000000000001"></a>
+  <div id="xgwrapper-2-7100000000000000002"><span class="cover" id="reusing"></span></div>
+</div>
+<div data-e2e="feed-video" data-player-item-id="7100000000000000008">
+  <video id="bareFeed"></video>
+</div>
+<div data-e2e="search_top-item"><a href="/@two/video/7100000000000000002"></a>
+  <div class="cover" id="slider" role="slider"></div>
+</div>
+<div data-e2e="feed-video" data-player-item-id="07"><video id="badId"></video></div>
+<div data-e2e="search_top-item"><a href="/@two/video/7100000000000000002"></a>
+  <div class="cover" role="button" id="like"></div>
+</div>
+<a href="/share/video/7100000000000000009/"><video id="share"></video></a>
+<div data-e2e="explore-item"><a id="author" href="/@author">Author</a>
+  <a class="cover" href="/@one/video/7100000000000000001" style="pointer-events:none"></a>
+</div>
+<div data-e2e="feed-video" data-player-item-id="7100000000000000010" id="tooLarge"></div>
+<div data-e2e="search_top-item"><a href="/@one/video/7100000000000000001"></a>
+  <div class="cover" id="underCover"></div>
+</div>
+<div class="cover" id="modal" role="dialog" hidden style="display:none"></div>
+<script>
+  document.getElementById('tooLarge').innerHTML = '<span></span>'.repeat(220);
+  window.events = [];
+  window.clicks = [];
+  window.ready = false;
+  window.addEventListener('contextmenu', event => {
+    events.push(event.isTrusted);
+    if (event.target.id !== 'normal') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  for (const name of ['click', 'auxclick']) {
+    window.addEventListener(name, event => {
+      if (event.button !== 2) clicks.push(event.button);
+      event.preventDefault();
+    }, true);
+  }
+  window.addEventListener('load', () => { window.ready = true });
+</script>

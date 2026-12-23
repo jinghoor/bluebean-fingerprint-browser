@@ -14401,6 +14401,149 @@ index 8e9d842904..bc99ec6f3f 100644
        // Ensure that the size of the to-be-encoded-image does not pass the
        // maximum size supported by the encoders.
        int max_dimension = ImageEncoder::MaxDimension(mime_type_);
+diff --git a/third_party/blink/renderer/core/input/event_handler.cc b/third_party/blink/renderer/core/input/event_handler.cc
+index 58eba57cdc..8dc8d82865 100644
+--- a/third_party/blink/renderer/core/input/event_handler.cc
++++ b/third_party/blink/renderer/core/input/event_handler.cc
+@@ -90,6 +90,7 @@
+ #include "third_party/blink/renderer/core/loader/resource/image_resource_content.h"
+ #include "third_party/blink/renderer/core/page/autoscroll_controller.h"
+ #include "third_party/blink/renderer/core/page/chrome_client.h"
++#include "third_party/blink/renderer/core/page/context_menu_controller.h"
+ #include "third_party/blink/renderer/core/page/drag_state.h"
+ #include "third_party/blink/renderer/core/page/frame_tree.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+@@ -118,6 +119,7 @@
+ #include "ui/base/cursor/cursor.h"
+ #include "ui/base/cursor/mojom/cursor_type.mojom-blink.h"
+ #include "ui/base/dragdrop/mojom/drag_drop_types.mojom-blink.h"
++#include "ui/base/mojom/menu_source_type.mojom-blink.h"
+ #include "ui/display/screen_info.h"
+ #include "ui/display/screen_infos.h"
+ #include "ui/gfx/geometry/point.h"
+@@ -2211,6 +2213,17 @@ WebInputEventResult EventHandler::SendContextMenuEvent(
+   // |SelectionController::sendContextMenuEvent()|.
+   document.UpdateStyleAndLayout(DocumentUpdateReason::kContextMenu);
+ 
++  // TikTok cancels contextmenu on video cards. Handle only a matching
++  // mouse gesture here to avoid showing both site and browser menus.
++  if (!override_target_element && !event.FromTouch() &&
++      event.button == WebPointerProperties::Button::kRight &&
++      event.GetMenuSourceType() == ui::mojom::blink::MenuSourceType::kMouse &&
++      frame_->IsOutermostMainFrame() && frame_->GetPage() &&
++      frame_->GetPage()->GetContextMenuController().TryShowTikTokVideoMenu(
++          *frame_, position_in_contents)) {
++    return WebInputEventResult::kHandledSystem;
++  }
++
+   Element* target_element = override_target_element
+                                 ? override_target_element
+                                 : mev.InnerPossiblyPseudoElement();
+diff --git a/third_party/blink/renderer/core/page/build.gni b/third_party/blink/renderer/core/page/build.gni
+index 55bf206f50..72fd82146a 100644
+--- a/third_party/blink/renderer/core/page/build.gni
++++ b/third_party/blink/renderer/core/page/build.gni
+@@ -5,6 +5,7 @@
+ blink_core_sources_page = [
+   "autoscroll_controller.cc",
+   "autoscroll_controller.h",
++  "bluebean_video_menu.h",
+   "chrome_client.cc",
+   "chrome_client.h",
+   "chrome_client_impl.cc",
+diff --git a/third_party/blink/renderer/core/page/context_menu_controller.cc b/third_party/blink/renderer/core/page/context_menu_controller.cc
+index 9f5f9d8156..642448a5ff 100644
+--- a/third_party/blink/renderer/core/page/context_menu_controller.cc
++++ b/third_party/blink/renderer/core/page/context_menu_controller.cc
+@@ -92,6 +92,7 @@
+ #include "third_party/blink/renderer/core/layout/layout_embedded_content.h"
+ #include "third_party/blink/renderer/core/loader/document_loader.h"
+ #include "third_party/blink/renderer/core/mathml/mathml_anchor_element.h"
++#include "third_party/blink/renderer/core/page/bluebean_video_menu.h"
+ #include "third_party/blink/renderer/core/page/context_menu_provider.h"
+ #include "third_party/blink/renderer/core/page/focus_controller.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+@@ -467,6 +468,27 @@ bool ContextMenuController::ShowContextMenu(
+     const PhysicalOffset& point,
+     ui::mojom::blink::MenuSourceType source_type,
+     const MouseEvent* mouse_event) {
++  return ShowContextMenuImpl(frame, point, source_type, mouse_event, false);
++}
++
++bool ContextMenuController::TryShowTikTokVideoMenu(
++    LocalFrame& frame,
++    const PhysicalOffset& point) {
++  if (!frame.GetDocument() ||
++      !bluebean::IsTikTokPage(frame.GetDocument()->Url())) {
++    return false;
++  }
++  return ShowContextMenuImpl(&frame, point,
++                             ui::mojom::blink::MenuSourceType::kMouse, nullptr,
++                             true);
++}
++
++bool ContextMenuController::ShowContextMenuImpl(
++    LocalFrame* frame,
++    const PhysicalOffset& point,
++    ui::mojom::blink::MenuSourceType source_type,
++    const MouseEvent* mouse_event,
++    bool require_video_link) {
+   // Displaying the context menu in this function is a big hack as we don't
+   // have context, i.e. whether this is being invoked via a script or in
+   // response to user input (Mouse event WM_RBUTTONDOWN,
+@@ -489,6 +511,17 @@ bool ContextMenuController::ShowContextMenu(
+   if (!result.InnerNodeOrImageMapImage())
+     return false;
+ 
++  KURL video_link;
++  if (require_video_link) {
++    if (result.InnerNodeFrame() != frame || result.GetScrollbar()) {
++      return false;
++    }
++    video_link = bluebean::TikTokVideoLink(result);
++    if (!video_link.IsValid()) {
++      return false;
++    }
++  }
++
+   // Clear any previously set cached results if we are resetting the hit test
+   // result.
+   image_selection_cached_result_ = nullptr;
+@@ -531,7 +564,8 @@ bool ContextMenuController::ShowContextMenu(
+       result.SetURLElement(target_node->EnclosingLinkEventParentOrSelf());
+     }
+   }
+-  data.link_url = GURL(result.AbsoluteLinkURL());
++  data.link_url =
++      GURL(require_video_link ? video_link : result.AbsoluteLinkURL());
+ 
+   auto* html_element = DynamicTo<HTMLElement>(result.InnerNode());
+   if (html_element) {
+diff --git a/third_party/blink/renderer/core/page/context_menu_controller.h b/third_party/blink/renderer/core/page/context_menu_controller.h
+index c5c7991719..596bf02d2f 100644
+--- a/third_party/blink/renderer/core/page/context_menu_controller.h
++++ b/third_party/blink/renderer/core/page/context_menu_controller.h
+@@ -58,6 +58,7 @@ class CORE_EXPORT ContextMenuController
+   void DocumentDetached(Document*);
+ 
+   void HandleContextMenuEvent(MouseEvent*);
++  bool TryShowTikTokVideoMenu(LocalFrame&, const PhysicalOffset&);
+   void ShowContextMenuAtPoint(LocalFrame*,
+                               float x,
+                               float y,
+@@ -129,6 +130,12 @@ class CORE_EXPORT ContextMenuController
+                                ui::mojom::blink::MenuSourceType,
+                                const MouseEvent* mouse_event);
+ 
++  bool ShowContextMenuImpl(LocalFrame*,
++                           const PhysicalOffset&,
++                           ui::mojom::blink::MenuSourceType,
++                           const MouseEvent*,
++                           bool require_video_link);
++
+   bool ShouldShowContextMenuFromTouch(const ContextMenuData&);
+ 
+   Node* GetContextMenuNodeWithImageContents();
 diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
 index f1d9a4eddf..990f4c3358 100644
 --- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
