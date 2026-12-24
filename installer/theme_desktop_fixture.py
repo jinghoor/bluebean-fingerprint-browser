@@ -51,6 +51,31 @@ def verify(t, panel):
     def native():
         return t.evaluate(settings, SELECT + "?.value")
 
+    def wait_for_save(mode):
+        # Inspect only this disposable home's theme entry. DSH publishes
+        # changes before the host has finished its asynchronous saves.
+        # An older in-flight write can briefly match the final choice.
+        config = t.data / "DSH" / "profiles" / "web" / "cordis.patch.yml"
+        previous = None
+        since = time.monotonic()
+
+        def stable():
+            nonlocal previous, since
+            stamp = config.stat().st_mtime_ns
+            block = re.search(r"(?ms)^- id: ui-theme\s*\n(.*?)(?=^- |\Z)",
+                              config.read_text(encoding="utf8"))
+            found = block and re.search(r"(?m)^\s+preference:\s*(light|dark|system)\s*$", block[1])
+            current = (found[1] if found else None, stamp)
+            if previous != current:
+                previous, since = current, time.monotonic()
+            return current[0] == mode and time.monotonic() - since >= .75
+
+        try:
+            t.wait_for(stable, 12)
+        except TimeoutError as exc:
+            raise AssertionError(f"DSH save expected {mode}, observed {previous}, "
+                                 f"panel {t.evaluate(panel, PANEL)}, native {native()}") from exc
+
     def change_native(mode):
         t.evaluate(settings, """(() => {
             const select = %s;
@@ -70,6 +95,9 @@ def verify(t, panel):
         t.wait_for(lambda: t.evaluate(page, MEDIA) == dark and t.evaluate(settings, MEDIA) == dark, 8)
         if popup:
             t.wait_for(lambda: t.evaluate(popup, "document.documentElement.style.colorScheme") == expected, 5)
+        # Wait after every selection. A single check after dark → system →
+        # dark can otherwise match the *previous* dark write.
+        wait_for_save(mode)
         checks["theme_" + mode + ("_with_workspace" if popup else "")] = True
 
     t.wait_for(lambda: native() == MODE["system"], 12)
@@ -124,15 +152,29 @@ def verify(t, panel):
     t.screenshot(popup, "theme-workspace-dark.png")
     choose("system", popup)
     choose("dark", popup)
+    # Issue a burst without waiting for disk. DSH remains the only writer.
+    # Check the actual accepted choice and both windows after it settles.
+    order = ["light", "system", "dark", "light", "dark", "system", "light"]
+    result = t.evaluate(panel, """(() => {
+        const buttons = [...document.querySelectorAll('button[aria-pressed]')];
+        const modes = %s;
+        for (const name of modes) buttons.find(b=>b.innerText.trim()===name).click();
+        return modes.length;
+    })()""" % json.dumps([LABEL[m] for m in order]))
+    assert result == len(order)
+    wait_for_save(order[-1])
+    t.wait_for(lambda: t.evaluate(panel, PANEL) == ["light", "light", False] and
+               native() == MODE["light"] and not t.evaluate(page, MEDIA) and
+               t.evaluate(popup, "document.documentElement.style.colorScheme") == "light", 8)
+    checks["theme_rapid_changes"] = True
+    choose("dark", popup)
     close_settings(t, panel)
     t.rpc(popup["webSocketDebuggerUrl"], "Page.close")
     t.wait_for(lambda: all(x["id"] != popup["id"] for x in t.targets()), 6)
 
     # The DSH UI publishes immediately and saves asynchronously. Wait for
     # the host's last write before deliberately tearing down this document.
-    config = t.data / "DSH" / "profiles" / "web" / "cordis.patch.yml"
-    t.wait_for(lambda: re.search(r"^\s*preference:\s*dark\s*$",
-                                 config.read_text(encoding="utf8"), re.M), 8)
+    wait_for_save("dark")
     checks["theme_saved_by_dsh"] = True
 
     # Navigating away releases control. When the plugin returns, the saved
