@@ -5,6 +5,7 @@ for every navigation, including new tabs. External host resolution is disabled.
 Use --baseline with the old DLL to reproduce the cancelled menu.
 Use --grid for a full pass over 84 adjacent posters and video previews.
 Use --win32 to send native right-button messages instead of CDP input.
+Use --download to exercise the native save action and its failure paths.
 """
 from __future__ import annotations
 
@@ -44,6 +45,16 @@ from _env_driver import Cdp, post_click
 ENV = "menu-test"
 HOST = "https://www.tiktok.com"
 BASELINE = "--baseline" in sys.argv
+DOWNLOAD = "--download" in sys.argv
+if DOWNLOAD:
+    from tiktok_download_fixture import DownloadFixture
+
+    download = DownloadFixture(OUT, HOST)
+    # Use the real download manager, with a destination isolated from the
+    # user's Downloads folder. Do not override permission checks through CDP.
+    prefs = {"download": {"default_directory": str(download.folder.resolve()),
+                          "prompt_for_download": False, "directory_upgrade": True}}
+    (PROFILE / "Default/Preferences").write_text(json.dumps(prefs), encoding="utf-8")
 REPORT = {"passed": False, "baseline": BASELINE, "win32": "--win32" in sys.argv, "checks": []}
 (PROFILE / "Default/envs.json").write_text(json.dumps({
     "active": ENV, "envs": [{"env_id": ENV, "proxy": "direct", "start_url": "about:blank"}]
@@ -129,6 +140,8 @@ def serve(ws):
     for n, raw in enumerate(ws, 2):
         msg = json.loads(raw)
         if msg.get("method") == "Fetch.requestPaused":
+            if DOWNLOAD and download.intercept(ws, n, msg["params"]):
+                continue
             ws.send(json.dumps({"id": n, "method": "Fetch.fulfillRequest", "params": {
                 "requestId": msg["params"]["requestId"], "responseCode": 200,
                 "responseHeaders": [{"name": "Content-Type", "value": "text/html; charset=utf-8"}],
@@ -183,13 +196,15 @@ def windows_right_click(page, x, y):
 
 
 def gesture(page, node, button="right"):
-    x, y = page.evaluate("""(() => {
+    x, y = page.evaluate("""(async () => {
       const el = document.getElementById(%s);
       el.scrollIntoView({block:'center', behavior:'instant'});
+      // Give the compositor time to use the same scroll offset as the DOM.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const r = el.getBoundingClientRect(), x = r.x+r.width/2, y = r.y+r.height/2;
       if (document.elementFromPoint(x,y) !== el) throw Error('fixture covered');
       return [x,y];
-    })()""" % json.dumps(node))
+    })()""" % json.dumps(node), await_promise=True)
     position = page.evaluate("[scrollX,scrollY]")
     if button == "right" and "--win32" in sys.argv:
         windows_right_click(page, x, y)
@@ -227,13 +242,33 @@ def context(page, node, link=None, *, ordinary=False, case=None):
                 assert user.PostMessageW(main, code, 0x1B, 0)
         wait(lambda: not (windows().keys() - before.keys()), 3)
     if link and should_show:
-        opened = wait(lambda: targets().keys() - pages, 5)
-        assert len(opened) == 1
-        child = opened.pop()
-        wait(lambda: targets()[child]["url"] == link, 5)
-        state = command("list")
-        env = next(row for row in state["envs"] if row["env_id"] == ENV)
-        tabs = {tab["target_id"]: tab for tab in env["tabs"]}
+        # EnvManager::AdoptTabs may replace the provisional WebContents.
+        # Wait for the one surviving, environment-owned tab. A provisional
+        # DevTools target can disappear before it commits the post URL.
+        observed = set()
+
+        def adopted_tab():
+            live = targets()
+            added = live.keys() - pages
+            observed.update(added)
+            if len(added) != 1 or not pages.issubset(live):
+                return None
+            child = next(iter(added))
+            if live[child]["url"] != link:
+                return None
+            env = next(row for row in command("list")["envs"] if row["env_id"] == ENV)
+            tabs = {tab["target_id"]: tab for tab in env["tabs"]}
+            if child not in tabs or tabs[child]["partition_default"]:
+                return None
+            return child, env, tabs
+
+        try:
+            child, env, tabs = wait(adopted_tab, 5)
+        except TimeoutError as exc:
+            actual = [t["url"] for key, t in targets().items() if key not in pages]
+            raise AssertionError(f"{node}: expected {link}, surviving tabs {actual}") from exc
+        if len(observed) > 1:
+            print("Provisional target replaced", node, flush=True)
         assert tabs[parent]["selected"] and not tabs[child]["selected"]
         assert tabs[parent]["partition"] == tabs[child]["partition"] == env["partition"]
         assert not tabs[child]["partition_default"] and tabs[child]["url"] == link
@@ -275,6 +310,13 @@ def run(page):
     current = HOST + "/search?fixture"
     wait(lambda: page.evaluate("window.ready && location.href === " + json.dumps(current)))
     check(page.evaluate("document.title") == "Local video grid", "offline fixture")
+    if DOWNLOAD:
+        def dismiss(main):
+            for code in (0x100, 0x101):
+                assert user.PostMessageW(main, code, 0x1B, 0)
+
+        download.exercise(page, gesture, post_click, wait, windows, targets, check, dismiss)
+        return
     if "--grid" in sys.argv:
         exercise_search_grid(page)
     for node, path in [("search", "/@one/video/7100000000000000001?from=grid#post"),
@@ -335,7 +377,8 @@ argv = compatible_browser_argv([
     str(CHROME), f"--user-data-dir={PROFILE}", "--remote-debugging-port=0", "--no-first-run",
     "--disable-background-networking", "--disable-component-update", "--no-default-browser-check",
     "--disable-features=CalculateNativeWinOcclusion", "--force-device-scale-factor=1",
-    "--window-size=1200,850", "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND", "about:blank"])
+    "--window-size=1200,850", "--no-proxy-server", "--host-resolver-rules=MAP * ~NOTFOUND",
+    *(["--lang=zh-CN"] if DOWNLOAD else []), "about:blank"])
 block = c.create_unicode_buffer("\0".join(f"{k}={v}" for k, v in sorted(os.environ.items())) + "\0\0")
 desktop = user.CreateDesktopW(desktop_name, None, None, 0, 0x1FF, None)
 assert desktop, c.WinError(c.get_last_error())

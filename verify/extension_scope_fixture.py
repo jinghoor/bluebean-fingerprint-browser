@@ -348,6 +348,11 @@ def run(t):
     wait_ui("scope?.textContent.includes('BETA')")
     ui("card.querySelector('#enableToggle').click()")
     wait_ui("card.querySelector('#enableToggle').checked")
+    # The toggle can update before the new worker finishes registering its
+    # listeners. Exercise the enabled worker before the next disable, or a
+    # late registration can arrive after Chromium has unloaded its owner.
+    wait_for_registration()
+    reload(b,'enabled-beta',True)
     wait_ui("scope?.textContent.includes('BETA')")
     passed('scope_survives_native_disable_and_enable')
     ui("card.querySelector('#enableToggle').click()")

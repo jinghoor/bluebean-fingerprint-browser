@@ -24,6 +24,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
+#include "base/unguessable_token.h"
 #include "base/values.h"
 #include "base/timer/timer.h"
 #include "base/strings/utf_string_conversions.h"
@@ -32,13 +33,19 @@
 #include "base/path_service.h"
 #include "base/strings/string_number_conversions.h"
 #include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/themes/theme_service.h"
+#include "chrome/browser/themes/theme_service_factory.h"
 #include "chrome/browser/ui/browser_tabstrip.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/tabs/tab_strip_model.h"
 #include "components/viz/host/client_frame_sink_video_capturer.h"
 #include "components/tabs/public/tab_interface.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
+#include "chrome/common/pref_names.h"
+#include "components/prefs/pref_change_registrar.h"
+#include "components/prefs/pref_service.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/message_port_provider.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host.h"
@@ -1050,7 +1057,13 @@ class EnvOverlayHost : public views::View,
   int EffectiveConversationWidth(int viewport_width) const;
   bool IsInteractivePoint(const gfx::Point& point) const;
   bool IntersectsInteractiveRegion(const gfx::Rect& rect) const;
+  void OnThemeChanged() override;
+  SkColor PanelBackground() const;
   void SetPageBackground(bool transparent);
+  void FollowWorkbenchTheme(ThemeService::BrowserColorScheme scheme);
+  void QueueThemeSync();
+  void ApplyWorkbenchTheme();
+  void StopThemeSync();
   void ApplyPageAction(std::string action, int sidebar_width,
                        int conversation_width, bool fixed_right,
                        bool docked_left,
@@ -1121,6 +1134,10 @@ class EnvOverlayHost : public views::View,
   int conversation_width_ = 360;
   DockRegions dock_regions_;
   GURL url_;
+  std::string theme_channel_;
+  std::optional<ThemeService::BrowserColorScheme> workbench_scheme_;
+  PrefChangeRegistrar theme_prefs_;
+  bool theme_sync_queued_ = false;
   base::WeakPtrFactory<EnvOverlayHost> weak_factory_{this};
   base::WeakPtrFactory<EnvOverlayHost> document_weak_factory_{this};
 };
@@ -1192,7 +1209,7 @@ EnvOverlayHost::EnvOverlayHost(content::BrowserContext* context,
   // The normal overlay is opaque. Dock mode switches this to transparent so
   // the single WebContents can expose the browser page through its middle
   // column while keeping its own sidebar and conversation surfaces opaque.
-  contents->SetPageBaseBackgroundColor(SK_ColorWHITE);
+  contents->SetPageBaseBackgroundColor(PanelBackground());
   web_view_->SetOwnedWebContents(std::move(contents));
   Observe(web_view_->web_contents());
   url_ = url;
@@ -1276,6 +1293,9 @@ void EnvOverlayHost::StartWorkbench() {
 void EnvOverlayHost::BeginLoading() {
   web_view_->CloseWorkspace();
   document_weak_factory_.InvalidateWeakPtrs();
+  StopThemeSync();
+  theme_channel_.clear();
+  theme_sync_queued_ = false;
   paint_timer_.Stop();
   loading_ = true;
   load_failed_ = slow_load_ = visually_ready_ = false;
@@ -1527,12 +1547,27 @@ bool EnvOverlayHost::IntersectsInteractiveRegion(const gfx::Rect& rect) const {
   return VisibleCardBounds().Intersects(rect);
 }
 
+void EnvOverlayHost::OnThemeChanged() {
+  views::View::OnThemeChanged();
+  if (browser_view_ && web_view_ && GetWidget()) {
+    SetPageBackground(docked_right_);
+    SchedulePaint();
+  }
+}
+
+SkColor EnvOverlayHost::PanelBackground() const {
+  // The host itself may not have been attached to the widget yet.
+  return browser_view_ && browser_view_->GetWidget()
+             ? browser_view_->GetColorProvider()->GetColor(kColorToolbar)
+             : SK_ColorWHITE;
+}
+
 void EnvOverlayHost::SetPageBackground(bool transparent) {
   content::WebContents* contents = web_view_ ? web_view_->web_contents() : nullptr;
   if (!contents || contents->IsBeingDestroyed()) {
     return;
   }
-  const SkColor color = transparent ? SK_ColorTRANSPARENT : SK_ColorWHITE;
+  const SkColor color = transparent ? SK_ColorTRANSPARENT : PanelBackground();
   contents->SetPageBaseBackgroundColor(color);
   if (content::RenderWidgetHostView* view =
           contents->GetRenderWidgetHostView()) {
@@ -1705,6 +1740,43 @@ void EnvOverlayHost::OnDidAddMessageToConsole(
   }
   const auto& value = parsed->GetDict();
   const std::string* action = value.FindString("action");
+  if (action && (*action == "theme-connect" || *action == "theme" ||
+                 *action == "theme-detach")) {
+    if (!IsWorkbenchLaunch(url_)) {
+      return;
+    }
+    if (*action == "theme-connect") {
+      // Blink can group a same-process child's console with its local root.
+      // Deliver the per-document channel only to the committed main frame,
+      // scoped to the workbench origin. A log line alone cannot set a mode.
+      if (theme_channel_.empty()) {
+        theme_channel_ = base::UnguessableToken::Create().ToString();
+      }
+      const auto origin = url::Origin::Create(url_);
+      content::MessagePortProvider::PostMessageToFrame(
+          source_frame->GetPage(), /*source_origin=*/nullptr, &origin,
+          u"LAN_BROWSER_THEME:" + base::UTF8ToUTF16(theme_channel_));
+      return;
+    }
+    const std::string* channel = value.FindString("channel");
+    if (!channel || theme_channel_.empty() || *channel != theme_channel_) {
+      return;
+    }
+    if (*action == "theme-detach") {
+      StopThemeSync();
+      return;
+    }
+    const auto* mode = value.FindString("preference");
+    using Scheme = ThemeService::BrowserColorScheme;
+    if (mode && *mode == "system") {
+      FollowWorkbenchTheme(Scheme::kSystem);
+    } else if (mode && *mode == "light") {
+      FollowWorkbenchTheme(Scheme::kLight);
+    } else if (mode && *mode == "dark") {
+      FollowWorkbenchTheme(Scheme::kDark);
+    }
+    return;
+  }
   if (action && (*action == "workspace-center" ||
                  *action == "workspace-enlarge")) {
     web_view_->PositionWorkspace(*action == "workspace-enlarge");
@@ -1759,6 +1831,69 @@ void EnvOverlayHost::OnDidAddMessageToConsole(
                                fixed_right, docked_left,
                                value.FindBool("shell_ready").value_or(false),
                                value.FindBool("modal_visible")));
+}
+
+void EnvOverlayHost::FollowWorkbenchTheme(
+    ThemeService::BrowserColorScheme scheme) {
+  auto* profile =
+      Profile::FromBrowserContext(web_contents()->GetBrowserContext());
+  if (!profile || profile->IsOffTheRecord() || profile->ShutdownStarted()) {
+    return;
+  }
+  // Windows sharing a profile share its color scheme. Keep other attached
+  // workbenches from restoring a stale value during a settings change.
+  PrefService* settings = profile->GetPrefs();
+  for (const auto& [view, host] : Hosts()) {
+    if (host->theme_prefs_.prefs() == settings) {
+      host->workbench_scheme_ = scheme;
+    }
+  }
+  workbench_scheme_ = scheme;
+  if (theme_prefs_.IsEmpty()) {
+    theme_prefs_.Init(settings);
+    theme_prefs_.Add(prefs::kBrowserColorScheme,
+                     base::BindRepeating(&EnvOverlayHost::QueueThemeSync,
+                                         document_weak_factory_.GetWeakPtr()));
+  }
+  QueueThemeSync();
+}
+
+void EnvOverlayHost::QueueThemeSync() {
+  if (!workbench_scheme_ || theme_sync_queued_ || !theme_prefs_.prefs() ||
+      theme_prefs_.prefs()->GetInteger(prefs::kBrowserColorScheme) ==
+          static_cast<int>(*workbench_scheme_)) {
+    return;
+  }
+  // Avoid re-entering renderer IPC or Chromium's own preference notification.
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&EnvOverlayHost::ApplyWorkbenchTheme,
+                                document_weak_factory_.GetWeakPtr()));
+  theme_sync_queued_ = true;
+}
+
+void EnvOverlayHost::ApplyWorkbenchTheme() {
+  theme_sync_queued_ = false;
+  if (!workbench_scheme_ || awaiting_commit_ || load_failed_ ||
+      !browser_view_ || !web_contents() || web_contents()->IsBeingDestroyed() ||
+      !theme_prefs_.prefs() ||
+      theme_prefs_.prefs()->IsManagedPreference(prefs::kBrowserColorScheme)) {
+    return;
+  }
+  Profile* profile = browser_view_->GetProfile();
+  if (!profile || profile->ShutdownStarted() ||
+      profile->GetPrefs() != theme_prefs_.prefs()) {
+    return;
+  }
+  auto* service = ThemeServiceFactory::GetForProfileIfExists(profile);
+  if (service && !service->UsingPolicyTheme() &&
+      service->GetBrowserColorScheme() != *workbench_scheme_) {
+    service->SetBrowserColorScheme(*workbench_scheme_);
+  }
+}
+
+void EnvOverlayHost::StopThemeSync() {
+  theme_prefs_.Reset();
+  workbench_scheme_.reset();
 }
 
 void EnvOverlayHost::ApplyDockRegions(DockRegions regions) {

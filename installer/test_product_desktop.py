@@ -28,6 +28,8 @@ parser.add_argument("--medium", action="store_true")
 parser.add_argument("--environment-window", action="store_true",
                     help="Exercise the independent DSH plugin window on an empty private profile")
 parser.add_argument("--addons", action="store_true", help="Exercise linked Skill, MCP and browser management on the guest desktop")
+parser.add_argument("--theme-sync", action="store_true",
+                    help="Follow the signed-out DSH appearance through native changes and restart")
 parser.add_argument("--resource-libraries", action="store_true",
                     help="Also test standalone accounts, proxies and reuse prompts in that guest window")
 parser.add_argument("--check-startup", action="store_true",
@@ -41,6 +43,8 @@ parser.add_argument("--hide-while-loading", action="store_true",
 parser.add_argument("--leave-services", action="store_true",
                     help="Keep only this disposable home's services for an in-place upgrade test")
 args = parser.parse_args()
+if args.theme_sync:
+    args.dismiss = True
 if args.addons:
     args.resource_libraries = True
 if args.resource_libraries:
@@ -743,6 +747,9 @@ try:
         # Closing the account dialog must leave a useful product even when
         # the user exits without ever creating an environment.
         before_empty = (data / "DSH" / ".credentials.yaml").stat()
+        if args.theme_sync:
+            import theme_desktop_fixture
+            theme_desktop_fixture.verify(sys.modules[__name__], target)
         report["empty_shutdown_seconds"] = close_product(browser_pid)
         empty_start = time.time()
         launch_product()
@@ -755,6 +762,8 @@ try:
         wait_for(lambda: "loading=0" in command({"command":"overlay","query":True}).get("geometry",""), 15)
         time.sleep(2)
         empty_panel = command({"command":"overlay","query":True})
+        if args.theme_sync:
+            theme_desktop_fixture.verify_restart(sys.modules[__name__], target)
         report["checks"]["guest_reopen_without_envs"] = (
             "native_clip=0,0 280x" in empty_panel["geometry"] and "modal=0" in empty_panel["geometry"]
             and empty_panel["visible"] and command({"command":"list"}).get("envs") == []

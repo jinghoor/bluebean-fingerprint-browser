@@ -2,13 +2,11 @@
 
 蓝豆指纹浏览器是面向 Windows x64 的本地多环境浏览器。每个环境拥有独立的浏览器数据、账号、代理和指纹设置；环境与账号资料保存在本机。
 
-当前源码版本为 **1.1.5**。本次修复了 DSH 处理网页截图时的附件读取、模型切换和请求重试问题。「我的环境」的指纹信息页会显示 Chrome 主版本和 Windows，支持展开和复制完整 User-Agent。详见[更新记录](CHANGELOG.md)。
+当前版本为 **1.1.5**。12 月 24 日的构建新增 DSH 外观联动和 [TikTok 视频右键菜单](docs/tiktok-video-menu.md)，包含浏览器返回、切换环境及 DSH 截图相关修复。详见[更新记录](CHANGELOG.md)。
 
 ## 安装
 
-目前提供的 Windows 完整安装包为 **1.1.4**。如需使用 1.1.5 的修复，可按下方说明从源码构建。
-
-1. 从 [v1.1.4 发布页](https://github.com/jinghoor/bluebean-fingerprint-browser/releases/tag/v1.1.4) 下载 [Windows x64 完整安装包](https://github.com/jinghoor/bluebean-fingerprint-browser/releases/download/v1.1.4/BlueBean-Setup-1.1.4-Windows-x64.exe) 和 `SHA256.txt`。可在下载目录运行 `Get-FileHash .\BlueBean-Setup-1.1.4-Windows-x64.exe -Algorithm SHA256` 核对校验值。
+1. 从 [1.1.5 发布页](https://github.com/jinghoor/bluebean-fingerprint-browser/releases/tag/v1.1.5%2B20261224) 下载 [Windows x64 完整安装包](https://github.com/jinghoor/bluebean-fingerprint-browser/releases/download/v1.1.5%2B20261224/BlueBean-Setup-1.1.5-Windows-x64.exe) 和 `SHA256.txt`。可在下载目录运行 `Get-FileHash .\BlueBean-Setup-1.1.5-Windows-x64.exe -Algorithm SHA256` 核对校验值。
 2. 运行安装程序并按向导完成安装。升级前请等待浏览器任务结束，退出蓝豆，选择原安装目录。
 3. 从桌面快捷方式、开始菜单或安装目录中的 `BlueBean.exe` 启动。
 
@@ -52,6 +50,12 @@ python dsh_updater.py --update
 详细说明见 [安装器说明](installer/README.md)。1.0.1 同时移除了安装收尾对隐藏控制台命令的依赖。
 
 安装器首先选择随机命名、仅当前用户/管理员/SYSTEM 可访问的可写临时目录，验证内嵌安装包的 SHA-256 后启动安装向导。它只为自身进程设置 TEMP/TMP，不改变系统设置或系统目录权限。系统临时目录不可用时，会尝试用户本地数据目录和安装包所在目录；至少一个候选目录必须允许当前用户写入。
+
+## 外观
+
+在蓝豆内置 DSH 左下角打开账号菜单，进入 **设置 → 通用设置 → 外观**。选择「浅色」「深色」或「跟随系统」后，浏览器工具栏、标签栏和「我的环境」窗口会一起切换。跟随系统使用 Windows 的应用颜色模式。初次使用可先关闭登录提示，再设置外观。
+
+联动由「我的环境」插件提供。连接期间以 DSH 的选择为准，手动修改 `chrome://settings/appearance` 不会改写 DSH。插件未加载或退出后，蓝豆保留上次使用的模式。网页是否响应取决于网站自身的颜色设置。详见[外观联动说明](docs/browser-theme.md)。
 
 ## 我的环境代理
 

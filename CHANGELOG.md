@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.1.5 (2026-12-24 build)
 
+- Follow DSH's Light, Dark or System setting in the browser and the My Environments window. The plugin reads the saved preference without changing the official DSH files. See [外观联动说明](docs/browser-theme.md).
+- Match the assistant loading surface and tab separators to the browser palette. Keep the middle of a docked assistant transparent.
+- Wait for the test extension's worker to register and verify its behavior before disabling it again in the native scope test.
+
+- Add **下载TikTok无水印视频** directly above **链接另存为** on TikTok video links. The browser checks the public post ID and MP4 tracks, supports cancellation and saves the original playback stream. Embedded watermarks remain visible. See [TikTok 视频列表右键菜单](docs/tiktok-video-menu.md).
 - Right-click a TikTok video card to open its post in a new tab in the same environment. The native link menu also works on hover previews and identifiable feed players.
 - Fix a browser crash when a pending environment check cancels Back or Forward within a page. The check still blocks navigation until approval.
 - Keep the agent cursor from creating a temporary page during tab layout when switching environments.
@@ -12,7 +17,7 @@
 - Save browser screenshots through the DSH attachment service. Valid image references let DSH prepare the next request, estimate image tokens and switch models without failing on missing `attachmentId` or `width` fields.
 - Match screenshots to page observations by index. Keep page text, controls and completed actions available when a route lacks image input or an attachment cannot be stored. See [DSH 网页截图](docs/browser-bridge.md#dsh-中的网页截图).
 - Show the Chrome major version and Windows in the fingerprint view. Expand or copy the exact User-Agent, including its compatibility tokens and environment identifier.
-- Add regression tests for screenshot storage, text and image requests, Windows User-Agent consistency and the fingerprint view. This source update has no new Windows installer.
+- Add regression tests for screenshot storage, text and image requests, Windows User-Agent consistency and the fingerprint view.
 
 ## 1.1.4 - 2026-12-20
 

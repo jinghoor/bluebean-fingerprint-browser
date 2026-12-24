@@ -4,6 +4,8 @@
   "upstream": "https://chromium.googlesource.com/chromium/src.git",
   "patch": "patches/0001-fingerprint-browser.patch",
   "new_files": [
+    "chrome/browser/env/addon_management.h",
+    "chrome/browser/env/addon_scope.h",
     "chrome/browser/env/automation_server.cc",
     "chrome/browser/env/automation_server.h",
     "chrome/browser/env/automation_task.mojom",
@@ -26,10 +28,16 @@
     "chrome/browser/env/env_sidebar_panel_view.h",
     "chrome/browser/env/env_tab_bar.cc",
     "chrome/browser/env/env_tab_bar.h",
+    "chrome/browser/renderer_context_menu/bluebean_tiktok_download.h",
+    "chrome/browser/resources/extensions/bluebean_scope.ts",
+    "chrome/browser/ui/webui/extensions/bluebean_scope_handler.h",
     "content/renderer/seeded_timezone.cc",
     "content/renderer/seeded_timezone.h",
+    "extensions/browser/bluebean_scope.h",
+    "extensions/browser/bluebean_scope.inc",
     "third_party/blink/renderer/core/frame/navigator_fingerprint.cc",
     "third_party/blink/renderer/core/frame/navigator_fingerprint.h",
+    "third_party/blink/renderer/core/page/bluebean_video_menu.h",
     "third_party/blink/renderer/platform/graphics/fingerprint_seed.cc",
     "third_party/blink/renderer/platform/graphics/fingerprint_seed.h"
   ]

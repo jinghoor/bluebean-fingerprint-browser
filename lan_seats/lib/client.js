@@ -547,8 +547,13 @@ window.__ModuleLoader__.load({
             const value=source.getPropertyValue(name).trim();
             if(value)style.setProperty(name,value);else style.removeProperty(name);
           }
+          // Use the resolved DSH palette for the popup, including system and
+          // custom themes. Older hosts only exposed their text color.
+          const scheme=document.documentElement.style.colorScheme;
           const rgb=source.color.match(/[\d.]+/g)?.map(Number);
-          style.colorScheme=rgb?.length>=3?(rgb[0]*.21+rgb[1]*.72+rgb[2]*.07>150?'dark':'light'):source.colorScheme;
+          style.colorScheme=document.body.hasAttribute('data-ds-dark-theme')?'dark':
+            scheme==='dark'||scheme==='light'?scheme:
+            rgb?.length>=3?(rgb[0]*.21+rgb[1]*.72+rgb[2]*.07>150?'dark':'light'):source.colorScheme;
           style.fontFamily='"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", '+(source.fontFamily||'sans-serif');
         };
         syncTheme();
@@ -570,7 +575,7 @@ window.__ModuleLoader__.load({
         };
         handle=environmentWindow={win,doc,dispose};
         for(const element of [document.documentElement,document.body]){
-          themeObserver.observe(element,{attributes:true,attributeFilter:['class','data-theme','style','data-color-scheme']});
+          themeObserver.observe(element,{attributes:true,attributeFilter:['class','data-theme','style','data-color-scheme','data-ds-dark-theme','data-ds-theme-source']});
         }
         themeChange.addEventListener('change',syncTheme);
         win.addEventListener('pagehide',dispose,{once:true});
@@ -4142,6 +4147,78 @@ window.__ModuleLoader__.load({
     }
 
 
+    // Theme is an optional DSH service. Keep all DSH-specific behavior here
+    // so an upgrade without this service can still mount My Environments.
+    function installBrowserTheme(ctx) {
+      if (window.top !== window || location.protocol !== 'http:' || location.hostname !== '127.0.0.1') return;
+      let last = '';
+      let channel = '';
+      let disposed = false;
+      let usingService = false;
+      const valid = value => value === 'light' || value === 'dark' || value === 'system';
+      const notify = message => console.info('LAN_OVERLAY_UI:' + JSON.stringify(message));
+      const send = preference => {
+        if (disposed || last === preference) return;
+        last = preference;
+        if (channel) notify(preference
+          ? {action: 'theme', preference, channel} : {action: 'theme-detach', channel});
+      };
+      const connect = event => {
+        if (!event.isTrusted || event.source !== null || typeof event.data !== 'string') return;
+        const id = /^LAN_BROWSER_THEME:([0-9A-F]{32})$/i.exec(event.data)?.[1];
+        if (!id || channel || disposed) return;
+        channel = id;
+        if (last) notify({action: 'theme', preference: last, channel});
+      };
+      // DSH also publishes its preference on the root during boot. Never
+      // infer it from matchMedia: Chromium itself supplies that value.
+      const readDocument = () => {
+        if (usingService) return;
+        const mode = document.documentElement.getAttribute('data-ds-theme-source');
+        send(valid(mode) ? mode : '');
+      };
+      ctx.effect(() => {
+        // Only BlueBean's native main-frame reply enables the connection.
+        // A standalone DSH tab has no listener and needs no retry timer.
+        window.addEventListener('message', connect);
+        notify({action: 'theme-connect'});
+        const observer = new MutationObserver(readDocument);
+        observer.observe(document.documentElement, {attributes: true, attributeFilter: ['data-ds-theme-source']});
+        readDocument();
+        return () => {
+          window.removeEventListener('message', connect);
+          observer.disconnect();
+          send('');
+          channel = '';
+          disposed = true;
+        };
+      }, 'lan-seats: browser appearance');
+
+      if (typeof ctx.inject !== 'function') return;
+      ctx.inject(['theme'], scope => {
+        if (typeof scope.theme?.getTheme !== 'function') return;
+        const sync = snapshot => {
+          // Preserve "system" even if its current palette equals "light" or
+          // "dark". Custom DSH themes can supply a resolved palette instead.
+          const preference = snapshot?.preference;
+          const palette = snapshot?.active?.colorScheme;
+          const mode = valid(preference) ? preference :
+            typeof preference === 'string' && preference && (palette === 'light' || palette === 'dark') ? palette : '';
+          usingService = !!mode;
+          if (mode) send(mode);
+          else readDocument();
+        };
+        scope.on('theme/change', sync);
+        scope.effect(() => {
+          try { sync(scope.theme.getTheme()); } catch { readDocument(); }
+          return () => {
+            usingService = false;
+            readDocument();
+          };
+        }, 'lan-seats: DSH theme subscription');
+      });
+    }
+
     // The renderer remains wide; the browser clips only its visible native
     // surface and input area. All three UI states stay in the same WebContents.
     function installOverlayHost(ctx) {
@@ -4340,6 +4417,7 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       installProductInfo(ctx);
       installOverlayHost(ctx);
+      installBrowserTheme(ctx);
       installEnvScopePicker(ctx);
       installConversationDockToggle(ctx);
       installSidebarEnvSwitcher(ctx);
